@@ -110,6 +110,21 @@ internal fun normalizeFcmTypeForm(
     .replace('\u00A0', '_')
     .replace('\uFF3F', '_')
     .replace('\u30FB', '_')
+    // Round 61 Area C (F3): ideographic
+    // space (3000), halfwidth middle
+    // dot (FF65), middle dot (00B7)
+    // and the dash family 2010-2015
+    // are the same separator
+    // ("announcement\u3000deleted").
+    .replace('\u3000', '_')
+    .replace('\uFF65', '_')
+    .replace('\u00B7', '_')
+    .replace('\u2010', '_')
+    .replace('\u2011', '_')
+    .replace('\u2012', '_')
+    .replace('\u2013', '_')
+    .replace('\u2014', '_')
+    .replace('\u2015', '_')
     .replace(Regex("_+"), "_")
     .trim('_')
 
@@ -142,7 +157,14 @@ internal fun fcmRetractKind(
         "notification_type",
         "notificationType", "push_type",
         "pushType", "msg_type", "msgType",
-        "request_type", "requestType"
+        "request_type", "requestType",
+        // Round 61 Area C (F3):
+        // command_type / op_type /
+        // payload_type carry the form
+        // too (camel twins).
+        "command_type", "commandType",
+        "op_type", "opType",
+        "payload_type", "payloadType"
     )
         .mapNotNull { data[it] }
         .map { normalizeFcmTypeForm(it) }
@@ -295,7 +317,20 @@ internal fun fcmRetractKind(
                 "unlist_announcement", "delist", "delisted",
                 "announcement_delisted", "announcement_delist", "delist_announcement",
                 "ban", "banned", "announcement_banned",
-                "announcement_ban", "ban_announcement"
+                "announcement_ban", "ban_announcement",
+                // Round 61 Area C (F3):
+                // annihilate / demolish /
+                // raze / efface forms delete,
+                // announcement twins too.
+                // deactivate stays OUT —
+                // owner decision.
+                "annihilate", "annihilated", "announcement_annihilated",
+                "announcement_annihilate", "annihilate_announcement", "demolish",
+                "demolished", "announcement_demolished", "announcement_demolish",
+                "demolish_announcement", "raze", "razed",
+                "announcement_razed", "announcement_raze", "raze_announcement",
+                "efface", "effaced", "announcement_effaced",
+                "announcement_efface", "efface_announcement"
             )
         } -> "deleted"
         forms.any {
@@ -383,7 +418,16 @@ internal fun fcmRetractKind(
                 "suppress_announcement", "park", "parked",
                 "announcement_parked", "announcement_park", "park_announcement",
                 "tabled", "announcement_tabled", "tabled_announcement",
-                "dormant", "announcement_dormant", "dormant_announcement"
+                "dormant", "announcement_dormant", "dormant_announcement",
+                // Round 61 Area C (F3):
+                // inactive / hibernate /
+                // cease forms pause,
+                // announcement twins too.
+                "hibernate", "hibernated", "announcement_hibernated",
+                "announcement_hibernate", "hibernate_announcement", "cease",
+                "ceased", "announcement_ceased", "announcement_cease",
+                "cease_announcement", "inactive", "announcement_inactive",
+                "inactive_announcement"
             )
         } -> "paused"
         else -> null
@@ -424,7 +468,14 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         "notification_type",
         "notificationType", "push_type",
         "pushType", "msg_type", "msgType",
-        "request_type", "requestType"
+        "request_type", "requestType",
+        // Round 61 Area C (F3):
+        // command_type / op_type /
+        // payload_type carry the form
+        // too (camel twins).
+        "command_type", "commandType",
+        "op_type", "opType",
+        "payload_type", "payloadType"
     )
         .mapNotNull { data[it] }
         .any {
@@ -478,7 +529,13 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                 "download_all", "fetch_updates",
                 "refresh_now", "update_now",
                 "force_fetch", "full_refresh",
-                "deep_sync"
+                "deep_sync",
+                // Round 61 Area C (F3):
+                // reload_all / pull_updates /
+                // get_updates / hard_refresh
+                // wake a sync.
+                "reload_all", "pull_updates",
+                "get_updates", "hard_refresh"
             )
         } ||
     listOf(
@@ -523,7 +580,13 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         "update_now", "updateNow",
         "force_fetch", "forceFetch",
         "full_refresh", "fullRefresh",
-        "deep_sync", "deepSync"
+        "deep_sync", "deepSync",
+        // Round 61 Area C (F3): the flag
+        // keys beside the type forms.
+        "reload_all", "reloadAll",
+        "pull_updates", "pullUpdates",
+        "get_updates", "getUpdates",
+        "hard_refresh", "hardRefresh"
     )
         .any { key ->
             data[key]?.trim()?.lowercase() in

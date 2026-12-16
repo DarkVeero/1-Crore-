@@ -1964,6 +1964,16 @@ internal object OrderedIdListStore {
                         v++
                     }
                     c == ':' || c == '=' -> {
+                        // Round 61 Area C (F1):
+                        // a leading : / = before
+                        // the root (:{...} /
+                        // ={...} / =>{...})
+                        // poisons every parent
+                        // like ]{ / ,{ — it only
+                        // poisoned parent 0 and
+                        // the array stamp ranked
+                        // fresh.
+                        noteOutsideRoot()
                         val top = frames.lastOrNull()
                         if (top != null &&
                             top.first == '{' &&
@@ -2727,7 +2737,12 @@ internal fun containsUrlBidiControl(url: String): Boolean {
             cp in 0xFE17..0xFE18 ||
             cp in 0x301D..0x301E ||
             cp == 0x201A || cp == 0x201E ||
-            cp == 0x2E42
+            cp == 0x2E42 ||
+            // Round 61 Area C (F2):
+            // \u201B / \u201F / \u301F
+            // reject like the rest.
+            cp == 0x201B || cp == 0x201F ||
+            cp == 0x301F
         ) {
             return true
         }
@@ -4041,7 +4056,35 @@ data class AnnouncementItem(
             "days_since_active", "inactive_for_days", "days_inactive",
             "inactivity_days", "last_seen_days", "daysSinceActive",
             "inactive-for-days", "days-inactive", "inactivity-days",
-            "last-seen-days", "days-since-active"
+            "last-seen-days", "days-since-active",
+            // Round 61 Area C (F4): every
+            // new cap / once / urgent /
+            // targeting alias deletes on
+            // merge too.
+            "dailyQuota", "quotaPerDay", "capPerDay",
+            "displaysPerDay", "impressionsDaily", "viewsDaily",
+            "daily_quota", "quota_per_day", "cap_per_day",
+            "displays_per_day", "impressions_daily", "views_daily",
+            "daily-quota", "quota-per-day", "cap-per-day",
+            "displays-per-day", "impressions-daily", "views-daily",
+            "weeklyQuota", "quotaPerWeek", "capPerWeek",
+            "displaysPerWeek", "impressionsWeekly", "viewsWeekly",
+            "weekly_quota", "quota_per_week", "cap_per_week",
+            "displays_per_week", "impressions_weekly", "views_weekly",
+            "weekly-quota", "quota-per-week", "cap-per-week",
+            "displays-per-week", "impressions-weekly", "views-weekly",
+            "onceOnly", "onlyOnce", "oneTimeOnly",
+            "singleDisplay", "once_only", "only_once",
+            "one_time_only", "single_display", "once-only",
+            "only-once", "one-time-only", "single-display",
+            "isCritical", "priorityHigh", "topPriority",
+            "is_critical", "priority_high", "top_priority",
+            "is-critical", "priority-high", "top-priority",
+            "inactiveThreshold", "daysSinceLastSeen", "idleDays",
+            "daysIdle", "absentDays", "inactive_threshold",
+            "days_since_last_seen", "idle_days", "days_idle",
+            "absent_days", "inactive-threshold", "days-since-last-seen",
+            "idle-days", "days-idle", "absent-days"
         )
         if (stampUpdatedAt) aliasFields += "updated_at"
         aliasFields.forEach { alias ->
@@ -4394,7 +4437,34 @@ data class AnnouncementItem(
                 "days_since_active", "inactive_for_days", "days_inactive",
                 "inactivity_days", "last_seen_days", "daysSinceActive",
                 "inactive-for-days", "days-inactive", "inactivity-days",
-                "last-seen-days", "days-since-active"
+                "last-seen-days", "days-since-active",
+                // Round 61 Area C (F4): the
+                // new aliases feed the parser
+                // from a stored copy too.
+                "dailyQuota", "quotaPerDay", "capPerDay",
+                "displaysPerDay", "impressionsDaily", "viewsDaily",
+                "daily_quota", "quota_per_day", "cap_per_day",
+                "displays_per_day", "impressions_daily", "views_daily",
+                "daily-quota", "quota-per-day", "cap-per-day",
+                "displays-per-day", "impressions-daily", "views-daily",
+                "weeklyQuota", "quotaPerWeek", "capPerWeek",
+                "displaysPerWeek", "impressionsWeekly", "viewsWeekly",
+                "weekly_quota", "quota_per_week", "cap_per_week",
+                "displays_per_week", "impressions_weekly", "views_weekly",
+                "weekly-quota", "quota-per-week", "cap-per-week",
+                "displays-per-week", "impressions-weekly", "views-weekly",
+                "onceOnly", "onlyOnce", "oneTimeOnly",
+                "singleDisplay", "once_only", "only_once",
+                "one_time_only", "single_display", "once-only",
+                "only-once", "one-time-only", "single-display",
+                "isCritical", "priorityHigh", "topPriority",
+                "is_critical", "priority_high", "top_priority",
+                "is-critical", "priority-high", "top-priority",
+                "inactiveThreshold", "daysSinceLastSeen", "idleDays",
+                "daysIdle", "absentDays", "inactive_threshold",
+                "days_since_last_seen", "idle_days", "days_idle",
+                "absent_days", "inactive-threshold", "days-since-last-seen",
+                "idle-days", "days-idle", "absent-days"
             )) {
                 if (obj.has(key)) {
                     dataMap[key] = obj.opt(key)
@@ -4888,7 +4958,18 @@ object AnnouncementParser {
                 data["daily_allowance"], data["max_per_24h"], data["per_24h_limit"],
                 data["impressions_per_day"], data["views_per_day"], data["frequency_cap_daily"],
                 data["daily-allowance"], data["max-per-24h"], data["per-24h-limit"],
-                data["impressions-per-day"], data["views-per-day"], data["frequency-cap-daily"]
+                data["impressions-per-day"], data["views-per-day"], data["frequency-cap-daily"],
+                // Round 61 Area C (F4):
+                // dailyQuota / quotaPerDay /
+                // capPerDay / displaysPerDay /
+                // impressionsDaily /
+                // viewsDaily and twins.
+                data["dailyQuota"], data["quotaPerDay"], data["capPerDay"],
+                data["displaysPerDay"], data["impressionsDaily"], data["viewsDaily"],
+                data["daily_quota"], data["quota_per_day"], data["cap_per_day"],
+                data["displays_per_day"], data["impressions_daily"], data["views_daily"],
+                data["daily-quota"], data["quota-per-day"], data["cap-per-day"],
+                data["displays-per-day"], data["impressions-daily"], data["views-daily"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_DAY_LIMIT,
@@ -4943,7 +5024,15 @@ object AnnouncementParser {
                 data["weekly_allowance"], data["max_per_7d"], data["per_7d_limit"],
                 data["impressions_per_week"], data["views_per_week"], data["frequency_cap_weekly"],
                 data["weekly-allowance"], data["max-per-7d"], data["per-7d-limit"],
-                data["impressions-per-week"], data["views-per-week"], data["frequency-cap-weekly"]
+                data["impressions-per-week"], data["views-per-week"], data["frequency-cap-weekly"],
+                // Round 61 Area C (F4): the
+                // weekly twins.
+                data["weeklyQuota"], data["quotaPerWeek"], data["capPerWeek"],
+                data["displaysPerWeek"], data["impressionsWeekly"], data["viewsWeekly"],
+                data["weekly_quota"], data["quota_per_week"], data["cap_per_week"],
+                data["displays_per_week"], data["impressions_weekly"], data["views_weekly"],
+                data["weekly-quota"], data["quota-per-week"], data["cap-per-week"],
+                data["displays-per-week"], data["impressions-weekly"], data["views-weekly"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_WEEK_LIMIT,
@@ -4996,7 +5085,17 @@ object AnnouncementParser {
                     targetMap["last_seen_days"], targetMap["daysSinceActive"],
                     targetMap["inactive-for-days"], targetMap["days-inactive"],
                     targetMap["inactivity-days"], targetMap["last-seen-days"],
-                    targetMap["days-since-active"]
+                    targetMap["days-since-active"],
+                    // Round 61 Area C (F4):
+                    // inactiveThreshold /
+                    // daysSinceLastSeen /
+                    // idleDays / daysIdle /
+                    // absentDays twins.
+                    targetMap["inactiveThreshold"], targetMap["daysSinceLastSeen"], targetMap["idleDays"],
+                    targetMap["daysIdle"], targetMap["absentDays"], targetMap["inactive_threshold"],
+                    targetMap["days_since_last_seen"], targetMap["idle_days"], targetMap["days_idle"],
+                    targetMap["absent_days"], targetMap["inactive-threshold"], targetMap["days-since-last-seen"],
+                    targetMap["idle-days"], targetMap["days-idle"], targetMap["absent-days"]
                 )
             } + listOf(
                 data["inactiveDays"], data["inactive_days"],
@@ -5010,7 +5109,12 @@ object AnnouncementParser {
                 data["lastSeenDays"], data["days_since_active"], data["inactive_for_days"],
                 data["days_inactive"], data["inactivity_days"], data["last_seen_days"],
                 data["daysSinceActive"], data["inactive-for-days"], data["days-inactive"],
-                data["inactivity-days"], data["last-seen-days"], data["days-since-active"]
+                data["inactivity-days"], data["last-seen-days"], data["days-since-active"],
+                data["inactiveThreshold"], data["daysSinceLastSeen"], data["idleDays"],
+                data["daysIdle"], data["absentDays"], data["inactive_threshold"],
+                data["days_since_last_seen"], data["idle_days"], data["days_idle"],
+                data["absent_days"], data["inactive-threshold"], data["days-since-last-seen"],
+                data["idle-days"], data["days-idle"], data["absent-days"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_INACTIVE_DAYS_THRESHOLD,
@@ -5027,7 +5131,13 @@ object AnnouncementParser {
                 // critical / important /
                 // high_priority name urgent.
                 data["critical"], data["important"], data["high_priority"],
-                data["highPriority"], data["high-priority"]
+                data["highPriority"], data["high-priority"],
+                // Round 61 Area C (F4):
+                // isCritical / priorityHigh /
+                // topPriority name urgent.
+                data["isCritical"], data["priorityHigh"], data["topPriority"],
+                data["is_critical"], data["priority_high"], data["top_priority"],
+                data["is-critical"], data["priority-high"], data["top-priority"]
             ),
             defaultVal = false
         )
@@ -5056,7 +5166,15 @@ object AnnouncementParser {
                 data["oncePerUser"], data["show_one_time"], data["single_use"],
                 data["one_shot"], data["display_once"], data["once_per_user"],
                 data["showOneTime"], data["single-use"], data["one-shot"],
-                data["display-once"], data["once-per-user"], data["show-one-time"]
+                data["display-once"], data["once-per-user"], data["show-one-time"],
+                // Round 61 Area C (F4):
+                // onceOnly / onlyOnce /
+                // oneTimeOnly / singleDisplay
+                // and twins.
+                data["onceOnly"], data["onlyOnce"], data["oneTimeOnly"],
+                data["singleDisplay"], data["once_only"], data["only_once"],
+                data["one_time_only"], data["single_display"], data["once-only"],
+                data["only-once"], data["one-time-only"], data["single-display"]
             ),
             defaultVal = false
         )
@@ -5694,7 +5812,11 @@ object AnnouncementParser {
                     // ⨁ (2A01) plus.
                     cp == 0x271C ||
                     cp == 0x271B ||
-                    cp == 0x2A01 -> '+'
+                    cp == 0x2A01 ||
+                    // Round 61 Area C (F5):
+                    // \u2214 / \u2A22 plus.
+                    cp == 0x2214 ||
+                    cp == 0x2A22 -> '+'
                 // Round 57 Area C (F12): the
                 // WHOLE volume minus family
                 // signs here too (2010/11/12/
@@ -5720,7 +5842,10 @@ object AnnouncementParser {
                     // ⊝ (229D) minus.
                     cp == 0x2296 ||
                     cp == 0x2238 ||
-                    cp == 0x229D ->
+                    cp == 0x229D ||
+                    // Round 61 Area C (F5):
+                    // \u2A2A minus.
+                    cp == 0x2A2A ->
                     '-'
                 // Round 57 Area C (F12): the
                 // WHOLE volume dot family is
@@ -5754,7 +5879,11 @@ object AnnouncementParser {
                     // ᛪ (16EA) dot.
                     cp == 0x205D ||
                     cp == 0x205A ||
-                    cp == 0x16EA ->
+                    cp == 0x16EA ||
+                    // Round 61 Area C (F5):
+                    // \u0701 / \u0702 dot.
+                    cp == 0x0701 ||
+                    cp == 0x0702 ->
                     '.'
                 cp == 0xFF45 -> 'e'
                 cp == 0xFF25 -> 'E'
@@ -5773,7 +5902,10 @@ object AnnouncementParser {
                     // Round 60 Area C (F5):
                     // ᴇ (1D07) / ℮ (212E).
                     cp == 0x1D07 ||
-                    cp == 0x212E ->
+                    cp == 0x212E ||
+                    // Round 61 Area C (F5):
+                    // \u24BA exponent.
+                    cp == 0x24BA ->
                     'e'
                 cp > 0xFFFF -> '\u0000'
                 else -> cp.toChar()

@@ -375,6 +375,62 @@ object GeminiBookSuggest {
                         closeAt + 2
                     }
                 }
+                // Round 61 Area C (F8):
+                // #= =# (Julia), <# #>
+                // (PowerShell), {{!-- --}}
+                // (Handlebars) and #[[ ]]
+                // (CMake) block comments
+                // blank like /* */ — a shell
+                // inside one shadowed the
+                // real reply. Before the #
+                // line form below, which
+                // would eat their openers.
+                c == '#' &&
+                    reply.startsWith("#=", i) -> {
+                    val closeAt = reply.indexOf(
+                        "=#", i + 2
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
+                c == '<' &&
+                    reply.startsWith("<#", i) -> {
+                    val closeAt = reply.indexOf(
+                        "#>", i + 2
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
+                c == '{' &&
+                    reply.startsWith(
+                        "{{!--", i
+                    ) -> {
+                    val closeAt = reply.indexOf(
+                        "--}}", i + 5
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 4
+                    }
+                }
+                c == '#' &&
+                    reply.startsWith("#[[", i) -> {
+                    val closeAt = reply.indexOf(
+                        "]]", i + 3
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
                 // Round 60 Area C (F8):
                 // =begin ... =cut (Pod) blanks
                 // whole, line-anchored.
@@ -383,9 +439,22 @@ object GeminiBookSuggest {
                     (i == 0 ||
                         reply[i - 1] == '\n' ||
                         reply[i - 1] == '\r') -> {
-                    val cutAt = reply.indexOf(
+                    // Round 61 Area C (F8):
+                    // =begin ... =end (Ruby)
+                    // blanks like =begin/=cut.
+                    val cutOnly = reply.indexOf(
                         "\n=cut", i + 6
                     )
+                    val endOnly = reply.indexOf(
+                        "\n=end", i + 6
+                    )
+                    val cutAt = when {
+                        cutOnly < 0 -> endOnly
+                        endOnly < 0 -> cutOnly
+                        else -> minOf(
+                            cutOnly, endOnly
+                        )
+                    }
                     if (cutAt < 0) {
                         reply.length
                     } else {
@@ -691,7 +760,12 @@ object GeminiBookSuggest {
         "categories", "labels", "names",
         "searchKeywords",
         "search_keywords", "queryTerms",
-        "query_terms"
+        "query_terms",
+        // Round 61 Area C (F8):
+        // queryKeywords / concepts name
+        // the terms (snake twins too).
+        "queryKeywords",
+        "query_keywords", "concepts"
     )
     private val GEMINI_ID_KEYS = listOf(
         "ids", "id", "itemIds", "item_ids",
@@ -726,7 +800,14 @@ object GeminiBookSuggest {
         "recommendations", "items",
         "entries", "suggestedBooks",
         "suggested_books", "matchedIds",
-        "matched_ids"
+        "matched_ids",
+        // Round 61 Area C (F8):
+        // titleIds / chosenTitles /
+        // hitIds name the ids (snake
+        // twins too).
+        "titleIds", "title_ids",
+        "chosenTitles", "chosen_titles",
+        "hitIds", "hit_ids"
     )
 
     private fun geminiValuesFor(
@@ -760,7 +841,11 @@ object GeminiBookSuggest {
                             // ，：｜／ separate too.
                             "+&*:~^\\\\" +
                             "\uFF0C\uFF1A" +
-                            "\uFF5C\uFF0F]+"
+                            "\uFF5C\uFF0F" +
+                            // Round 61 Area C
+                            // (F8): ! ? $ % @ # =
+                            // separate too.
+                            "!?$%@#=]+"
                     )
                 )
             } else {

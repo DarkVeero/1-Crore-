@@ -219,7 +219,20 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
         "use-gemini", "aiActive",
         "ai_active", "ai-active",
         "AIEnabled", "geminiActive",
-        "gemini_active", "gemini-active"
+        "gemini_active", "gemini-active",
+        // Round 61 Area C (F11):
+        // allowAi / allowGemini /
+        // aiFlag / geminiFlag name the
+        // same switch (snake/kebab
+        // twins too) — an explicit OFF
+        // under any of them failed
+        // OPEN.
+        "allowAi", "allow_ai", "allow-ai",
+        "allowGemini", "allow_gemini",
+        "allow-gemini", "aiFlag",
+        "ai_flag", "ai-flag",
+        "geminiFlag", "gemini_flag",
+        "gemini-flag"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             return data[key] as? Boolean ?: false
@@ -468,6 +481,19 @@ internal fun canonicalLanguageCode(raw: String): String? {
                 tokens[2] == "wasila" ||
                 tokens[2] == "waseela") ->
             tokens.drop(3)
+        // Round 61 Area C (F11):
+        // taleemi zuban <language>
+        // drops its exact two-word
+        // prefix (roman urdu tail too);
+        // content after still null.
+        (tokens.size == 3 ||
+            (tokens.size == 4 &&
+                tokens[2] == "roman" &&
+                tokens[3] == "urdu")) &&
+            tokens[0] == "taleemi" &&
+            (tokens[1] == "zuban" ||
+                tokens[1] == "zabaan") ->
+            tokens.drop(2)
         // Round 60 Area C (F11):
         // taleem ki zuban <language>
         // drops its exact three-word
@@ -655,6 +681,9 @@ internal fun canonicalLanguageCode(raw: String): String? {
         // Round 60 Area C (F11):
         // ingliss / englis.
         "ingliss", "englis",
+        // Round 61 Area C (F11):
+        // engliss.
+        "engliss",
         // Round 49 Area C: angrezi spelling.
         "angrezi", "angreezi",
         "\u0627\u0646\u06af\u0631\u06cc\u0632\u06cc",
@@ -693,6 +722,9 @@ internal fun canonicalLanguageCode(raw: String): String? {
         "ps", "pashto", "pushto", "pashtu",
         // Round 60 Area C (F11): pashtoo.
         "pashtoo",
+        // Round 61 Area C (F11):
+        // pakhtoo.
+        "pakhtoo",
         // Round 50 Area C (F5): pakhto/pukhto
         // spellings and پختو beside پشتو
         // (Urdu spelling) / پښتو (own script).
@@ -807,7 +839,19 @@ internal fun parseConfigLanguages(
         "active_languages",
         "active-languages",
         "enabled_langs", "enabled-langs",
-        "availableLangs", "available-langs"
+        "availableLangs", "available-langs",
+        // Round 61 Area C (F11):
+        // permittedLanguages /
+        // enabledLocales read too
+        // (twins too, first present
+        // wins, unrecognised fails
+        // closed).
+        "permittedLanguages",
+        "permitted_languages",
+        "permitted-languages",
+        "enabledLocales",
+        "enabled_locales",
+        "enabled-locales"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             raw = data[key]

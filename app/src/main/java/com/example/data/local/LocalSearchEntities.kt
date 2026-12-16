@@ -341,7 +341,16 @@ internal val SHARED_BRACKET_PAIRS:
         '\u301D' to '\u301E',
         '\u201A' to '\u2018',
         '\u201E' to '\u201C',
-        '\u2E42' to '\u2E42'
+        '\u2E42' to '\u2E42',
+        // Round 61 Area C (F2):
+        // \u201B / \u201F high-reversed
+        // quotes (closing \u2019 /
+        // \u201D) and \u301F, the low
+        // double-prime closer for
+        // \u301D, wrap like the rest.
+        '\u201B' to '\u2019',
+        '\u201F' to '\u201D',
+        '\u301D' to '\u301F'
     )
 
 // Round 50 Area C (F4): every separator char
@@ -431,7 +440,17 @@ internal const val SHARED_LABEL_SEPARATOR_CHARS =
         "\u2020\u2021\u00A7\u00B6" +
         "\u203B\u2042\u30FB\uFF65" +
         "\u2023\u2296\u2238\u229D" +
-        "\u205D\u205A\u16EA"
+        "\u205D\u205A\u16EA" +
+        // Round 61 Area C (F12):
+        // \u0701 \u0702 \u2030 \u2031
+        // \u2032 \u2033 \u203C \u203D
+        // separate like the colon
+        // family; (F5) the \u2A2A
+        // minus and \u0701/\u0702 dot
+        // kin ride along.
+        "\u0701\u0702\u2030\u2031" +
+        "\u2032\u2033\u203C\u203D" +
+        "\u2A2A"
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -1701,7 +1720,12 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // ✜✛⨁ sign/list like '+'.
                     codePoint == 0x271C ||
                     codePoint == 0x271B ||
-                    codePoint == 0x2A01 ->
+                    codePoint == 0x2A01 ||
+                    // Round 61 Area C (F5):
+                    // \u2214 / \u2A22 sign/list
+                    // like '+'.
+                    codePoint == 0x2214 ||
+                    codePoint == 0x2A22 ->
                     append('+')
                 codePoint == 0xFF0D ||
                     codePoint == 0x2212 ||
@@ -1761,7 +1785,10 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // ⊖∸⊝ sign/range like '-'.
                     codePoint == 0x2296 ||
                     codePoint == 0x2238 ||
-                    codePoint == 0x229D ->
+                    codePoint == 0x229D ||
+                    // Round 61 Area C (F5):
+                    // \u2A2A sign/range.
+                    codePoint == 0x2A2A ->
                     append('-')
                 // Round 53 Area C (F9): decimal
                 // dot variants fold to '.' in
@@ -1827,7 +1854,11 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // ⁝⁚ᛪ are decimal dots too.
                     codePoint == 0x205D ||
                     codePoint == 0x205A ||
-                    codePoint == 0x16EA ->
+                    codePoint == 0x16EA ||
+                    // Round 61 Area C (F5):
+                    // \u0701 / \u0702 dots.
+                    codePoint == 0x0701 ||
+                    codePoint == 0x0702 ->
                     append('.')
                 // Round 59 Area C (F5): the
                 // exponent twins ᴱ (1D31),
@@ -1840,7 +1871,10 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // Round 60 Area C (F5):
                     // ᴇ (1D07) / ℮ (212E).
                     codePoint == 0x1D07 ||
-                    codePoint == 0x212E ->
+                    codePoint == 0x212E ||
+                    // Round 61 Area C (F5):
+                    // \u24BA exponent.
+                    codePoint == 0x24BA ->
                     append('e')
                 codePoint > 0xFFFF ->
                     appendCodePoint(codePoint)
@@ -1939,6 +1973,9 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         // Round 60 Area C (F5): ⊖∸⊝
         // range between digits.
         "\\u2296|\\u2238|\\u229D|" +
+        // Round 61 Area C (F5): \u2A2A
+        // range between digits.
+        "\\u2A2A|" +
         "سے\\s+لے\\s*کر|سے\\s+لي\\s*كر|" +
         // Round 54 Area C (F1): سے لیکر /
         // سے لے کے beside سے لے کر.
@@ -2010,6 +2047,14 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         "se\\s+ley\\s+kar|se\\s+leykr|" +
         "se-lekar|se-layke|se-leyke|" +
         "ley-ke|layker|leykr|" +
+        // Round 61 Area C (F13):
+        // ley kr / se ley kr /
+        // lay-ker / ley-ker / lai kar
+        // range like se le kar (digit
+        // must still follow).
+        "se\\s+ley\\s+kr|ley\\s+kr|" +
+        "lay-ker|ley-ker|lai\\s+kar|" +
+        "se\\s+lai\\s+kar|" +
         "to|ta|se|till|until|through|thru|" +
         "tak|up\\s+to|upto)"
 internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =
@@ -2020,6 +2065,11 @@ internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =
         // foldVolumeListSeparators).
         "\\u2020|\\*|\\u00D7|\\u00F7|_|" +
         "\\^|#|@|=|\\\\|" +
+        // Round 61 Area C (F13): ! ? $ %
+        // list exactly their numbers
+        // (the ASCII comma stays
+        // unsafe, as before).
+        "!|\\?|\\$|%|" +
         // Round 58 Area C (F13): | and :
         // list exactly their numbers
         // (jild 3 | 4 / jild 3: 4), and
@@ -2170,7 +2220,9 @@ internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
         // Round 60 Area C (F13).
         "\u2020", "*", "\u00D7",
         "\u00F7", "_", "^", "#", "@",
-        "=", "\\"
+        "=", "\\",
+        // Round 61 Area C (F13).
+        "!", "?", "$", "%"
     )
     return when {
         separators.all {
