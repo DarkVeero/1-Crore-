@@ -11,7 +11,9 @@ import androidx.room.withTransaction
 import com.example.R
 import com.example.capErrorDetailText
 import com.example.capErrorDetailTextOrNull
+import com.example.firstSpeakableNameIndex
 import com.example.joinWarningsCapped
+import com.example.stripInvisibleNameChars
 import com.example.announcements.AnnouncementItem
 import com.example.announcements.AnnouncementParser
 import com.example.announcements.MilestoneAnnouncementManager
@@ -1019,7 +1021,17 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
 
     private suspend fun getEarliestLocalDayMillis(userId: String): Long? =
         parseEarliestDateKeyMillis(
-            dailyDao.getEarliestDateKey(userId)
+            // Round 55 Area A F1: the DAO MIN judges
+            // valid keys only (same +2d future
+            // allowance as BackupCodec.isValidDateKey),
+            // so a corrupt first-sorting key cannot
+            // shadow the real earliest day.
+            dailyDao.getEarliestDateKey(
+                userId,
+                LocalDate.now().plusDays(
+                    BackupCodec.FUTURE_DATE_ALLOWANCE_DAYS
+                ).toString()
+            )
         )
 
     suspend fun updatePlan(userId: String, dailyTarget: Int) {
@@ -10514,12 +10526,19 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         internal fun boundedCleanNameOrNull(
             raw: String
         ): String? {
-            val first = raw.indexOfFirst { !it.isWhitespace() }
+            // Round 55 Area A F2: leading padding AND
+            // invisibles are skipped to the first
+            // speakable char; an invisible-only name
+            // reads absent (null), embedded RLO/Cn/Cf
+            // strip, internal Urdu ZWNJ/ZWJ stay.
+            val first = firstSpeakableNameIndex(raw)
             if (first < 0) return null
-            return raw.substring(
+            val window = raw.substring(
                 first, minOf(raw.length, first + 80)
-            ).truncateSurrogateSafe(80).trimEnd()
-                .ifBlank { null }
+            ).truncateSurrogateSafe(80)
+            return stripInvisibleNameChars(
+                stripInvisibleNameChars(window).trimEnd()
+            ).ifBlank { null }
         }
 
         /**
@@ -10535,6 +10554,11 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 java.time.ZoneId.systemDefault()
         ): Long? {
             if (key == null || key.length != 10) return null
+            // Round 55 Area A F1: plausible too — an
+            // ancient/far-future key that parses is
+            // still not a real earliest day (the DAO
+            // already filters; this is the re-judge).
+            if (!BackupCodec.isValidDateKey(key)) return null
             return try {
                 LocalDate.parse(key)
                     .atStartOfDay(zoneId)

@@ -1,6 +1,7 @@
 package com.example.data
 
 import com.example.capErrorDetailText
+import com.example.stripInvisibleNameChars
 import com.example.data.local.CustomCounterEntity
 import com.example.data.local.DailyCountEntity
 import com.example.data.local.UserProfileEntity
@@ -192,6 +193,27 @@ object BackupCodec {
         if (last - first + 1 > maxSpanChars) return null
         return raw.substring(first, last + 1)
     }
+
+    /**
+     * Round 55 Area A F2: backup NAME span. The
+     * plain span accepted a Cn/Cf/RLO-only name as
+     * a real profile/counter name (non-blank,
+     * within cap) on decode, and encode wrote an
+     * embedded-RLO name verbatim. Name spans route
+     * through the ONE invisible-name strip: an
+     * invisible-only name reads absent (null —
+     * decode drops+counts it, encode refuses it
+     * loudly like a blank name), embedded
+     * invisibles strip, internal Urdu ZWNJ stays.
+     * Over-cap span still reads null (dropped,
+     * never truncated). Pure for tests.
+     */
+    internal fun boundedBackupNameSpan(
+        raw: String
+    ): String? =
+        boundedTrimmedSpan(raw, MAX_DISPLAY_NAME_LENGTH)
+            ?.let { stripInvisibleNameChars(it).trim() }
+            ?.takeIf { it.isNotEmpty() }
 
     // F5: numeric-string span cap — sign + 19 digits
     // is the longest real value; 32 leaves room for
@@ -593,7 +615,7 @@ object BackupCodec {
             "Cannot export backup: too many group histories."
         }
         if (profile != null) {
-            require(!boundedTrimmedSpan(profile.displayName, MAX_DISPLAY_NAME_LENGTH).isNullOrEmpty()) {
+            require(!boundedBackupNameSpan(profile.displayName).isNullOrEmpty()) {
                 "Cannot export backup: display name is invalid."
             }
             require(profile.dailyTarget in 1..10_000_000) {
@@ -652,7 +674,7 @@ object BackupCodec {
             require(seenCounterIds.add(counter.id)) {
                 "Cannot export backup: duplicate counter ${capErrorDetailText(counter.name, 80)}."
             }
-            require(!boundedTrimmedSpan(counter.name, MAX_DISPLAY_NAME_LENGTH).isNullOrEmpty()) {
+            require(!boundedBackupNameSpan(counter.name).isNullOrEmpty()) {
                 "Cannot export backup: a counter name is invalid."
             }
             require(counter.targetCount in 1L..MAX_COUNT && counter.currentCount in 0L..MAX_COUNT) {
@@ -694,7 +716,7 @@ object BackupCodec {
             put("exportedAtMillis", System.currentTimeMillis())
             if (profile != null) {
                 put("profile", JSONObject().apply {
-                    put("displayName", boundedTrimmedSpan(profile.displayName, MAX_DISPLAY_NAME_LENGTH).orEmpty())
+                    put("displayName", boundedBackupNameSpan(profile.displayName).orEmpty())
                     put("dailyTarget", profile.dailyTarget)
                     put("reminder1Hour", profile.reminder1Hour)
                     put("reminder1Minute", profile.reminder1Minute)
@@ -741,7 +763,7 @@ object BackupCodec {
             validCounters.forEach { c ->
                 countersArr.put(JSONObject().apply {
                     put("id", c.id)
-                    put("name", boundedTrimmedSpan(c.name, MAX_DISPLAY_NAME_LENGTH).orEmpty())
+                    put("name", boundedBackupNameSpan(c.name).orEmpty())
                     put("targetCount", c.targetCount)
                     put("currentCount", c.currentCount)
                     // Round 3 Area A P1-2: baseline + edit time.
@@ -1010,12 +1032,10 @@ object BackupCodec {
             val id = (item.opt("id") as? String)
                 ?.let { boundedTrimmedSpan(it, MAX_ID_LENGTH) }
                 .orEmpty()
+            // Round 55 Area A F2: invisible-only
+            // counter name drops+counts like blank.
             val name = (item.opt("name") as? String)
-                ?.let {
-                    boundedTrimmedSpan(
-                        it, MAX_DISPLAY_NAME_LENGTH
-                    )
-                }
+                ?.let { boundedBackupNameSpan(it) }
                 .orEmpty()
             val target = boundedLong(item, "targetCount", 1L..MAX_COUNT)
             val current = boundedLong(item, "currentCount", 0L..MAX_COUNT)
@@ -1203,6 +1223,27 @@ object BackupCodec {
             strictProfileLong(
                 key, range.first.toLong()..range.last.toLong()
             )?.toInt()
+        // Round 55 Area A F3: a profile stamp of 0 is
+        // the absent/unknown sentinel (encode omits
+        // it, older/hand-carried backups may carry it
+        // explicitly, exactly like startedAtMillis 0)
+        // — it read as present-but-invalid against
+        // MIN_MILLIS and counted a dropped field, so
+        // a clean restore warned about dropped work
+        // that never existed. Zero reads absent with
+        // no count, for every stamp field; a real
+        // invalid stamp still drops+counts.
+        fun strictProfileStamp(key: String): Long {
+            val obj = profileObj ?: return 0L
+            if (!obj.has(key) || obj.isNull(key)) return 0L
+            val raw = obj.opt(key)
+            if (raw is Number && raw.toDouble() == 0.0) {
+                return 0L
+            }
+            return strictProfileLong(
+                key, MIN_MILLIS..maxAllowedMillis()
+            ) ?: 0L
+        }
         val profileDisplayName: String? = run {
             val obj = profileObj ?: return@run null
             if (!obj.has("displayName") ||
@@ -1214,8 +1255,10 @@ object BackupCodec {
             // F5: span-judge — mega padding around a
             // valid name still restores; a mega name
             // is dropped+counted without a trim copy.
+            // Round 55 Area A F2: an invisible-only
+            // name drops+counts like a blank one.
             val trimmed = raw?.let {
-                boundedTrimmedSpan(it, MAX_DISPLAY_NAME_LENGTH)
+                boundedBackupNameSpan(it)
             }
             // P3-9: an over-long name is dropped and
             // counted, never silently truncated.
@@ -1285,22 +1328,10 @@ object BackupCodec {
                     .fromStorageKey(raw).storageKey
             }
         }
-        val profileNameStamp = strictProfileLong(
-            "displayNameUpdatedAtMillis",
-            MIN_MILLIS..maxAllowedMillis()
-        ) ?: 0L
-        val profileTargetStamp = strictProfileLong(
-            "dailyTargetUpdatedAtMillis",
-            MIN_MILLIS..maxAllowedMillis()
-        ) ?: 0L
-        val profileRemindersStamp = strictProfileLong(
-            "remindersUpdatedAtMillis",
-            MIN_MILLIS..maxAllowedMillis()
-        ) ?: 0L
-        val profileThemeStamp = strictProfileLong(
-            "themeUpdatedAtMillis",
-            MIN_MILLIS..maxAllowedMillis()
-        ) ?: 0L
+        val profileNameStamp = strictProfileStamp("displayNameUpdatedAtMillis")
+        val profileTargetStamp = strictProfileStamp("dailyTargetUpdatedAtMillis")
+        val profileRemindersStamp = strictProfileStamp("remindersUpdatedAtMillis")
+        val profileThemeStamp = strictProfileStamp("themeUpdatedAtMillis")
         return BackupPayload(
             displayName = profileDisplayName,
             droppedProfileFields = droppedProfileFields,

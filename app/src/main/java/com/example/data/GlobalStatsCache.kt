@@ -169,6 +169,48 @@ object GlobalStatsCache {
         }.distinct().sorted().take(MAX_SENT_MILESTONES)
     }
 
+    /**
+     * Round 55 Area A F4: first-VALID milestone
+     * alias. The old first-non-null chain let a
+     * malformed canonical value (a string / number /
+     * junk-only list) parse to empty and shadow a
+     * valid alias beside it — sent milestones read
+     * as none and could re-announce. A candidate is
+     * valid when it is a collection (iterable /
+     * array / map, the shapes [parseMilestoneList]
+     * accepts) that is either legitimately empty
+     * or yields at least one real milestone; a
+     * malformed candidate falls through to the next
+     * alias. A legit EMPTY canonical list still
+     * wins over a stale alias (empty-vs-stale is
+     * ambiguous, and the canonical field is the
+     * newer writer's word). Pure for tests.
+     */
+    internal fun parseMilestoneAliases(
+        data: Map<String, Any?>
+    ): List<Long> {
+        for (key in listOf(
+            "sentMilestones", "milestonesSent", "milestones"
+        )) {
+            val raw = data[key] ?: continue
+            val isCollection = raw is Iterable<*> ||
+                raw is Array<*> || raw is Map<*, *>
+            if (!isCollection) continue
+            val parsed = parseMilestoneList(raw)
+            if (parsed.isNotEmpty()) return parsed
+            val rawEmpty = when (raw) {
+                is Collection<*> -> raw.isEmpty()
+                is Array<*> -> raw.isEmpty()
+                is Map<*, *> -> raw.isEmpty()
+                else -> false
+            }
+            if (rawEmpty) return emptyList()
+            // Non-empty collection, zero valid entries:
+            // malformed — fall through to the next alias.
+        }
+        return emptyList()
+    }
+
     fun parseGlobalStatsDocument(
         exists: Boolean,
         data: Map<String, Any?>?,
@@ -181,9 +223,7 @@ object GlobalStatsCache {
         val userCount = parseNonNegativeLong(
             data["userCount"], MAX_GLOBAL_USER_COUNT
         ) ?: return null
-        val sentMilestones = parseMilestoneList(
-            data["sentMilestones"] ?: data["milestonesSent"] ?: data["milestones"]
-        )
+        val sentMilestones = parseMilestoneAliases(data)
         // Fix 160 (Round 10 L3-P2-4): the aggregate writes updatedAtMillis
         // on every hourly run; the app reads it so Home can show how old
         // the global total really is (see formatSubtitleLine).

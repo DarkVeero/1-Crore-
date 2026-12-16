@@ -594,19 +594,30 @@ internal fun computeStartDateFormatted(
     accountCreatedAtMillis: Long,
     nowMillis: Long = System.currentTimeMillis()
 ): String? {
-    val earliestDayMillis = days.minOfOrNull { it.dateKey }
-        // F7: a corrupt mega dateKey is never parsed
-        // whole (real keys are exactly 10 chars).
-        ?.takeIf { it.length == 10 }?.let { key ->
+    // Round 55 Area A F1: earliest VALID/plausible
+    // day, judged per row before the min. The old
+    // min-then-validate let one corrupt key that
+    // sorts first ("0001-01-01", "!junk", a mega
+    // key) shadow every real day — parse/plausible
+    // rejected it and the Started line hid despite
+    // a real history. Length judged before parse
+    // (F7: real keys are exactly 10 chars).
+    val earliestDayMillis = days.mapNotNull { day ->
+        val key = day.dateKey
+        if (key.length != 10) {
+            null
+        } else {
             try {
                 LocalDate.parse(key)
                     .atStartOfDay(ZoneId.systemDefault())
                     .toInstant()
                     .toEpochMilli()
+                    .let { plausibleDisplayMillis(it, nowMillis) }
             } catch (_: Exception) {
                 null
             }
         }
+    }.minOrNull()
     // C-P3-8: the fallback used to end at profile.updatedAtMillis, which
     // changes on EVERY profile edit (name, target...) — Home then showed
     // the last edit date as the start date. No date is better than a

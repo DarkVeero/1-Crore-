@@ -159,12 +159,134 @@ internal fun joinWarningsCapped(
  */
 internal const val MAX_DISPLAY_NAME_CHARS = 80
 
+/**
+ * Round 55 Area A F2: ONE invisible predicate for
+ * NAMES (display, writer clean, backup span, heal).
+ * A Cn/Cf/RLO-only name is not blank, so every name
+ * judge accepted it: it rendered/spoke as nothing,
+ * shadowed the fallback, and an embedded RLO
+ * reordered the displayed name (spoof). The strip
+ * removes bidi embeds/overrides/isolates
+ * (U+202A-U+202E, U+2066-U+2069 — all Cf), every
+ * other Cf, Cn (unassigned) and lone surrogates /
+ * controls generally. Narrow exception: ZWNJ/ZWJ
+ * (U+200C/U+200D) are load-bearing inside a real
+ * Urdu name and emoji sequences, so they stay when
+ * a speakable base character is present; at the
+ * edges, or alone, they strip like the rest. This
+ * is deliberately narrower than the announcement
+ * label strip, which removes ZWNJ/ZWJ too. Pure.
+ */
+internal fun isInvisibleNameCodePoint(cp: Int): Boolean {
+    if (cp == 0x200C || cp == 0x200D) return false
+    val type = Character.getType(cp)
+    return type == Character.FORMAT.toInt() ||
+        type == Character.UNASSIGNED.toInt() ||
+        type == Character.SURROGATE.toInt() ||
+        type == Character.CONTROL.toInt()
+}
+
+/** A code point that makes a name speakable: not
+ *  whitespace, not invisible, not a joiner, and
+ *  not a combining mark standing alone (a mark-only
+ *  name renders as nothing; marks on a real base
+ *  stay through [stripInvisibleNameChars]). */
+internal fun isSpeakableNameCodePoint(cp: Int): Boolean {
+    if (cp == 0x200C || cp == 0x200D) return false
+    if (isInvisibleNameCodePoint(cp)) return false
+    if (Character.isWhitespace(cp) ||
+        Character.isSpaceChar(cp)
+    ) {
+        return false
+    }
+    val type = Character.getType(cp)
+    return type != Character.NON_SPACING_MARK.toInt() &&
+        type != Character.ENCLOSING_MARK.toInt()
+}
+
+/** Index of the first speakable code point within
+ *  the first [limit] chars, or -1. Bounded scan:
+ *  padding/invisibles past the limit are never
+ *  crossed to recover buried text. Pure. */
+internal fun firstSpeakableNameIndex(
+    text: String,
+    limit: Int = text.length
+): Int {
+    val bound = minOf(text.length, limit)
+    var i = 0
+    while (i < bound) {
+        val cp = Character.codePointAt(text, i)
+        if (isSpeakableNameCodePoint(cp)) return i
+        i += Character.charCount(cp)
+    }
+    return -1
+}
+
+/**
+ * Strip the invisible name class (see
+ * [isInvisibleNameCodePoint]). No speakable base
+ * at all reads as empty, so every caller falls
+ * back / drops / heals instead of accepting an
+ * invisible name. Internal ZWNJ/ZWJ beside a real
+ * base are preserved; edge joiners are trimmed.
+ * Callers bound the input length first. Pure.
+ */
+internal fun stripInvisibleNameChars(text: String): String {
+    if (firstSpeakableNameIndex(text) < 0) return ""
+    val out = StringBuilder(text.length)
+    var i = 0
+    while (i < text.length) {
+        val cp = Character.codePointAt(text, i)
+        val len = Character.charCount(cp)
+        if (!isInvisibleNameCodePoint(cp)) {
+            out.append(text, i, i + len)
+        }
+        i += len
+    }
+    var start = 0
+    var end = out.length
+    while (start < end &&
+        (out[start] == '\u200C' || out[start] == '\u200D')
+    ) {
+        start++
+    }
+    while (end > start &&
+        (out[end - 1] == '\u200C' || out[end - 1] == '\u200D')
+    ) {
+        end--
+    }
+    return out.substring(start, end)
+}
+
 internal fun boundedNameForDisplay(
     raw: String?,
     fallback: String
-): String =
-    capErrorDetailTextOrNull(raw, MAX_DISPLAY_NAME_CHARS)
-        ?: fallback
+): String {
+    if (raw == null) return fallback
+    // F2: the first speakable char is judged within
+    // the padded bound — 80 spaces (or invisibles)
+    // before a real name no longer blank the cap
+    // window and shadow it with the fallback, while
+    // a mega pad is still never scanned whole.
+    val first = firstSpeakableNameIndex(
+        raw, MAX_PADDED_NAME_CHARS
+    )
+    if (first < 0) return fallback
+    if (raw.length <= MAX_DISPLAY_NAME_CHARS) {
+        // Short name verbatim apart from the invisible
+        // strip (padding included, as before).
+        return stripInvisibleNameChars(raw)
+            .ifBlank { fallback }
+    }
+    val window = raw.substring(
+        first,
+        minOf(raw.length, first + MAX_PADDED_NAME_CHARS)
+    )
+    val core = stripInvisibleNameChars(window).trimEnd()
+    if (core.isBlank()) return fallback
+    if (core.length <= MAX_DISPLAY_NAME_CHARS) return core
+    return capErrorDetailText(core, MAX_DISPLAY_NAME_CHARS)
+}
 
 /**
  * Round 40 Area A F6: bounded testTag suffix for a
@@ -283,7 +405,12 @@ internal fun boundedNonBlankOrNull(
     maxRawChars: Int = MAX_PADDED_NAME_CHARS
 ): String? {
     if (raw == null || raw.length > maxRawChars) return null
-    return raw.takeIf { it.isNotBlank() }
+    // Round 55 Area A F2: name judge — an invisible-
+    // only value reads absent (the fallback beside
+    // it wins), embedded invisibles strip, a legit
+    // padded name still rides verbatim.
+    return stripInvisibleNameChars(raw)
+        .takeIf { it.isNotBlank() }
 }
 
 /** Bounded blank judge: mega reads NOT blank (present
@@ -309,5 +436,8 @@ internal fun boundedTrimmedName(
     if (raw.length > MAX_PADDED_NAME_CHARS) {
         return boundedNameForDisplay(raw, fallback)
     }
-    return raw.trim().ifBlank { fallback }
+    // Round 55 Area A F2: invisible-only reads as
+    // the fallback, embedded invisibles strip.
+    return stripInvisibleNameChars(raw).trim()
+        .ifBlank { fallback }
 }

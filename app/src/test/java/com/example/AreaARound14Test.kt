@@ -611,7 +611,7 @@ class AreaARound14Test {
         val uid = "exists_user"
         assertFalse(db.dailyCountDao().hasAnyDay(uid))
         assertFalse(db.customCounterDao().hasAnyActiveCounter(uid))
-        assertNull(db.dailyCountDao().getEarliestDateKey(uid))
+        assertNull(db.dailyCountDao().getEarliestDateKey(uid, "2026-12-31"))
         assertFalse(repository().hasLocalExistingData(uid))
 
         db.dailyCountDao().upsertDay(
@@ -626,7 +626,7 @@ class AreaARound14Test {
         )
         assertTrue(db.dailyCountDao().hasAnyDay(uid))
         assertEquals(
-            "2026-12-01", db.dailyCountDao().getEarliestDateKey(uid)
+            "2026-12-01", db.dailyCountDao().getEarliestDateKey(uid, "2026-12-31")
         )
         assertTrue(repository().hasLocalExistingData(uid))
 

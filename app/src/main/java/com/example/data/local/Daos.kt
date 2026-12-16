@@ -6,7 +6,9 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
 import com.example.data.BackupCodec
+import com.example.firstSpeakableNameIndex
 import com.example.qa.truncateSurrogateSafe
+import com.example.stripInvisibleNameChars
 import kotlinx.coroutines.flow.Flow
 
 /**
@@ -124,25 +126,34 @@ internal fun healedBoundedMillis(
 /** Round 45 Area A F1/F3: a counter/profile name
  *  the cloud rules (size 1..80) or backup encode
  *  (non-blank span <= 80) refuse. Length judged
- *  first — a mega name is never blank-scanned. */
+ *  first — a mega name is never blank-scanned.
+ *  Round 55 Area A F2: an invisible-only name, or
+ *  one carrying embedded invisibles (RLO spoof),
+ *  also needs heal — the strip judge decides, so
+ *  a legit Urdu ZWNJ name passes byte-identically. */
 internal fun nameNeedsHeal(name: String): Boolean =
-    name.length > 80 || name.isBlank()
+    name.length > 80 ||
+        stripInvisibleNameChars(name) != name ||
+        name.isBlank()
 
 /** Heal a refused name bounded: only the first
- *  80 chars past the leading whitespace are ever
- *  copied. A legit name (<= 80, non-blank) passes
- *  through byte-identically, padding included. */
+ *  80 chars past the leading padding/invisibles
+ *  are ever copied. A legit name (<= 80, speakable,
+ *  no invisibles) passes through byte-identically,
+ *  padding included. */
 internal fun healedName(
     name: String,
     fallback: String
 ): String {
     if (!nameNeedsHeal(name)) return name
-    val first = name.indexOfFirst { !it.isWhitespace() }
+    val first = firstSpeakableNameIndex(name)
     if (first < 0) return fallback
-    return name.substring(
+    val window = name.substring(
         first, minOf(name.length, first + 80)
-    ).truncateSurrogateSafe(80).trimEnd()
-        .ifBlank { fallback }
+    ).truncateSurrogateSafe(80)
+    return stripInvisibleNameChars(
+        stripInvisibleNameChars(window).trimEnd()
+    ).ifBlank { fallback }
 }
 
 internal fun healedCounterName(name: String): String =
@@ -158,12 +169,17 @@ internal fun cleanCounterNameInput(
     input: String,
     existingName: String
 ): String {
-    val first = input.indexOfFirst { !it.isWhitespace() }
+    // Round 55 Area A F2: invisible-only input is
+    // blank input (keeps the existing name healed);
+    // embedded invisibles strip from a real rename.
+    val first = firstSpeakableNameIndex(input)
     if (first < 0) return healedCounterName(existingName)
-    return input.substring(
+    val window = input.substring(
         first, minOf(input.length, first + 80)
-    ).truncateSurrogateSafe(80).trimEnd()
-        .ifBlank { healedCounterName(existingName) }
+    ).truncateSurrogateSafe(80)
+    return stripInvisibleNameChars(
+        stripInvisibleNameChars(window).trimEnd()
+    ).ifBlank { healedCounterName(existingName) }
 }
 
 /** Round 44 Area A F1 + Round 45 F3: corrupt day
@@ -520,8 +536,43 @@ interface DailyCountDao {
     @Query("SELECT EXISTS(SELECT 1 FROM daily_counts WHERE userId = :userId)")
     suspend fun hasAnyDay(userId: String): Boolean
 
-    @Query("SELECT MIN(dateKey) FROM daily_counts WHERE userId = :userId")
-    suspend fun getEarliestDateKey(userId: String): String?
+    // Round 55 Area A F1: earliest VALID dateKey.
+    // Plain MIN let one corrupt key that sorts
+    // first (ancient / not-a-date / mega / NUL-
+    // carrying) shadow every real day — the caller
+    // parsed only that one key, got null, and the
+    // preserved startedAt lost the real earliest
+    // day. The WHERE is the exact BackupCodec
+    // .isValidDateKey shape (length / GLOB / range /
+    // month-day existence incl. leap years, NUL
+    // excluded because SQLite length/GLOB stop at
+    // it); the caller still re-judges the result.
+    @Query(
+        "SELECT MIN(dateKey) FROM daily_counts " +
+            "WHERE userId = :userId AND " +
+            "instr(dateKey, char(0)) = 0 AND " +
+            "length(dateKey) = 10 AND " +
+            "dateKey GLOB " +
+            "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' AND " +
+            "dateKey >= '2000-01-01' AND " +
+            "dateKey <= :maxValidDateKey AND " +
+            "substr(dateKey, 6, 2) BETWEEN '01' AND '12' AND " +
+            "substr(dateKey, 9, 2) BETWEEN '01' AND '31' AND " +
+            "NOT (substr(dateKey, 6, 2) IN ('04', '06', '09', '11') " +
+            "AND substr(dateKey, 9, 2) > '30') AND " +
+            "NOT (substr(dateKey, 6, 2) = '02' AND " +
+            "substr(dateKey, 9, 2) > '29') AND " +
+            "NOT (substr(dateKey, 6, 2) = '02' AND " +
+            "substr(dateKey, 9, 2) = '29' AND (" +
+            "CAST(substr(dateKey, 1, 4) AS INTEGER) % 4 != 0 OR " +
+            "(CAST(substr(dateKey, 1, 4) AS INTEGER) % 100 = 0 " +
+            "AND CAST(substr(dateKey, 1, 4) AS INTEGER) " +
+            "% 400 != 0)))"
+    )
+    suspend fun getEarliestDateKey(
+        userId: String,
+        maxValidDateKey: String
+    ): String?
 
     // S-P3-2: audience resolution only needs three aggregates, not the whole
     // history — the old getAllDays() load grew with every counted day.
