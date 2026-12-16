@@ -533,6 +533,14 @@ interface LocalQaDao {
     )
     suspend fun countExcludingCategory(category: String): Int
 
+    // Round 66 Area C: ids of non-durood rows for the trimmed
+    // cross-file collision guard in importDuroodData.
+    @Query(
+        "SELECT id FROM local_qa " +
+            "WHERE LOWER(TRIM(category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288))) != LOWER(TRIM(:category, char(9,10,11,12,13,28,29,30,31,32,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))"
+    )
+    suspend fun getIdsExcludingCategory(category: String): List<String>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(entities: List<LocalQaEntity>)
 

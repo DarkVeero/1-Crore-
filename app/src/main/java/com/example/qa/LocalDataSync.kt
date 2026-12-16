@@ -1403,15 +1403,21 @@ object LocalDataSync {
         // would REPLACE-overwrite that Q&A, and the next durood
         // delete-by-category would take it with it. Reject the file.
         val existingQaIds = db.localQaDao().getByCategory(DUROOD_CATEGORY)
-            .map { it.id }.toSet()
-        val nonDuroodIds = db.localQaDao().countExcludingCategory(DUROOD_CATEGORY)
-        if (nonDuroodIds > 0) {
-            // Only ids that are not already durood rows can collide.
-            val candidateIds = durood.map { it.id }.filter { it !in existingQaIds }
-            if (candidateIds.any { db.localQaDao().getById(it) != null }) {
-                Log.w(TAG, "Durood import rejected: id collides with a starter QA id")
-                return false
-            }
+            .map { it.id.trim() }.toSet()
+        // Round 66 Area C (P3): trimmed compare via
+        // hasIdCollision — exact getById missed a legacy
+        // padded starter id " x ", the durood row landed,
+        // and every later starter update then rejected on
+        // the starter-side trimmed guard forever.
+        val candidateIds = durood.map { it.id }
+            .filter { it.trim() !in existingQaIds }
+        if (hasIdCollision(
+                candidateIds,
+                db.localQaDao().getIdsExcludingCategory(DUROOD_CATEGORY)
+            )
+        ) {
+            Log.w(TAG, "Durood import rejected: id collides with a starter QA id")
+            return false
         }
         db.withTransaction {
             db.localQaDao().deleteByCategory(DUROOD_CATEGORY)
