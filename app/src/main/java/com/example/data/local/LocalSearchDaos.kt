@@ -303,7 +303,19 @@ fun buildAudienceDarjaQuery(
             // sab/tamam/سب/تمام ke liye).
             "mixed", "every", "any", "sab",
             "tamam", "public", "open",
-            "سب", "تمام"
+            "سب", "تمام",
+            // Round 50 Area C (F3): the
+            // natural both-forms canonical
+            // now accepts must reach the
+            // fetch — co-ed/coed (the coed
+            // sequence pattern matches the
+            // hyphenated spelling too),
+            // unisex, gender neutral, har
+            // kisi ke liye, aam audience
+            // (mixed class rides "mixed").
+            "coed", "unisex", "neutral",
+            "har", "kisi", "aam",
+            "ہر", "کسی", "عام"
         )
     )
     val genderClause = sequenceClause(listOf(audience))

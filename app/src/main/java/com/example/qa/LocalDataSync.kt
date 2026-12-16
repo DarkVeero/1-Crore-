@@ -26,6 +26,9 @@ import com.example.data.local.mergeKeywordsNorm
 import com.example.announcements.isValidHttpUrlWithHost
 import com.example.data.local.normalizeKeywords
 import com.example.data.local.stripArabicDiacritics
+import com.example.data.local.SHARED_BRACKET_PAIRS
+import com.example.data.local.SHARED_LABEL_SEPARATOR_CHARS
+import com.example.data.local.isSharedFoldMark
 import com.example.data.local.MAX_KEYWORDS
 import com.example.data.local.MAX_KEYWORDS_NORM
 import com.example.safeGetString
@@ -1432,35 +1435,15 @@ object LocalDataSync {
             }
             return j
         }
+        // Round 50 Area C (F2): the label judge
+        // reads the ONE shared fold-mark
+        // predicate — it missed U+0300-U+036F,
+        // U+0610-U+0615, U+0674 and U+034F the
+        // fold drops, so حوال\u0301ہ: کتاب kept
+        // its label whole. Spacing/format
+        // controls join as before.
         fun isLabelMark(c: Char): Boolean =
-            c.code in 0x064B..0x065F ||
-                c.code == 0x0670 || c.code == 0x0640 ||
-                c.code in 0x06D6..0x06DC ||
-                c.code in 0x06DF..0x06E4 ||
-                c.code in 0x06E7..0x06E8 ||
-                c.code in 0x06EA..0x06ED ||
-                // Round 48 Area C: BMP variation
-                // selectors inside the label fold
-                // like airaab (see stripArabic-
-                // Diacritics FE00-FE0F).
-                c.code in 0xFE00..0xFE0F ||
-                // Round 49 Area C: the mark family
-                // the shared fold now drops —
-                // half marks FE20-FE2F, symbol
-                // combining 20D0-20FF, small
-                // waw/yeh 06E5/06E6, ligature
-                // marks 0616-061A, U+FFFC and
-                // non-whitespace Cc — inside the
-                // label folds like airaab.
-                c.code in 0xFE20..0xFE2F ||
-                c.code in 0x20D0..0x20FF ||
-                c.code == 0x06E5 || c.code == 0x06E6 ||
-                c.code in 0x0616..0x061A ||
-                c.code == 0xFFFC ||
-                (c.code < 0x20 && c.code !in 9..13 &&
-                    c.code !in 28..31) ||
-                c.code == 0x7F || c.code == 0x85 ||
-                isSpacing(c)
+            isSharedFoldMark(c) || isSpacing(c)
         // Match [word] at [from], letters with any
         // marks/format controls between them,
         // bounded. Returns end index or -1. The
@@ -1525,41 +1508,27 @@ object LocalDataSync {
         // tilde (and fullwidth twins) separate
         // like the colon — "حوالہ = کتاب" kept
         // the label whole.
+        // Round 50 Area C (F4): separators read
+        // the ONE shared table (ordinal dedup
+        // too) — slash/underscore/plus/
+        // asterisk/backslash separate like the
+        // colon (حوالہ/کتاب kept its label,
+        // حوالہ / کتاب stranded "/ کتاب").
         fun isSeparator(c: Char): Boolean =
-            c == ':' || c == '：' || c == '﹕' ||
-                c == '۔' || c == '.' || c == '-' ||
-                c == '–' || c == '—' ||
-                c == '؛' || c == ';' || c == '；' ||
-                c == '\u060C' || c == ',' ||
-                c == '\uFF0C' ||
-                c == '=' || c == '\uFF1D' ||
-                c == '|' || c == '\uFF5C' ||
-                c == '~' || c == '\uFF5E'
+            c in SHARED_LABEL_SEPARATOR_CHARS
         // Round 49 Area C: angle, double-angle,
         // corner, tortoise-shell and single
         // guillemet pairs wrap like the rest.
-        fun closingFor(open: Char): Char = when (open) {
-            '(' -> ')'
-            '[' -> ']'
-            '\uFF08' -> '\uFF09'
-            '\u3010' -> '\u3011'
-            '\u00AB' -> '\u00BB'
-            '\uFF3B' -> '\uFF3D'
-            '\uFF5B' -> '\uFF5D'
-            '\u3008' -> '\u3009'
-            '\u300A' -> '\u300B'
-            '\u300C' -> '\u300D'
-            '\u3014' -> '\u3015'
-            '\u2039' -> '\u203A'
-            else -> '}'
-        }
+        // Round 50 Area C (F4): bracket pairs
+        // read the ONE shared table (ordinal
+        // dedup too) — 〖〗/〘〙/〚〛/｢｣/⟪⟫ wrap
+        // like the rest, matching closer only.
+        fun closingFor(open: Char): Char =
+            SHARED_BRACKET_PAIRS
+                .firstOrNull { it.first == open }
+                ?.second ?: '}'
         fun isOpeningBracket(c: Char): Boolean =
-            c in "([{" || c == '\uFF08' ||
-                c == '\u3010' || c == '\u00AB' ||
-                c == '\uFF3B' || c == '\uFF5B' ||
-                c == '\u3008' || c == '\u300A' ||
-                c == '\u300C' || c == '\u3014' ||
-                c == '\u2039'
+            SHARED_BRACKET_PAIRS.any { it.first == c }
         var valueStart = skipSpacing(0)
         val wrapping = mutableListOf<Char>()
         var labelsStripped = 0

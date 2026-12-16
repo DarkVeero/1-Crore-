@@ -208,17 +208,38 @@ internal fun canonicalLanguageCode(raw: String): String? {
             raw.trim().lowercase(Locale.ROOT)
         ).split(Regex("[^\\p{L}\\p{N}]+"))
         .filter { it.isNotEmpty() }
-    val base = tokens.firstOrNull() ?: return null
+    // Round 50 Area C (F5): a language-word
+    // prefix names the language after it —
+    // اللغة العربية (folded اللغہ العربیہ)
+    // dropped whole on config (sole entry =
+    // empty picker) and stored non-canonical
+    // on import, and زبان اردو likewise,
+    // while اردو زبان already read ur. The
+    // prefix drops and the next token judges.
+    val effective =
+        if (tokens.size >= 2 &&
+            tokens[0] in setOf(
+                "\u0627\u0644\u0644\u063a\u06c1",
+                "\u0644\u063a\u06c1",
+                "\u0632\u0628\u0627\u0646",
+                "language", "lang"
+            )
+        ) {
+            tokens.drop(1)
+        } else {
+            tokens
+        }
+    val base = effective.firstOrNull() ?: return null
     // Round 49 Area C: "Roman Urdu" /
     // رومن اردو is Urdu in Latin script — the
     // first token alone ("roman" / رومن) named
     // no language and dropped whole on config
     // and stored non-canonical on import.
-    if (tokens.size >= 2 &&
-        ((tokens[0] == "roman" &&
-            tokens[1] == "urdu") ||
-            (tokens[0] == "\u0631\u0648\u0645\u0646" &&
-                tokens[1] ==
+    if (effective.size >= 2 &&
+        ((effective[0] == "roman" &&
+            effective[1] == "urdu") ||
+            (effective[0] == "\u0631\u0648\u0645\u0646" &&
+                effective[1] ==
                 "\u0627\u0631\u062f\u0648"))
     ) {
         return "ur"
@@ -237,7 +258,12 @@ internal fun canonicalLanguageCode(raw: String): String? {
         // tail ("العربية (Arabic)").
         "\u0627\u0644\u0639\u0631\u0628\u06cc\u06c1" -> "ar"
         "ps", "pashto", "pushto",
+        // Round 50 Area C (F5): pakhto/pukhto
+        // spellings and پختو beside پشتو
+        // (Urdu spelling) / پښتو (own script).
+        "pakhto", "pukhto",
         "\u067e\u0634\u062a\u0648",
+        "\u067e\u062e\u062a\u0648",
         // Round 49 Area C: پښتو, Pashto in its
         // own script (ښ, not ش).
         "\u067e\u069a\u062a\u0648" -> "ps"

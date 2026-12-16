@@ -9,7 +9,11 @@ import com.example.data.local.BOOK_VOLUME_WORD_PATTERN
 import com.example.data.local.BOOK_VOLUME_REVERSED_WORD_PATTERN
 import com.example.data.local.BOOK_VOLUME_REVERSED_SINGULAR_PATTERN
 import com.example.data.local.BOOK_VOLUME_WORD_NUMBER_GAP
-import com.example.data.local.BOOK_VOLUME_RANGE_SEPARATOR_PATTERN
+import com.example.data.local.BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN
+import com.example.data.local.SHARED_BRACKET_PAIRS
+import com.example.data.local.SHARED_LABEL_SEPARATOR_CHARS
+import com.example.data.local.cleanNullText
+import com.example.data.local.cleanNullTextOrNull
 import com.example.data.local.combinedBookVolumeNumbers
 import com.example.data.local.isCombinedLikeBookVolume
 import com.example.data.local.titleHasCombinedLikeBookVolume
@@ -406,7 +410,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // Round 49 Area C: "mixed" beside
                 // audience/gender (or a gender) is
                 // both audiences, like "both".
-                "mixed"
+                "mixed",
+                // Round 50 Area C (F3): coed /
+                // unisex name both audiences by
+                // themselves, like "both" — a
+                // content word beside them
+                // ("unisex knowledge") still
+                // stays raw via the filler rule.
+                "coed", "unisex"
             )
             val hasBoth = tokens.any { it in bothWords }
             val boys = audienceWordsMatch(
@@ -448,7 +459,20 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // liye" / "sab ke liye" / سب کے لیے
                 // read raw and filtered out whole.
                 "ke", "liye", "کے", "لیے",
-                "سب", "تمام"
+                "سب", "تمام",
+                // Round 50 Area C (F3): natural
+                // both-form filler — "mixed
+                // class", "co-ed" (co + ed),
+                // "gender neutral", "har kisi
+                // ke liye" / ہر کسی کے لیے,
+                // "aam audience" / عام audience
+                // read raw and dropped from both
+                // darja lists. A content word
+                // ("general knowledge") is still
+                // no filler and stays raw.
+                "class", "co", "ed", "neutral",
+                "har", "kisi", "aam",
+                "ہر", "کسی", "عام"
             )
             // Round 49 Area C: natural both-forms
             // with NO both-word — a quantifier
@@ -465,7 +489,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // content word keeps the form raw.
             val quantifiers = setOf(
                 "every", "each", "any", "sab",
-                "tamam", "سب", "تمام"
+                "tamam", "سب", "تمام",
+                // Round 50 Area C (F3): har/aam
+                // (ہر/عام) quantify like sab —
+                // "har kisi ke liye", "aam
+                // audience" are both audiences;
+                // "har teacher" stays raw.
+                "har", "aam", "ہر", "عام"
             )
             val naturalBoth =
                 tokens.all {
@@ -488,6 +518,19 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                                 "audience", "gender",
                                 "genders"
                             )
+                        }) ||
+                        // Round 50 Area C (F3):
+                        // "co-ed" / "co ed" and
+                        // "gender neutral" name
+                        // both audiences with no
+                        // both-word.
+                        (tokens.any { it == "co" } &&
+                            tokens.any { it == "ed" }) ||
+                        (tokens.any {
+                            it == "gender" ||
+                                it == "genders"
+                        } && tokens.any {
+                            it == "neutral"
                         })
                     )
             return when {
@@ -1996,8 +2039,100 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         limit: Int = MAX_SET_RESULTS
     ): List<BookEntry> {
         val out = mutableListOf<BookEntry>()
+        // Round 50 Area C (F8): cheap raw-row
+        // pre-filter before toBookEntry() — a
+        // 5,000-row over-fetch of false forms
+        // ("general knowledge" x5,000) paid the
+        // full conversion (keywords JSON parse +
+        // normalise, volume judge, URL build)
+        // for every row on every audience
+        // search, though the audience/type/
+        // stored-darja decisions read only raw
+        // fields. The pre-filter only ever
+        // REJECTS on a decision matchesFilters
+        // makes from those same raw fields
+        // (entry.audience/type/darja are these
+        // fields cleaned exactly as below);
+        // anything undecided converts and
+        // judges whole, so results are
+        // identical. Audience decisions memoise
+        // per distinct raw value in the fetch.
+        // Residual, explicit: past 5,000 newest
+        // false forms in one darja a genuine
+        // row is still unreachable — shipped
+        // data's largest darja is 362 rows, and
+        // the bound is not raised unboundedly.
+        val audiencePassCache =
+            mutableMapOf<String, Boolean>()
+        fun audiencePrePasses(
+            entity: LocalBookEntity
+        ): Boolean {
+            val aud = filters.audience ?: return true
+            val raw = cleanNullTextOrNull(entity.audience)
+                ?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return true // keyword fallback decides
+            return audiencePassCache.getOrPut(raw) {
+                val entryAudience =
+                    canonicalAudienceValue(raw)
+                        ?: raw.lowercase(Locale.ROOT)
+                entryAudience == aud ||
+                    entryAudience in BOTH_AUDIENCES
+            }
+        }
+        fun typePrePasses(
+            entity: LocalBookEntity
+        ): Boolean {
+            if (!filters.typeIsHard) return true
+            val cleanType = cleanNullText(entity.type)
+                .trim().lowercase(Locale.ROOT)
+                .ifBlank { "book" }
+            return cleanType == filters.requestedType
+        }
+        fun darjaPrePasses(
+            entity: LocalBookEntity
+        ): Boolean {
+            val label = filters.darjaLabel ?: return true
+            // The stored-field decisions of
+            // entryDarjaMatches, in its order;
+            // no decision = title/keywords decide
+            // after conversion.
+            val storedDarja =
+                cleanNullText(entity.darja).trim()
+            if (storedDarja.isNotEmpty() &&
+                storedDarja in DARJA_ROMAN_WORDS
+            ) return storedDarja == label
+            if (storedDarja == label) return true
+            if (storedDarja.isNotEmpty()) {
+                parseDarja(storedDarja)?.let {
+                    return it == label
+                }
+            }
+            val storedYearUr =
+                cleanNullTextOrNull(entity.yearUr)
+                    ?.trim().orEmpty()
+            if (storedYearUr.isNotEmpty() &&
+                storedYearUr in DARJA_ROMAN_WORDS
+            ) return storedYearUr == label
+            if (storedYearUr == label) return true
+            if (storedYearUr.isNotEmpty()) {
+                parseDarja(storedYearUr)?.let {
+                    return it == label
+                }
+            }
+            darjaLabelForYear(
+                cleanNullTextOrNull(entity.year)?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+            )?.let { return it == label }
+            return true
+        }
         for (entity in entities) {
             if (out.size >= limit) break
+            if (!audiencePrePasses(entity) ||
+                !typePrePasses(entity) ||
+                !darjaPrePasses(entity)
+            ) {
+                continue
+            }
             val entry = entity.toBookEntry()
             if (matchesFilters(entry, filters)) {
                 out += entry
@@ -2788,8 +2923,8 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 Regex(
                     "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)" +
                         "[\\s\\-:_]*\\(?\\s*-?\\d+(?:\\.\\d+)?" +
-                        "(?:\\s*(?:/|" +
-                            BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+                        "(?:\\s*(?:" +
+                            BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
                             "|,|،)\\s*-?\\d+" +
                         "(?:\\.\\d+)?)+\\)?"
                 ),
@@ -2806,8 +2941,8 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // generic-جز tail guard preserved.
                 Regex(
                     "(?i)\\(?\\s*-?\\d+(?:\\.\\d+)?" +
-                        "(?:\\s*(?:/|" +
-                            BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+                        "(?:\\s*(?:" +
+                            BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
                             "|,|،)\\s*-?\\d+" +
                         "(?:\\.\\d+)?)+\\)?[\\s\\-_:]*" +
                         "(?:$BOOK_VOLUME_REVERSED_WORD_PATTERN)" +
@@ -2839,25 +2974,39 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // ()/[]/{} (part \uFF3Bfirst and
         // second\uFF3D parsed {1,2} but stripped
         // nothing); the closer must match.
-        val ordinalBracketPairs = listOf(
-            "(" to ")", "[" to "]", "{" to "}",
-            "\uFF08" to "\uFF09",
-            "\uFF3B" to "\uFF3D",
-            "\uFF5B" to "\uFF5D",
-            "\u3010" to "\u3011",
-            "\u00AB" to "\u00BB",
-            "\u3008" to "\u3009",
-            "\u300A" to "\u300B",
-            "\u300C" to "\u300D",
-            "\u3014" to "\u3015",
-            "\u2039" to "\u203A"
-        )
+        // Round 50 Area C (F4): the ONE shared
+        // bracket-pair table (hawala wraps read
+        // it too) — 〖〗/〘〙/〚〛/｢｣/⟪⟫ strip
+        // like the rest; the closer must match.
+        val ordinalBracketPairs =
+            SHARED_BRACKET_PAIRS.map {
+                it.first.toString() to
+                    it.second.toString()
+            }
         fun bracketedOrdinalSpan(inner: String): String =
             "(?:" + ordinalBracketPairs.joinToString("|") {
                 (open, close) ->
                 Regex.escape(open) + "\\s*" + inner +
                     "\\s*" + Regex.escape(close)
             } + "|" + inner + ")"
+        // Round 50 Area C (F4): ordinal separators
+        // and volume-word gaps read the ONE shared
+        // separator table (hawala separators too)
+        // plus the minus/tilde range families —
+        // * # @ % ^ between ordinals and & + ~ ;
+        // in the volume-word gap ("part&first and
+        // second" parsed {1,2} but stranded the
+        // tail) strip like the parse splits them.
+        val sharedSepClassChars =
+            (SHARED_LABEL_SEPARATOR_CHARS +
+                "\u2212\u2010\u2011\u2012\u2015" +
+                "\uFE63\uFF0D\u2043" +
+                "\u301C\u2053\u223C" +
+                "\u3001\u3002")
+                .map { c ->
+                    if (c in "\\]^-") "\\$c"
+                    else c.toString()
+                }.joinToString("")
         if (ordinalPairVolumes.isNotEmpty()) {
             // Round 42 Area C (F12): strip the whole
             // ordinal list/range span, either order —
@@ -2898,13 +3047,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // U+301C, swung U+2053, tilde
             // operator U+223C) strips like '~'.
             val ordinalSepChars =
-                ",،.&/+\\-–—~\\u2212\\u2010\\u2011" +
-                    "\\u2012\\u2015\\uFE63\\uFF0D" +
-                    "\\u2043:;۔\\uFF0C\\uFF1B\\uFF1A" +
-                    "\\uFF0F\\uFF06\\uFF0B\\uFF5E" +
-                    "\\u061B\\u3001\\u3002" +
-                    "\\\\_=|\\uFF3C\\uFF3F\\uFF1D" +
-                    "\\uFF5C\\u301C\\u2053\\u223C"
+                sharedSepClassChars
             val ordinalSep =
                 "(?:\\s*(?:[$ordinalSepChars]\\s*)+" +
                     "(?:(?:و|تا|wa|and|ta|to)" +
@@ -2947,14 +3090,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             base = base.replace(
                 Regex(
                     "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
-                        "[\\s\\-_:,،.۔/\\\\_=|\\uFF0F\\uFF3C\\uFF3F\\uFF1D\\uFF5C]*" +
+                        "[\\s$sharedSepClassChars]*" +
                         bracketedOrdinalList
                 ),
                 ""
             ).replace(
                 Regex(
                     "(?i)" + bracketedOrdinalList +
-                        "[\\s\\-_:,،.۔/\\\\_=|\\uFF0F\\uFF3C\\uFF3F\\uFF1D\\uFF5C]+" +
+                        "[\\s$sharedSepClassChars]+" +
                         "($BOOK_VOLUME_WORD_PATTERN)"
                 ),
                 ""
@@ -3030,14 +3173,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             base = base.replace(
                 Regex(
                     "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
-                        "[\\s\\-_:,،/\\\\_=|\\uFF0F\\uFF3C\\uFF3F\\uFF1D\\uFF5C]*" +
+                        "[\\s$sharedSepClassChars]*" +
                         bracketedOrdinal
                 ),
                 ""
             ).replace(
                 Regex(
                     "(?i)" + bracketedOrdinal +
-                        "[\\s\\-_:,،/\\\\_=|\\uFF0F\\uFF3C\\uFF3F\\uFF1D\\uFF5C]+($BOOK_VOLUME_WORD_PATTERN)"
+                        "[\\s$sharedSepClassChars]+($BOOK_VOLUME_WORD_PATTERN)"
                 ),
                 ""
             )
@@ -3096,8 +3239,8 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         combinedVolumes: Set<Int>
     ): String {
         val phrase = Regex(
-            "\\(?\\s*(\\d+)(?:\\s*(?:/|" +
-                BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+            "\\(?\\s*(\\d+)(?:\\s*(?:" +
+                BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
                 ")\\s*(\\d+))+\\s*\\)?"
         )
         return phrase.replace(base) { match ->

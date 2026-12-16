@@ -119,6 +119,96 @@ internal fun normalizeKeywords(
 internal const val MAX_KEYWORD_RAW_SCAN_CHARS = 8_192
 internal const val MAX_KEYWORD_FOLD_CHARS = 512
 
+// Round 50 Area C (F2/F4): ONE mark predicate and
+// ONE bracket/separator table, shared by the fold
+// below, the hawala label judge (LocalDataSync)
+// and the ordinal dedup strip (BookRepository),
+// so the three can never drift again — the hawala
+// judge missed U+0300-U+036F / U+0610-U+0615 /
+// U+0674 / U+034F the fold drops (حوال\u0301ہ:
+// kept its label whole), and bracket pairs /
+// separators landed in one judge at a time.
+// Round 50 Area C (F2): the fold also drops the
+// Mongolian variation selectors U+180B-U+180D,
+// the combining supplements U+1AB0-U+1AFF and
+// U+1DC0-U+1DFF, U+0488/U+0489, U+06DE/U+06E9
+// and U+FFFD — طالب\u180Bہ split exactly like
+// the variation selectors before it.
+internal fun isSharedFoldMark(ch: Char): Boolean {
+    val code = ch.code
+    return code in 0x064B..0x065F ||
+        code == 0x0670 || code == 0x0640 ||
+        code in 0x06D6..0x06DC ||
+        code in 0x06DF..0x06E4 ||
+        code == 0x06E5 || code == 0x06E6 ||
+        code in 0x06E7..0x06E8 ||
+        code in 0x06EA..0x06ED ||
+        code == 0x06DE || code == 0x06E9 ||
+        code == 0x200C || code == 0x200D ||
+        code in 0x0610..0x0615 ||
+        code in 0x0616..0x061A ||
+        code in 0x2060..0x2064 ||
+        code == 0xFEFF || code == 0x00AD ||
+        code == 0x061C ||
+        code == 0x200E || code == 0x200F ||
+        code in 0x202A..0x202E ||
+        code in 0x2066..0x2069 ||
+        code in 0xFE00..0xFE0F ||
+        code in 0xFE20..0xFE2F ||
+        code in 0x20D0..0x20FF ||
+        code == 0xFFFC || code == 0xFFFD ||
+        (code < 0x20 && code !in 9..13 &&
+            code !in 28..31) ||
+        code == 0x7F || code == 0x85 ||
+        code == 0x0621 || code == 0x0674 ||
+        code in 0x0300..0x036F ||
+        code == 0x02BF || code == 0x02BE ||
+        code in 0x180B..0x180D ||
+        code == 0x180E || code == 0x034F ||
+        code in 0x1AB0..0x1AFF ||
+        code in 0x1DC0..0x1DFF ||
+        code == 0x0488 || code == 0x0489
+}
+
+// Round 50 Area C (F4): every bracket pair that
+// wraps a hawala label or an ordinal volume —
+// 〖〗 (U+3016/17), 〘〙, 〚〛, ｢｣ and ⟪⟫ join
+// the pairs Rounds 47-49 landed one at a time.
+internal val SHARED_BRACKET_PAIRS:
+    List<Pair<Char, Char>> = listOf(
+        '(' to ')', '[' to ']', '{' to '}',
+        '\uFF08' to '\uFF09',
+        '\uFF3B' to '\uFF3D',
+        '\uFF5B' to '\uFF5D',
+        '\u3010' to '\u3011',
+        '\u00AB' to '\u00BB',
+        '\u3008' to '\u3009',
+        '\u300A' to '\u300B',
+        '\u300C' to '\u300D',
+        '\u3014' to '\u3015',
+        '\u2039' to '\u203A',
+        '\u3016' to '\u3017',
+        '\u3018' to '\u3019',
+        '\u301A' to '\u301B',
+        '\uFF62' to '\uFF63',
+        '\u27EA' to '\u27EB'
+    )
+
+// Round 50 Area C (F4): every separator char
+// between a hawala label and its value, and
+// between ordinal volumes / a volume word and
+// its ordinal — slash, underscore, plus,
+// asterisk and backslash (حوالہ/کتاب kept its
+// label, حوالہ / کتاب stranded "/ کتاب") and
+// * # @ % ^ join the colon family.
+internal const val SHARED_LABEL_SEPARATOR_CHARS =
+    ":\uFF1A\uFE55\u06D4.-\u2013\u2014" +
+        "\u061B;\uFF1B\u060C,\uFF0C" +
+        "=\uFF1D|\uFF5C~\uFF5E" +
+        "/\uFF0F_\uFF3F+\uFF0B*\uFF0A" +
+        "\\\uFF3C&\uFF06#\uFF03@\uFF20" +
+        "%\uFF05^\uFF3E"
+
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
  * (airaab) for SEARCH matching only — display text is never
@@ -257,81 +347,12 @@ internal fun stripArabicDiacritics(text: String): String =
                 Character.getType(codePoint) ==
                     Character.FORMAT.toInt() ||
                     codePoint in 0xE0100..0xE01EF ||
-                    ch.code == 0x180E ||
-                    ch.code == 0x034F ||
-                ch.code in 0x064B..0x065F || // tanwin, harakat, shadda, sukun
-                    ch.code == 0x0670 || // superscript alef
-                    ch.code == 0x0640 || // tatweel (kashida)
-                    ch.code in 0x06D6..0x06DC || // Quranic marks
-                    ch.code in 0x06DF..0x06E4 ||
-                    // Round 49 Area C: U+06E5/U+06E6
-                    // (small waw/yeh) were the gap in
-                    // the Quranic-mark ranges above.
-                    ch.code == 0x06E5 ||
-                    ch.code == 0x06E6 ||
-                    ch.code in 0x06E7..0x06E8 ||
-                    ch.code in 0x06EA..0x06ED ||
-                    ch.code == 0x200C || // ZWNJ (Round 28)
-                    ch.code == 0x200D || // ZWJ (Round 29)
-                    // Round 30 Area C (P3): honorific marks
-                    // (U+0610-U+0615), bidi marks/controls/
-                    // isolates, variation selectors.
-                    ch.code in 0x0610..0x0615 ||
-                    // Round 49 Area C: U+0616-U+061A
-                    // (small high ligature marks) are
-                    // the same family, one block on.
-                    ch.code in 0x0616..0x061A ||
-                    // Round 45 Area C: invisible format
-                    // controls join like ZWNJ/ZWJ — a
-                    // word joiner / BOM / soft hyphen /
-                    // Arabic letter mark inside a word
-                    // (م\u2060طالبہ, طالب\u2060ان) split
-                    // the segment and defeated the
-                    // audience segment refusals.
-                    ch.code in 0x2060..0x2064 ||
-                    ch.code == 0xFEFF || ch.code == 0x00AD ||
-                    ch.code == 0x061C ||
-                    ch.code == 0x200E || ch.code == 0x200F ||
-                    ch.code in 0x202A..0x202E ||
-                    ch.code in 0x2066..0x2069 ||
-                    // Round 48 Area C: the WHOLE BMP
-                    // variation-selector block drops,
-                    // not only FE0E/FE0F — طالب\uFE00ہ
-                    // read boys (طالب alone), م\uFE00حل
-                    // missed guide and ش\uFE00رح
-                    // imported non-canonical.
-                    ch.code in 0xFE00..0xFE0F ||
-                    // Round 49 Area C: combining half
-                    // marks (U+FE20-U+FE2F) and the
-                    // symbol combining block
-                    // (U+20D0-U+20FF) split a segment
-                    // exactly like a variation
-                    // selector — طالب\uFE20ہ read boys
-                    // (طالب alone), م\uFE20حل read
-                    // guide (حل alone), ش\uFE20رح
-                    // imported non-canonical. The
-                    // object replacement character
-                    // U+FFFC and non-whitespace
-                    // control chars (Cc: NUL, BEL,
-                    // DEL, NEL) inside a word did the
-                    // same; whitespace Cc (tab/LF/VT/
-                    // FF/CR, FS-GS-RS-US) stays a
-                    // separator, never glue.
-                    ch.code in 0xFE20..0xFE2F ||
-                    ch.code in 0x20D0..0x20FF ||
-                    ch.code == 0xFFFC ||
-                    (ch.code < 0x20 &&
-                        ch.code !in 9..13 &&
-                        ch.code !in 28..31) ||
-                    ch.code == 0x7F ||
-                    ch.code == 0x85 ||
-                    ch.code == 0x0621 || // ء bare hamza
-                    // Round 31 Area C (P4): high hamza ٴ
-                    // drops like ء; Latin combining marks
-                    // (decomposed macrons/accents) drop.
-                    ch.code == 0x0674 ||
-                    ch.code in 0x0300..0x036F ||
-                    ch.code == 0x02BF || ch.code == 0x02BE -> Unit
+                    // Round 50 Area C (F2): the ONE
+                    // shared mark predicate (see
+                    // isSharedFoldMark) — the hawala
+                    // label judge reads the same
+                    // table, so they cannot drift.
+                    isSharedFoldMark(ch) -> Unit
                 // Round 29 Area C (P3): presentation forms.
                 ch == '\uFDF2' -> append("\u0627\u0644\u0644\u06C1") // ﷲ -> اللہ
                 ch == '\uFDFA' -> append("\u0635\u0644\u0648\u06C1") // ﷺ -> صلوہ
@@ -1205,10 +1226,33 @@ private fun bareOrdinalVolumeField(clean: String): Int? {
 // Every digit combined judge (safe / like / equal /
 // unsafe key / phrase extractor / dedup strip)
 // reads this one pattern, so they cannot drift.
+// Round 50 Area C (F1): WORD range separators
+// join the digit pattern — "جلد 3 to 5" /
+// "3 ta 5" / "3 se 5" / "3 سے 5" carried no
+// combined set (only تا was known), so the
+// prefix capture took volume 3 and import
+// canonicalised the range to "3" for good,
+// while the ordinal twin "first to third"
+// already ranged. List separators and/&/+
+// ("3 and 4" / "3 & 4" / "3+4") name exactly
+// those volumes, like the slash list and the
+// ordinal "first and second". The volume word
+// still must name the phrase in a title/query
+// (the extractor guard), so a legit title's
+// "and"/"+" away from a volume word is never
+// a volume range; a digit must follow the
+// separator, so "jild 3 and counting" and
+// "jild 3 today 5" stay single volume 3.
 internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
     "-|–|—|~|\\uFF5E|\\u301C|\\u2053|\\u223C|" +
         "\\u2212|\\u2010|\\u2011|\\u2012|\\u2015|" +
-        "\\uFE63|\\uFF0D|\\u2043|تا"
+        "\\uFE63|\\uFF0D|\\u2043|تا|سے|" +
+        "(?i:to|ta|se)"
+internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =
+    "/|&|\\+|\\uFF06|\\uFF0B|(?i:and)"
+internal const val BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN =
+    BOOK_VOLUME_LIST_SEPARATOR_PATTERN + "|" +
+        BOOK_VOLUME_RANGE_SEPARATOR_PATTERN
 
 private fun combinedVolumeBody(clean: String): String {
     var body = clean.replace(
@@ -1249,8 +1293,8 @@ internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
     val body = combinedVolumeBody(normalizeUrduDigits(clean))
     if (!body.matches(
             Regex(
-                "^\\d+(?:\\s*(?:/|" +
-                    BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+                "^\\d+(?:\\s*(?:" +
+                    BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
                     ")\\s*\\d+)+$"
             )
         )
@@ -1261,11 +1305,20 @@ internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
         values.any { it !in 1..MAX_BOOK_VOLUME }
     ) return emptySet()
     val separators = Regex(
-        "/|" + BOOK_VOLUME_RANGE_SEPARATOR_PATTERN
+        BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN
     ).findAll(body)
         .map { it.value }.toList()
+    // Round 50 Area C (F1): an all-list phrase
+    // (slash/and/&/+) is exactly its numbers; a
+    // single range separator spans; mixed
+    // list+range stays unsafe, like slash+hyphen.
+    val listSeparators = setOf(
+        "/", "&", "+", "\uFF06", "\uFF0B", "and"
+    )
     return when {
-        separators.all { it == "/" } ->
+        separators.all {
+            it.lowercase(Locale.ROOT) in listSeparators
+        } ->
             values.toSet().takeIf { it.size >= 2 } ?: emptySet()
         separators.size == 1 && values.size == 2 -> {
             val lo = minOf(values[0], values[1])
@@ -1300,8 +1353,8 @@ internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
 // are UNSAFE combined labels, never safe sets.
 private val COMBINED_LIKE_BODY = Regex(
     "^\\(?\\s*-?\\d+(?:\\.\\d+)?" +
-        "(?:\\s*(?:/|" +
-        BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+        "(?:\\s*(?:" +
+        BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
         "|,|،)\\s*-?\\d+(?:\\.\\d+)?)+\\)?$"
 )
 
@@ -1322,8 +1375,8 @@ private fun equalCombinedVolumeNumber(raw: String?): Int? {
     val body = combinedVolumeBody(normalizeUrduDigits(clean))
     if (!body.matches(
             Regex(
-                "^\\d+(?:\\s*(?:/|" +
-                    BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+                "^\\d+(?:\\s*(?:" +
+                    BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
                     "|,|،)\\s*\\d+)+$"
             )
         )
@@ -1356,6 +1409,14 @@ internal fun unsafeCombinedBookVolumeKey(raw: String?): String? {
         normalizeUrduDigits(clean)
     ).replace(Regex("\\s+"), "")
         .replace('،', ',')
+        // Round 50 Area C (F1): list separators
+        // (and/&/+) key as slash, word ranges
+        // (to/ta/se/سے) as hyphen, like their
+        // punctuation twins.
+        .replace(
+            Regex(BOOK_VOLUME_LIST_SEPARATOR_PATTERN),
+            "/"
+        )
         .replace(
             Regex(BOOK_VOLUME_RANGE_SEPARATOR_PATTERN),
             "-"
@@ -1392,8 +1453,8 @@ internal fun combinedLikePhraseBody(text: String?): String? {
     val clean = cleanNullTextOrNull(text)?.trim() ?: return null
     val normalized = normalizeUrduDigits(clean)
     val body = "-?\\d+(?:\\.\\d+)?" +
-        "(?:\\s*(?:/|" +
-        BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+        "(?:\\s*(?:" +
+        BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
         "|,|،)\\s*-?\\d+(?:\\.\\d+)?)+"
     Regex(
         // Round 39 Area C (F6): جلد نمبر 3/4 extracts

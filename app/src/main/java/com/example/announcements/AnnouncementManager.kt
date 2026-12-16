@@ -234,6 +234,20 @@ internal object OrderedIdListStore {
     // fraction / 10 exponent) — a mega zero
     // run inside the scan limit never copies
     // and never rejects on length alone.
+    // Round 50 Area C (F6): ONE stamp-text scan
+    // bound for the parser and every cheap
+    // judge — past 8,192 chars (a long zero run
+    // before the millis) the parser took its
+    // default while the cheap slot judge
+    // streamed the span and read the millis, so
+    // the two disagreed on the same stamp. The
+    // judge streams without copying and bounds
+    // significant digits, so the shared bound
+    // is the slot raw cap; past it both sides
+    // reject/default together.
+    internal const val MAX_STAMP_TEXT_CHARS =
+        4_000_000
+
     internal fun parseBoundedStampChars(
         next: () -> Char?
     ): Long? {
@@ -287,7 +301,26 @@ internal object OrderedIdListStore {
             }
         }
         while (true) {
-            val c = next() ?: break
+            val rawChar = next() ?: break
+            // Round 50 Area C (F6): Urdu /
+            // Arabic-Indic (and fullwidth)
+            // digits fold to ASCII in the ONE
+            // stamp judge — {"seconds":
+            // "۱۷۶۷۲۲۵۶۰۰"} and a bare Urdu-digit
+            // stamp took the default (a future
+            // endsAt reloaded expired) while
+            // their numeric twins parsed. Every
+            // stamp path (parser, cheap slot,
+            // field scan) reads this judge.
+            val c = when (rawChar) {
+                in '\u06F0'..'\u06F9' ->
+                    '0' + (rawChar - '\u06F0')
+                in '\u0660'..'\u0669' ->
+                    '0' + (rawChar - '\u0660')
+                in '\uFF10'..'\uFF19' ->
+                    '0' + (rawChar - '\uFF10')
+                else -> rawChar
+            }
             when (state) {
                 0 -> when {
                     c.isWhitespace() -> Unit
@@ -421,6 +454,12 @@ internal object OrderedIdListStore {
                 }
     }
     internal fun parseBoundedStampText(text: String): Long? {
+        // Round 50 Area C (F6): the shared bound
+        // judges here too, so no caller can
+        // drift from the cheap judges.
+        if (text.length > MAX_STAMP_TEXT_CHARS) {
+            return null
+        }
         var index = 0
         return parseBoundedStampChars {
             if (index < text.length) {
@@ -441,6 +480,9 @@ internal object OrderedIdListStore {
         end: Int,
         decodeEscapes: Boolean
     ): Long? {
+        if (end - start > MAX_STAMP_TEXT_CHARS) {
+            return null
+        }
         var index = start
         return parseBoundedStampChars {
             if (index >= end) {
@@ -549,9 +591,17 @@ internal object OrderedIdListStore {
             start: Int,
             end: Int,
             decodeEscapes: Boolean
-        ): Long? = parseBoundedStampSpan(
-            raw, start, end, decodeEscapes
-        )
+        ): Long? =
+            // Round 50 Area C (F6): past the
+            // shared stamp bound the cheap
+            // judge rejects like the parser.
+            if (end - start > MAX_STAMP_TEXT_CHARS) {
+                null
+            } else {
+                parseBoundedStampSpan(
+                    raw, start, end, decodeEscapes
+                )
+            }
         // String token at [start] (a quote): decoded
         // content (null past 64 chars) to end index.
         // Round 46 Area C: cheaper — scan to the
@@ -3452,7 +3502,14 @@ object AnnouncementParser {
     ): Long? = when (raw) {
         is Number -> raw.toDouble()
             .takeIf { it.isFinite() }?.toLong()
-        is String -> if (raw.length <= 8_192) {
+        // Round 50 Area C (F6): the shared
+        // stamp bound (see MAX_STAMP_TEXT_CHARS)
+        // — a >8,192-zero seconds string parses
+        // like the cheap judge reads it.
+        is String -> if (
+            raw.length <=
+            OrderedIdListStore.MAX_STAMP_TEXT_CHARS
+        ) {
             OrderedIdListStore
                 .parseBoundedStampText(raw)
         } else {
@@ -3599,7 +3656,14 @@ object AnnouncementParser {
                     // millis. Scan capped at 8,192;
                     // anything else past the cap
                     // keeps the default.
-                    val cheap = if (raw.length <= 8_192) {
+                    // Round 50 Area C (F6): the
+                    // shared stamp bound, not
+                    // 8,192 — cheap judge and
+                    // parser agree past it.
+                    val cheap = if (
+                        raw.length <= OrderedIdListStore
+                            .MAX_STAMP_TEXT_CHARS
+                    ) {
                         OrderedIdListStore
                             .parseBoundedStampText(raw)
                     } else {
@@ -3630,6 +3694,13 @@ object AnnouncementParser {
                     ?: numericText.toDoubleOrNull()
                         ?.takeIf { it.isFinite() }
                         ?.toLong()
+                    // Round 50 Area C (F6): a bare
+                    // Urdu/Arabic-Indic digit stamp
+                    // judges by the shared stamp
+                    // parser (ASCII forms above keep
+                    // their exact old reading).
+                    ?: OrderedIdListStore
+                        .parseBoundedStampText(trimmed)
                 numeric?.let { value ->
                     return clampTimestampMillis(
                         when {

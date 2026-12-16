@@ -328,11 +328,58 @@ object AnnouncementHistoryStore {
             var bodyNonBlank = false
         }
 
+        // Round 50 Area C (F7): org.json's
+        // lenient whitespace — a BOM and
+        // //, /* */ and # comments between
+        // tokens parse in JSONArray and yield
+        // ids, while this scan ranked such a
+        // genuine slot malformed/0 and it fell
+        // to known-stale. Skip them like
+        // JSONTokener.nextClean does; an
+        // unterminated block comment in a
+        // fully-scanned raw is malformed, a
+        // truncated one merely unknown.
         fun skipWs() {
-            while (index < limit &&
-                raw[index].isWhitespace()
-            ) {
-                index++
+            while (index < limit) {
+                val c = raw[index]
+                when {
+                    c.isWhitespace() ||
+                        c == '\uFEFF' -> index++
+                    c == '#' ||
+                        (c == '/' &&
+                            index + 1 < limit &&
+                            raw[index + 1] == '/') -> {
+                        while (index < limit &&
+                            raw[index] != '\n'
+                        ) {
+                            index++
+                        }
+                    }
+                    c == '/' &&
+                        index + 1 < limit &&
+                        raw[index + 1] == '*' -> {
+                        var j = index + 2
+                        var closed = false
+                        while (j + 1 < limit) {
+                            if (raw[j] == '*' &&
+                                raw[j + 1] == '/'
+                            ) {
+                                closed = true
+                                break
+                            }
+                            j++
+                        }
+                        if (closed) {
+                            index = j + 2
+                        } else {
+                            index = limit
+                            if (limit >= raw.length) {
+                                malformed = true
+                            }
+                        }
+                    }
+                    else -> return
+                }
             }
         }
 
@@ -343,13 +390,30 @@ object AnnouncementHistoryStore {
         fun scanString(
             onChar: (Char) -> Unit
         ): Boolean {
+            // Round 50 Area C (F7): single-quoted
+            // strings parse in org.json like
+            // double-quoted ones.
+            val quote = raw[index]
             index++ // opening quote
             while (index < limit) {
                 val c = raw[index]
                 when {
-                    c == '"' -> {
+                    c == quote -> {
                         index++
                         return true
+                    }
+                    // Round 50 Area C (F7): a raw
+                    // control char (newline/CR
+                    // above all) inside a string
+                    // throws "Unterminated string"
+                    // in JSONArray — the whole slot
+                    // yields zero ids — while this
+                    // scan accepted it and ranked
+                    // the slot fresh.
+                    c < ' ' -> {
+                        malformed = true
+                        onChar(c)
+                        index++
                     }
                     c == '\\' -> {
                         if (index + 1 >= limit) {
@@ -373,7 +437,10 @@ object AnnouncementHistoryStore {
                             )
                             index += 6
                         } else {
-                            if (e !in "\"\\/bfnrt") {
+                            // Round 50 Area C (F7):
+                            // \' is an org.json-
+                            // lenient escape.
+                            if (e !in "\"\\/bfnrt'") {
                                 malformed = true
                             }
                             onChar(
@@ -404,17 +471,60 @@ object AnnouncementHistoryStore {
             return false
         }
 
-        fun scanKey(): String? {
-            if (index >= limit || raw[index] != '"') {
-                return null
+        // Round 50 Area C (F7): an unquoted
+        // literal token, org.json readLiteral
+        // style — it ends at whitespace or a
+        // structural delimiter (comments
+        // included). True when any char was
+        // consumed.
+        fun scanLiteral(
+            onChar: (Char) -> Unit
+        ): Boolean {
+            var any = false
+            while (index < limit) {
+                val c = raw[index]
+                if (c.isWhitespace() ||
+                    c in ",:}] /\\[{#;="
+                ) {
+                    break
+                }
+                onChar(c)
+                any = true
+                index++
             }
+            return any
+        }
+
+        fun scanKey(): String? {
+            if (index >= limit) return null
             val sb = StringBuilder()
             var tooLong = false
-            scanString { c ->
+            fun collect(c: Char) {
                 if (sb.length < 64) {
                     sb.append(c)
                 } else {
                     tooLong = true
+                }
+            }
+            if (raw[index] == '"' ||
+                raw[index] == '\''
+            ) {
+                scanString { collect(it) }
+            } else {
+                // Unquoted key (org.json-lenient);
+                // a bare true/false/null key is
+                // no String name and throws there.
+                if (!scanLiteral { collect(it) }) {
+                    malformed = true
+                    return null
+                }
+                if (!tooLong &&
+                    sb.toString() in setOf(
+                        "true", "false", "null"
+                    )
+                ) {
+                    malformed = true
+                    return null
                 }
             }
             return if (tooLong) null else sb.toString()
@@ -441,11 +551,8 @@ object AnnouncementHistoryStore {
             while (index < limit && !malformed) {
                 skipWs()
                 if (index >= limit) return
-                if (raw[index] != '"') {
-                    malformed = true
-                    return
-                }
                 val key = scanKey()
+                if (malformed) return
                 skipWs()
                 if (index >= limit) return
                 if (raw[index] != ':') {
@@ -501,7 +608,7 @@ object AnnouncementHistoryStore {
                 return
             }
             when (raw[index]) {
-                '"' -> scanString { }
+                '"', '\'' -> scanString { }
                 '{' -> scanObjectFields {
                     skipValue(depth + 1)
                 }
@@ -550,12 +657,7 @@ object AnnouncementHistoryStore {
                         malformed = true
                         return
                     }
-                    while (index < limit &&
-                        raw[index] !in ",}]" &&
-                        !raw[index].isWhitespace()
-                    ) {
-                        index++
-                    }
+                    scanLiteral { }
                 }
             }
         }
@@ -568,7 +670,8 @@ object AnnouncementHistoryStore {
             skipWs()
             if (index >= limit) return 0L
             return when {
-                raw[index] == '"' -> {
+                raw[index] == '"' ||
+                    raw[index] == '\'' -> {
                     val contentStart = index + 1
                     val complete = scanString { }
                     val contentEnd = if (complete) {
@@ -584,12 +687,7 @@ object AnnouncementHistoryStore {
                 }
                 raw[index] in "+-.0123456789" -> {
                     val start = index
-                    while (index < limit &&
-                        raw[index] !in ",}]" &&
-                        !raw[index].isWhitespace()
-                    ) {
-                        index++
-                    }
+                    scanLiteral { }
                     OrderedIdListStore
                         .parseBoundedStampSpan(
                             raw, start, index, false
@@ -606,11 +704,52 @@ object AnnouncementHistoryStore {
         // padded id never copies whole, and an
         // id past the storable bound (or cut by
         // the scan limit) is no id at all.
+        // Round 50 Area C (F7): an id/title/body
+        // value may be single-quoted or an
+        // unquoted literal (org.json reads both
+        // as the String); a bare true/false/
+        // null/number literal is no String in
+        // the real parse and judges absent,
+        // exactly like cheapCandidate-
+        // AnnouncementId's `as? String`.
+        fun literalStringValue(): String? {
+            val sb = StringBuilder()
+            var overlong = false
+            val any = scanLiteral { c ->
+                if (sb.length < 1_600) {
+                    sb.append(c)
+                } else {
+                    overlong = true
+                }
+            }
+            if (!any) {
+                // No value at all ({"id":}) is
+                // malformed, like skipValue.
+                malformed = true
+                return null
+            }
+            if (overlong) return null
+            val text = sb.toString()
+            if (text in setOf("true", "false", "null") ||
+                OrderedIdListStore
+                    .parseBoundedStampText(text) != null
+            ) {
+                return null
+            }
+            return text
+        }
+
         fun parseIdValue(): String? {
             skipWs()
-            if (index >= limit || raw[index] != '"') {
-                skipValue()
-                return null
+            if (index >= limit) return null
+            if (raw[index] != '"' &&
+                raw[index] != '\''
+            ) {
+                if (raw[index] in "{[") {
+                    skipValue()
+                    return null
+                }
+                return literalStringValue()
             }
             val sb = StringBuilder()
             var started = false
@@ -643,9 +782,16 @@ object AnnouncementHistoryStore {
 
         fun parseNonBlankValue(): Boolean {
             skipWs()
-            if (index >= limit || raw[index] != '"') {
-                skipValue()
-                return false
+            if (index >= limit) return false
+            if (raw[index] != '"' &&
+                raw[index] != '\''
+            ) {
+                if (raw[index] in "{[") {
+                    skipValue()
+                    return false
+                }
+                return literalStringValue()
+                    ?.isNotBlank() == true
             }
             var nonBlank = false
             scanString { c ->
