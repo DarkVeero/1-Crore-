@@ -2400,6 +2400,59 @@ internal fun firstNonBlankString(vararg values: Any?): String? =
     }
 
 /**
+ * Round 53 Area A (F1): alias selection AFTER the
+ * display clean. firstNonBlankString judged the
+ * RAW alias, so a controls-only primary
+ * ("title": "\u202E") was non-blank, won, and only
+ * then stripped to empty — shadowing a real
+ * "heading" beside it (same for body/message and
+ * buttonText/button_label, where the button fell
+ * back to the generic "Join" instead of the real
+ * label). Each alias is now bounded, stripped
+ * and (for one-line labels) single-lined FIRST;
+ * the first alias still non-empty after its
+ * clean wins. A legit alias is byte-identical
+ * to the old select-then-clean result.
+ */
+internal fun firstCleanSingleLineString(
+    vararg values: Any?
+): String? =
+    values.firstNotNullOfOrNull {
+        (it as? String)
+            ?.let { raw ->
+                boundedTrimmedTruncate(
+                    raw, MAX_ANNOUNCEMENT_BODY_LENGTH
+                )
+            }
+            ?.let { bounded ->
+                singleLineDisplayText(
+                    stripUrlFormatControls(bounded)
+                )
+            }
+            ?.takeIf { v -> v.isNotEmpty() }
+    }
+
+/** Multiline twin of [firstCleanSingleLineString]:
+ * body text keeps its legit newlines, so only
+ * the format strip (and the end trim it can
+ * expose) runs before the non-empty judge. */
+internal fun firstCleanMultilineString(
+    vararg values: Any?
+): String? =
+    values.firstNotNullOfOrNull {
+        (it as? String)
+            ?.let { raw ->
+                boundedTrimmedTruncate(
+                    raw, MAX_ANNOUNCEMENT_BODY_LENGTH
+                )
+            }
+            ?.let { bounded ->
+                stripUrlFormatControls(bounded).trim()
+            }
+            ?.takeIf { v -> v.isNotEmpty() }
+    }
+
+/**
  * Round 43 Area C: trim-then-truncate without the
  * mega trim copy. Ends-only scan finds the trimmed
  * span; within [maxLength] it returns whole, past
@@ -3661,22 +3714,21 @@ object AnnouncementParser {
         // A controls-only title/body now reads
         // empty and the both-empty reject below
         // still fires.
-        val title = singleLineDisplayText(
-            stripUrlFormatControls(
-                firstNonBlankString(
-                    data["title"], data["heading"],
-                    data["headline"], data["name"],
-                    data["subject"]
-                ).orEmpty()
-            )
-        ).truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
-        val body = stripUrlFormatControls(
-            firstNonBlankString(
-                data["body"], data["message"],
-                data["description"], data["text"],
-                data["content"], data["details"]
-            ).orEmpty()
-        ).trim()
+        // Round 53 Area A (F1): clean-then-select
+        // (see firstCleanSingleLineString) — a
+        // controls-only title/body alias no longer
+        // shadows the real alias beside it.
+        val title = firstCleanSingleLineString(
+            data["title"], data["heading"],
+            data["headline"], data["name"],
+            data["subject"]
+        ).orEmpty()
+            .truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
+        val body = firstCleanMultilineString(
+            data["body"], data["message"],
+            data["description"], data["text"],
+            data["content"], data["details"]
+        ).orEmpty()
             .truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
         if (title.isEmpty() && body.isEmpty()) return null
 
@@ -3695,24 +3747,33 @@ object AnnouncementParser {
             data["photo_url"]
         )
 
-        val buttonMap = (data["button"] as? Map<*, *>)
-            ?: (data["cta"] as? Map<*, *>)
-        val cleanButtonText = firstNonBlankString(
+        // Round 53 Area A (F1): BOTH button maps are
+        // alias sources — a present-but-controls-only
+        // (or bogus-action / dead-url) "button" map
+        // shadowed a real "cta" map whole because
+        // only one map was ever read. Button-map
+        // fields still win over cta-map fields, which
+        // still win over the top-level aliases, and
+        // every field is judged after its clean /
+        // validity check, first usable alias wins.
+        val buttonMap = data["button"] as? Map<*, *>
+        val ctaMap = data["cta"] as? Map<*, *>
+        val cleanButtonText = firstCleanSingleLineString(
             buttonMap?.get("text"), buttonMap?.get("label"),
             buttonMap?.get("title"),
+            ctaMap?.get("text"), ctaMap?.get("label"),
+            ctaMap?.get("title"),
             data["buttonText"], data["button_text"],
             data["buttonLabel"], data["button_label"],
             data["ctaText"], data["cta_text"],
             data["label"]
-        )?.let {
-            singleLineDisplayText(stripUrlFormatControls(it))
-        }?.takeIf { it.isNotEmpty() }
-            ?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
+        )?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
 
         // Round 41 Area C (NEW7): first recognised
         // alias wins; explicit "none" is recognised.
         val rawButtonAction = firstRecognisedButtonAction(
             buttonMap?.get("action"), buttonMap?.get("type"),
+            ctaMap?.get("action"), ctaMap?.get("type"),
             data["buttonAction"], data["button_action"],
             data["action"], data["ctaAction"],
             data["cta_action"]
@@ -3724,6 +3785,8 @@ object AnnouncementParser {
         val cleanButtonUrl = firstStoredAnnouncementUrl(
             buttonMap?.get("url"), buttonMap?.get("link"),
             buttonMap?.get("href"),
+            ctaMap?.get("url"), ctaMap?.get("link"),
+            ctaMap?.get("href"),
             data["buttonUrl"], data["button_url"],
             data["linkUrl"], data["url"], data["link"],
             data["ctaUrl"], data["cta_url"],
@@ -3886,7 +3949,7 @@ object AnnouncementParser {
             // Fix 109: carry the doc's version stamp (see the field comment).
             updatedAtMillis = updatedAtMillis,
             // Fix 118 (Round 6 S6-P3-1): carry the author's email.
-            authorEmail = firstNonBlankString(
+            authorEmail = firstCleanSingleLineString(
                 data["authorEmail"], data["author"],
                 data["author_email"], data["createdBy"],
                 data["created_by"], data["ownerEmail"]
@@ -3926,24 +3989,22 @@ object AnnouncementParser {
         // (e.g. a Firebase console test message) must never override
         // the data's title/body. The notification is only a fallback
         // when the data field is absent or blank.
-        val title = (firstNonBlankString(
+        // Round 53 Area A (F1): the notification
+        // fallback is the LAST alias in the same
+        // clean-then-select chain — a controls-only
+        // data title/body shadowed both the real
+        // data alias and the notification text.
+        val title = firstCleanSingleLineString(
             data["title"], data["heading"],
             data["headline"], data["name"],
-            data["subject"]
-        ) ?: notificationTitle)?.let {
-            boundedTrimmedTruncate(
-                it, MAX_ANNOUNCEMENT_BODY_LENGTH
-            )
-        }.orEmpty()
-        val body = (firstNonBlankString(
+            data["subject"], notificationTitle
+        ).orEmpty()
+        val body = firstCleanMultilineString(
             data["body"], data["message"],
             data["description"], data["text"],
-            data["content"], data["details"]
-        ) ?: notificationBody)?.let {
-            boundedTrimmedTruncate(
-                it, MAX_ANNOUNCEMENT_BODY_LENGTH
-            )
-        }.orEmpty()
+            data["content"], data["details"],
+            notificationBody
+        ).orEmpty()
         if (id.isEmpty() && title.isEmpty() && body.isEmpty()) return null
         // Round 18 Area C (P3-9): a no-id push used to mint
         // push_<now>_<hash> — a NEW identity on every

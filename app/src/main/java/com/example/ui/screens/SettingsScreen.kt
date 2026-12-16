@@ -2541,17 +2541,30 @@ internal fun normalizeYearsInput(raw: String): String {
     // surviving set is digits + '.' + ',' + U+066B
     // either way. Only the <=12 survivors are then
     // normalized/folded, never the whole paste.
+    // Round 53 Area A (F2): code-point loop — a
+    // supplementary-plane Nd digit is a surrogate
+    // pair whose halves are not Char.isDigit, so
+    // the per-char scan dropped it whole while
+    // normalizeDigitInput now folds it. The cap
+    // counts survivors, not UTF-16 units, so 12
+    // pasted mathematical digits land like 12
+    // ASCII ones.
     val survivors = StringBuilder(MAX_YEARS_INPUT_CHARS)
-    for (ch in raw) {
-        if (ch.isDigit() || ch == '.' ||
-            ch == ',' || ch == '\u066B'
+    var survivorCount = 0
+    var index = 0
+    while (index < raw.length &&
+        survivorCount < MAX_YEARS_INPUT_CHARS
+    ) {
+        val codePoint = Character.codePointAt(raw, index)
+        index += Character.charCount(codePoint)
+        if (Character.getType(codePoint) ==
+            Character.DECIMAL_DIGIT_NUMBER.toInt() ||
+            codePoint == '.'.code ||
+            codePoint == ','.code ||
+            codePoint == 0x066B
         ) {
-            survivors.append(ch)
-            if (survivors.length >=
-                MAX_YEARS_INPUT_CHARS
-            ) {
-                break
-            }
+            survivors.appendCodePoint(codePoint)
+            survivorCount++
         }
     }
     return GroupLogic.normalizeDigitInput(

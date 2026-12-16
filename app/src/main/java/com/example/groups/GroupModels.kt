@@ -534,16 +534,40 @@ object GroupLogic {
      * forms displayed inconsistently, never matched the
      * preset chips, and mixed forms parsed differently
      * per call site.
+     *
+     * Round 53 Area A (F2): EVERY decimal digit (Nd),
+     * not only those three blocks. The fields filter
+     * with Char.isDigit() — which admits all Nd — so a
+     * pasted Devanagari/Bengali/Thai number survived
+     * the filter verbatim, then toLongOrNull (ASCII
+     * only) failed and the field sat in a stuck error
+     * the user could not type past. Code-point loop,
+     * so supplementary-plane Nd (mathematical digits)
+     * folds too; after the fold every digit a field
+     * keeps is ASCII. Non-Nd numerals (superscripts,
+     * fractions) are untouched, exactly as before.
      */
     fun normalizeDigitInput(raw: String): String =
-        raw.map { ch ->
-            when (ch) {
-                in '٠'..'٩' -> '0' + (ch - '٠')
-                in '۰'..'۹' -> '0' + (ch - '۰')
-                in '０'..'９' -> '0' + (ch - '０')
-                else -> ch
+        buildString(raw.length) {
+            var index = 0
+            while (index < raw.length) {
+                val codePoint =
+                    Character.codePointAt(raw, index)
+                index += Character.charCount(codePoint)
+                if (Character.getType(codePoint) ==
+                    Character.DECIMAL_DIGIT_NUMBER
+                        .toInt()
+                ) {
+                    append(
+                        '0' + Character.digit(
+                            codePoint, 10
+                        )
+                    )
+                } else {
+                    appendCodePoint(codePoint)
+                }
             }
-        }.joinToString("")
+        }
 
     /** [normalizeDigitInput] then parse; null when not a number. */
     fun parseDigitInput(raw: String): Long? =

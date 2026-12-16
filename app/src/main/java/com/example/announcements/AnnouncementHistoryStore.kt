@@ -1944,7 +1944,13 @@ object AnnouncementHistoryStore {
                     // carrying the flags made the entry
                     // expiry-proof and shadowed corrections.
                     val winner = versionWinner.copy(
-                        body = versionWinner.body.ifBlank { loser.body },
+                        // Round 53 Area A (F1): borrow
+                        // judged after the clean — a
+                        // controls-only winner body is
+                        // blank and borrows the loser's.
+                        body = firstCleanMultilineString(
+                            versionWinner.body, loser.body
+                        ).orEmpty(),
                         cloudPublished = true,
                         needsRepush = false,
                         pendingOwnerUserId = ""

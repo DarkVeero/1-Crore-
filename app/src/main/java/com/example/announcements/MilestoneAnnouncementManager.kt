@@ -96,8 +96,14 @@ object MilestoneAnnouncementManager {
         val cleanUrl = linkUrl?.trim()?.takeIf {
             isValidHttpUrlWithHost(it)
         }
+        // Round 53 Area A (F1): controls-only
+        // button text cleans to absent and takes
+        // the generic label, never an invisible one.
         val effectiveButtonText = if (cleanUrl != null) {
-            buttonText?.trim()?.ifBlank { "Join" } ?: "Join"
+            firstCleanSingleLineString(buttonText)
+                ?.truncateSurrogateSafe(
+                    MAX_ANNOUNCEMENT_BUTTON_LENGTH
+                ) ?: "Join"
         } else {
             null
         }

@@ -448,13 +448,17 @@ object AnnouncementNotificationHelper {
         // PendingIntent builder already apply — a
         // spoofed intent's mega extras rode whole into
         // the launch request (render/share/log paths).
-        val title = firstNonBlankString(
+        // Round 53 Area A (F1): clean-then-select
+        // like the parser — a controls-only extra
+        // shadowed the real fallback alias and
+        // reached the launch request unstripped.
+        val title = firstCleanSingleLineString(
             extras.getString(EXTRA_ANNOUNCEMENT_TITLE),
             extras.getString("title"),
             extras.getString("gcm.notification.title")
         )?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
 
-        val body = firstNonBlankString(
+        val body = firstCleanMultilineString(
             extras.getString(EXTRA_ANNOUNCEMENT_BODY),
             extras.getString("body"),
             extras.getString("message"),
@@ -552,9 +556,12 @@ object AnnouncementNotificationHelper {
         // Round 13 Area C (P3-2): bounded extras — an unbounded
         // title/body/URL in a PendingIntent risks
         // TransactionTooLarge and renders whole on tap.
-        val cleanTitle = title?.trim()
+        // Round 53 Area A (F1): extras carry the
+        // cleaned text — a controls-only title/
+        // body reads absent, never unstripped.
+        val cleanTitle = firstCleanSingleLineString(title)
             ?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
-        val cleanBody = body?.trim()
+        val cleanBody = firstCleanMultilineString(body)
             ?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
         val cleanUrl = url?.trim()?.takeIf { isValidHttpUrlWithHost(it) }
         val cleanImageUrl = imageUrl?.trim()?.takeIf { isValidHttpUrlWithHost(it) }
@@ -676,12 +683,20 @@ object AnnouncementNotificationHelper {
             )
         // Round 13 Area C (P3-2): tray text bounded like the
         // parser/form caps, surrogate-safe.
-        val cleanTitle = title.trim()
-            .truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
-            .ifBlank { context.getString(R.string.app_name) }
-        val cleanBody = body.trim()
-            .truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
-        if (cleanBody.isEmpty() && title.isBlank()) return false
+        // Round 53 Area A (F1): judge after the
+        // clean — a controls-only title fell back
+        // to an invisible tray title instead of
+        // the app name, and a controls-only body
+        // posted an empty-looking tray item.
+        val cleanTitle = firstCleanSingleLineString(title)
+            ?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
+            ?: context.getString(R.string.app_name)
+        val cleanBody = firstCleanMultilineString(body)
+            ?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
+            .orEmpty()
+        if (cleanBody.isEmpty() &&
+            firstCleanSingleLineString(title) == null
+        ) return false
 
         ensureNotificationChannel(context)
         if (!canDeliverNotification(context)) return false

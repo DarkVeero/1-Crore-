@@ -27,6 +27,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
 import com.example.R
+import com.example.announcements.isValidHttpUrlWithHost
+import com.example.announcements.percentEncodeNonAsciiUrlSuffix
 import com.example.announcements.singleLineDisplayText
 import com.example.announcements.stripUrlFormatControls
 import com.example.capErrorDetailTextOrNull
@@ -277,8 +279,35 @@ class DriveVersionJsonUpdateSource(
             if (url.length > MAX_DOWNLOAD_URL_CHARS) {
                 return false
             }
-            val trimmed = url.trim()
-            return trimmed.startsWith("https://")
+            // Round 53 Area A (F3): length + scheme
+            // was the whole judge — an apkUrl with
+            // an inner space, an RLO/Cn format
+            // control or no real host
+            // ("https://exa mple/a.apk") parsed as
+            // usable, won over a valid downloadUrl
+            // alias, and DownloadManager failed on
+            // it every retry (a forced update that
+            // could never download). The ONE
+            // announcement https judge now decides:
+            // whitespace/control and bidi/format
+            // (containsUrlBidiControl, incl. Cn)
+            // refused, userinfo/backslash/nested
+            // scheme refused, real public host
+            // labels + sane port required. Padded
+            // legit links still trim and pass. The
+            // encoded form DownloadManager will
+            // actually fetch must also fit the cap
+            // — a non-ASCII path near the cap
+            // percent-expands past it.
+            if (!isValidHttpUrlWithHost(url)) {
+                return false
+            }
+            val encoded =
+                percentEncodeNonAsciiUrlSuffix(
+                    url.trim()
+                ) ?: return false
+            return encoded.length <=
+                MAX_DOWNLOAD_URL_CHARS
         }
 
         /**
@@ -295,9 +324,23 @@ class DriveVersionJsonUpdateSource(
             ) {
                 return null
             }
-            return raw.trim().takeIf {
-                isUsableDownloadUrl(it)
+            val trimmed = raw.trim()
+            if (!isUsableDownloadUrl(trimmed)) {
+                return null
             }
+            // Round 53 Area A (F3): hand back the
+            // form DownloadManager can fetch — the
+            // judge accepts an uppercase scheme
+            // and a non-ASCII (IRI) path, but the
+            // raw spelling is what used to fail in
+            // enqueue. Scheme lowercased, suffix
+            // percent-encoded, exactly the
+            // announcement opening form; a plain
+            // ASCII https link is byte-identical.
+            val encoded =
+                percentEncodeNonAsciiUrlSuffix(trimmed)
+                    ?: return null
+            return "https://" + encoded.substring(8)
         }
 
         /**
@@ -443,15 +486,21 @@ class DriveVersionJsonUpdateSource(
                     ),
                     MAX_VERSION_NAME_CHARS
                 )
-                val downloadUrl = (
-                    obj.optString("apkUrl", "").ifBlank {
-                        obj.optString("downloadUrl", "").ifBlank {
-                            obj.optString("apkDownloadUrl", "").ifBlank {
-                                obj.optString("url", "")
-                            }
-                        }
-                    }
-                ).trim()
+                // Round 53 Area A (F3): first VALID
+                // alias wins — a present-but-broken
+                // apkUrl (space/RLO/hostless) no
+                // longer shadows a good downloadUrl
+                // beside it. No valid alias reads
+                // empty and the invalid-URL reject
+                // below fires exactly as before.
+                val downloadUrl = listOf(
+                    "apkUrl", "downloadUrl",
+                    "apkDownloadUrl", "url"
+                ).firstNotNullOfOrNull { key ->
+                    boundedTrimmedDownloadUrl(
+                        obj.optString(key, "")
+                    )
+                }.orEmpty()
                 val changelog = capUpdateText(
                     stripUrlFormatControls(
                         obj.optString("changelog", "").trim()
@@ -465,10 +514,21 @@ class DriveVersionJsonUpdateSource(
                 // Round 1 U-P2-3: expected release fingerprint. A malformed
                 // value is ignored (null) instead of failing the whole check,
                 // so an older or hand-written version.json still works.
-                val sha256 = obj.optString("sha256", "").ifBlank {
-                    obj.optString("apkSha256", "")
-                }.trim().lowercase(Locale.US)
-                    .takeIf { it.matches(Regex("[0-9a-f]{64}")) }
+                // Round 53 Area A (F3 twin): first
+                // VALID fingerprint alias wins — a
+                // malformed sha256 shadowed a good
+                // apkSha256 and silently dropped
+                // fingerprint validation.
+                val sha256 = listOf("sha256", "apkSha256")
+                    .firstNotNullOfOrNull { key ->
+                        obj.optString(key, "").trim()
+                            .lowercase(Locale.US)
+                            .takeIf {
+                                it.matches(
+                                    Regex("[0-9a-f]{64}")
+                                )
+                            }
+                    }
                 // Round 49 Area A F2: same exact
                 // judge for the optional size — a
                 // fractional 1.9 truncated to 1 and
@@ -848,7 +908,8 @@ object AppUpdateManager {
         if (remote == null) {
             return getCachedAvailableUpdate(context, installedVersionCode)
         }
-        if (remote.downloadUrl.startsWith("https://")) {
+        if (DriveVersionJsonUpdateSource
+                .isUsableDownloadUrl(remote.downloadUrl)) {
             latestApkUrlMemory = remote.downloadUrl
             latestApkVersionNameMemory = remote.versionName.takeIf { it.isNotBlank() }
             saveLatestApkInfo(context, remote.downloadUrl, remote.versionName)
@@ -887,7 +948,8 @@ object AppUpdateManager {
             )
         }
         val remote = withTimeoutOrNull(2_500L) { source.fetchLatestRelease() }
-        if (remote != null && remote.downloadUrl.startsWith("https://")) {
+        if (remote != null && DriveVersionJsonUpdateSource
+                .isUsableDownloadUrl(remote.downloadUrl)) {
             val remoteVersion = remote.versionName.trim().takeIf { it.isNotEmpty() }
             latestApkUrlMemory = remote.downloadUrl
             latestApkVersionNameMemory = remoteVersion
@@ -939,7 +1001,8 @@ object AppUpdateManager {
             }
             val cachedRaw = prefs[KEY_CACHED_UPDATE_JSON]
             val parsed = cachedRaw?.let { DriveVersionJsonUpdateSource.parseVersionJson(it) }
-            if (parsed != null && parsed.downloadUrl.startsWith("https://")) {
+            if (parsed != null && DriveVersionJsonUpdateSource
+                .isUsableDownloadUrl(parsed.downloadUrl)) {
                 val parsedVersion = parsed.versionName.trim().takeIf { it.isNotEmpty() }
                 latestApkUrlMemory = parsed.downloadUrl
                 latestApkVersionNameMemory = parsedVersion
@@ -1399,7 +1462,8 @@ object AppUpdateManager {
         } ?: return null
         val raw = prefs[KEY_CACHED_UPDATE_JSON] ?: return null
         val parsed = DriveVersionJsonUpdateSource.parseVersionJson(raw)
-        if (parsed != null && parsed.downloadUrl.startsWith("https://")) {
+        if (parsed != null && DriveVersionJsonUpdateSource
+                .isUsableDownloadUrl(parsed.downloadUrl)) {
             latestApkUrlMemory = parsed.downloadUrl
             latestApkVersionNameMemory = parsed.versionName.takeIf { it.isNotBlank() }
         }
@@ -1511,7 +1575,8 @@ object AppUpdateManager {
         guardUpdatePrefsEdit {
             context.updatePrefs.edit { mutable ->
                 mutable[KEY_CACHED_UPDATE_JSON] = DriveVersionJsonUpdateSource.serialize(update)
-                if (update.downloadUrl.startsWith("https://")) {
+                if (DriveVersionJsonUpdateSource
+                        .isUsableDownloadUrl(update.downloadUrl)) {
                     mutable[KEY_LATEST_APK_URL] = update.downloadUrl
                     if (update.versionName.isNotBlank()) {
                         mutable[KEY_LATEST_APK_VERSION_NAME] = update.versionName.trim()
@@ -1694,9 +1759,13 @@ object AppUpdateManager {
         // Round 36 Area A F3: bounded too — an
         // over-cap URL fails here with the same
         // message instead of dying in enqueue.
-        if (!DriveVersionJsonUpdateSource
-                .isUsableDownloadUrl(update.downloadUrl)
-        ) {
+        // Round 53 Area A (F3): enqueue the
+        // normalized form (lowercase scheme,
+        // percent-encoded suffix), never the raw
+        // spelling the judge merely accepted.
+        val downloadUrl = DriveVersionJsonUpdateSource
+            .boundedTrimmedDownloadUrl(update.downloadUrl)
+        if (downloadUrl == null) {
             emit(ApkDownloadState.Failed("Invalid APK download link."))
             return@flow
         }
@@ -1751,7 +1820,7 @@ object AppUpdateManager {
                 destFile.delete()
             }
             val id = if (resumedId > 0L) resumedId else try {
-                val request = DownloadManager.Request(Uri.parse(update.downloadUrl)).apply {
+                val request = DownloadManager.Request(Uri.parse(downloadUrl)).apply {
                     setTitle("1 Crore ${update.versionName}")
                     setDescription("Downloading app update")
                     setMimeType("application/vnd.android.package-archive")
