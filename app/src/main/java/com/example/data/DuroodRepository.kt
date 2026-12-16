@@ -2301,1634 +2301,39 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         val syncWarnings = mutableListOf<String>()
 
         return try {
-            // 1. Sync user profile
-            // Round 45 Area A F1: heal the local
-            // profile row persisted BEFORE any push
-            // snapshot — reminder 99 / negative field
-            // stamps rejected the profile push and
-            // aborted sync before days/counters ran.
-            // Compare-and-upsert: a Settings edit
-            // landing in between wins and is re-read.
-            val rawLocalProfile = profileDao.getProfile(uid)
-            val localProfile = rawLocalProfile?.let { raw ->
-                val healed = healedProfileForPush(raw)
-                when {
-                    healed == raw -> raw
-                    profileDao.upsertProfileIfUnchanged(
-                        expected = raw, entity = healed
-                    ) -> healed
-                    else -> profileDao.getProfile(uid)
-                }
+            // 1. Sync user profile, 2-5. daily counts and
+            // 6. custom counters run in extracted helpers
+            // (syncProfileWithCloud / syncDailyCountsWithCloud /
+            // syncCustomCountersWithCloud below) — this method
+            // exceeded the JVM 64KB method limit whole. Order,
+            // warnings list and early-return semantics are
+            // unchanged: a Failed profile outcome returns its
+            // Result here, before any day/counter push runs.
+            val profileOutcome = when (
+                val outcome = syncProfileWithCloud(
+                    uid, profileRef, syncWarnings
+                )
+            ) {
+                is ProfileSyncOutcome.Failed -> return outcome.result
+                is ProfileSyncOutcome.Completed -> outcome
             }
-            // Round 45 Area A F1: a rules-denied
-            // profile push isolates (warning below,
-            // pending stays set) instead of aborting
-            // the day/counter pushes behind it.
-            var profilePushDenied = false
-            // Fix 124 (Round 8 S-P2-3): snapshot the profile BEFORE step 1
-            // — the values the push branches below actually send to the
-            // cloud. Fix 120 took it AFTER the push, so an edit landing
-            // during the push await was captured in the snapshot, the
-            // end-of-sync comparison matched, pendingSync was cleared, and
-            // the next sync's cloud pull reverted the edit. A pre-push
-            // snapshot mismatches on any mid-sync edit, so the stamp below
-            // keeps pendingSync and the next sync uploads it. (A branch-1/2
-            // upsert already sets pendingSync=false, so falling through to
-            // stampLastSyncedAt there is safe.)
-            // Round 4 Area A P1: var — the push branches below re-read the
-            // row and snapshot the FRESH row they actually push.
-            var profileSnapshotBeforePush = localProfile
-            // Round 6 Area A P2: destructive decisions are
-            // server-only. The default source can answer from the
-            // local cache offline: a cached tombstone/missing
-            // profile refused sync forever, a cached counter list
-            // purged live counters, a cached day list conflicted
-            // manual edits. Profile/days/counters now read
-            // Source.SERVER — offline sync fails and retries
-            // instead of deciding on stale cache.
-            val cloudProfileSnap = try {
-                profileRef.get(Source.SERVER)
-                    .awaitSyncRead("profile fetch")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.GET, profileRef.path, auth)
-                throw e
-            }
-            // Round 15 Area A P2-3: a first-ever lastSynced
-            // stamp is proof the cloud profile exists (the
-            // Fix 112 deleted-elsewhere guard reads it that
-            // way). Track confirmation — doc existed at
-            // fetch, or a create/heal below succeeded — and
-            // never stamp a never-synced profile without it.
+            var profilePushDenied = profileOutcome.profilePushDenied
+            val profileSnapshotBeforePush =
+                profileOutcome.profileSnapshotBeforePush
+            val cloudProfileSnap = profileOutcome.cloudProfileSnap
             var cloudProfileConfirmed =
-                cloudProfileSnap?.exists() == true
+                profileOutcome.cloudProfileConfirmed
+            val cloudProfile = profileOutcome.cloudProfile
+            val cloudStartedMillis = profileOutcome.cloudStartedMillis
+            val cloudDocHasSetup = profileOutcome.cloudDocHasSetup
 
-            // Round 10 Area A P3-7: a malformed cloud doc (field
-            // type mismatch) made toObject throw and poisoned
-            // EVERY sync. Guard per document: a malformed profile
-            // parses as null but the doc EXISTS — raw field reads
-            // below still apply, and the missing-doc branch must
-            // not treat it as deleted/missing.
-            val cloudProfile = cloudProfileSnap?.let { snap ->
-                parseCloudDocOrNull(snap.id) {
-                    snap.toObject(FirestoreUserProfile::class.java)
-                }
-            }
-            val rawCreatedAtMillis = runCatching { cloudProfileSnap?.getTimestamp("createdAt")?.toDate()?.time }.getOrNull()
-                ?: cloudProfile?.createdAt?.toDate()?.time
-                ?: 0L
-            val rawStartDateMillis = runCatching { cloudProfileSnap?.getTimestamp("startDate")?.toDate()?.time }.getOrNull()
-                ?: runCatching { cloudProfileSnap?.getLong("startDate") }.getOrNull()
-                ?: runCatching { cloudProfileSnap?.getLong("startedAtMillis") }.getOrNull()
-                ?: 0L
-            val cloudStartedMillis = boundedCloudMillis(
-                listOfNotNull(
-                    rawStartDateMillis.takeIf { it > 0L },
-                    rawCreatedAtMillis.takeIf { it > 0L }
-                ).minOrNull() ?: 0L
-            )
-            val rawDailyTarget = runCatching { cloudProfileSnap?.getLong("dailyTarget") }.getOrNull()
-                ?: cloudProfile?.dailyTarget
-                ?: 0L
-            val rawSetupFlag = (runCatching { cloudProfileSnap?.getBoolean("setupCompleted") }.getOrNull() == true) ||
-                (runCatching { cloudProfileSnap?.getBoolean("setupComplete") }.getOrNull() == true) ||
-                (cloudProfile?.setupCompleted == true)
-            val cloudDocHasSetup = (cloudProfileSnap?.exists() == true) && (
-                rawSetupFlag ||
-                    (rawDailyTarget > 0L && (cloudStartedMillis > 0L || cloudProfileSnap?.contains("dailyTarget") == true))
-                )
-
-            // Fix 121 (Round 7 S-P2-2 + delete redesign): the account was
-            // deleted on another device — its cloud profile is a tombstone
-            // (deleted=true, setupCompleted=false). Refuse to sync or
-            // recreate anything for it, even on a never-synced device or a
-            // backup restore (Fix 112's lastSyncedAtMillis guard could not
-            // see those — a never-synced device has lastSyncedAtMillis 0
-            // and a restore rebuilds the profile with 0). The tombstone is
-            // the cloud-side signal; it outlives the ~1h ID-token window.
-            if (cloudProfileSnap?.exists() == true &&
-                runCatching { cloudProfileSnap.getBoolean("deleted") }.getOrNull() == true
-            ) {
-                return Result.failure(
-                    IllegalStateException(ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE)
-                )
-            }
-
-            // Fix 135 (Round 9 B3): re-read the profile — a Settings edit
-            // (display name / daily plan / reminders) landing during the
-            // cloud fetch await above would be overwritten by the pull
-            // branch below (full-row upsert from stale cloud values with
-            // pendingSync=false), so the edit would never upload and the
-            // next sync would re-pull the cloud copy. If the row changed
-            // since the pre-fetch snapshot, skip the pull; the edit stays
-            // pending and its own push path uploads it on the next sync.
-            val freshLocalProfile = profileDao.getProfile(uid)
-            // Round 4 Area A P1: full-row compare, not
-            // updatedAt+pending only — a same-millisecond Settings
-            // edit was invisible to the old check and the pull/push
-            // below used the stale row.
-
-            if (cloudProfileSnap != null && !cloudProfileSnap.exists()) {
-                // Fix 112 (Round 6 S6-P1-1): never recreate a cloud profile
-                // for an account that has synced before. A missing cloud doc
-                // with lastSyncedAtMillis > 0 means the account was deleted
-                // on another device — recreating it here would resurrect the
-                // deleted data (and its counts would pollute the global total
-                // forever). Only a never-synced account (lastSyncedAtMillis
-                // == 0) may create its profile. Fail visibly so the stale
-                // device tells its user to sign out and sign in again; the
-                // days/counters push below never runs after this return.
-                if (localProfile != null && localProfile.lastSyncedAtMillis > 0L) {
-                    return Result.failure(
-                        IllegalStateException(ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE)
-                    )
-                }
-                // Round 4 Area A P1: push the FRESH row (re-read after
-                // the cloud fetch), never the pre-fetch snapshot — an
-                // edit landing during the fetch was overwritten in
-                // the cloud by stale values and then cleared as synced.
-                val createProfile = freshLocalProfile
-                if (createProfile != null && createProfile.setupCompleted &&
-                    createProfile.lastSyncedAtMillis <= 0L
-                ) {
-                    profileSnapshotBeforePush = createProfile
-                    val createPayload = mapOf(
-                        "userId" to uid,
-                        "displayName" to cleanProfileName(createProfile.displayName),
-                        "dailyTarget" to createProfile.dailyTarget
-                                .coerceIn(1, ONE_CRORE.toInt()).toLong(),
-                        "setupCompleted" to true,
-                        "reminder1Hour" to createProfile.reminder1Hour.coerceIn(0, 23).toLong(),
-                        "reminder1Minute" to createProfile.reminder1Minute.coerceIn(0, 59).toLong(),
-                        "reminder2Hour" to createProfile.reminder2Hour.coerceIn(0, 23).toLong(),
-                        "reminder2Minute" to createProfile.reminder2Minute.coerceIn(0, 59).toLong(),
-                        "remindersEnabled" to createProfile.remindersEnabled,
-                        "themeMode" to com.example.ui.theme.AppThemeMode.fromStorageKey(createProfile.themeMode).storageKey,
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "startedAtMillis" to createProfile.startedAtMillis.coerceAtLeast(0L),
-                        "displayNameUpdatedAtMillis" to createProfile.displayNameUpdatedAtMillis.coerceAtLeast(0L),
-                        "dailyTargetUpdatedAtMillis" to createProfile.dailyTargetUpdatedAtMillis.coerceAtLeast(0L),
-                        "remindersUpdatedAtMillis" to createProfile.remindersUpdatedAtMillis.coerceAtLeast(0L),
-                        "themeUpdatedAtMillis" to createProfile.themeUpdatedAtMillis.coerceAtLeast(0L),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                    try {
-                        createProfileGuarded(uid, createPayload)
-                        cloudProfileConfirmed = true
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (e.message?.contains(
-                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                            ) != true
-                        ) {
-                            handleFirestoreError(e, OperationType.CREATE, profileRef.path, auth)
-                        }
-                        // Round 45 Area A F1: a rules-denied
-                        // profile push isolates with an honest
-                        // warning — days/counters still sync,
-                        // the profile stays pending. Tombstone
-                        // and transient failures still abort.
-                        if (e.message?.contains(
-                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                            ) == true ||
-                            !isIsolatablePushFailure(e)
-                        ) throw e
-                        profilePushDenied = true
-                        syncWarnings.add(
-                            "Your profile could not be uploaded " +
-                                "— the server refused it, so it " +
-                                "stays pending on this phone. " +
-                                "Your counts still synced. " +
-                                "Please contact support if " +
-                                "this keeps happening."
-                        )
-                    }
-                }
-            } else if (cloudProfileSnap != null && cloudProfile != null && cloudDocHasSetup) {
-                // Round 6 Area A P2: field-level profile merge.
-                // The old whole-row branches meant ANY pending
-                // local field pushed every field (reverting a
-                // newer plan/reminder edit from another phone),
-                // and a non-pending row pulled every field. Now
-                // each field group (name / plan / reminders /
-                // theme) resolves by its own edit stamp: a pending
-                // local field newer than the cloud stamp wins and
-                // uploads; everything else takes the cloud value.
-                // Legacy rows with no stamps at all keep the old
-                // whole-row local-wins behaviour once.
-                val cloudUpdatedMillis = boundedCloudMillis(
-                    runCatching {
-                        cloudProfileSnap.getTimestamp("updatedAt")?.toDate()?.time
-                    }.getOrNull() ?: 0L
-                )
-                // Absent stamp (older client) = no evidence for
-                // that field: a pending local edit wins it rather
-                // than losing to the doc's whole-row updatedAt,
-                // which any unrelated field push bumps. Once this
-                // push lands the stamps, merges are precise.
-                fun cloudStamp(key: String): Long? = boundedCloudMillis(
-                    runCatching { cloudProfileSnap.getLong(key) }.getOrNull() ?: 0L
-                ).takeIf { it > 0L }
-                val cloudNameStamp = cloudStamp("displayNameUpdatedAtMillis")
-                val cloudTargetStamp = cloudStamp("dailyTargetUpdatedAtMillis")
-                val cloudRemindersStamp = cloudStamp("remindersUpdatedAtMillis")
-                val cloudThemeStamp = cloudStamp("themeUpdatedAtMillis")
-                // Round 15 Area A P3-1: merge against the
-                // bounded local copy (raw row remains the
-                // compare-and-upsert expectation below).
-                val local = freshLocalProfile?.let {
-                    sanitizedLocalProfileForMerge(it)
-                }
-                // Legacy whole-row win only when NEITHER side
-                // carries stamps and the local row is newer than
-                // the cloud doc — a stamped cloud field must not
-                // lose to an unstamped local row wholesale.
-                val legacyLocalWins = local != null && local.pendingSync &&
-                    local.setupCompleted &&
-                    local.displayNameUpdatedAtMillis <= 0L &&
-                    local.dailyTargetUpdatedAtMillis <= 0L &&
-                    local.remindersUpdatedAtMillis <= 0L &&
-                    local.themeUpdatedAtMillis <= 0L &&
-                    cloudNameStamp == null && cloudTargetStamp == null &&
-                    cloudRemindersStamp == null && cloudThemeStamp == null &&
-                    local.updatedAtMillis > cloudUpdatedMillis
-                fun localFieldWins(localStamp: Long, cloudStamp: Long?): Boolean =
-                    local != null && local.setupCompleted &&
-                        (legacyLocalWins && local.pendingSync ||
-                            profileFieldLocalWins(
-                                localPending = local.pendingSync,
-                                localStamp = localStamp,
-                                cloudStamp = cloudStamp,
-                                cloudUpdatedMillis = cloudUpdatedMillis
-                            ))
-                val nameLocalWins = localFieldWins(
-                    local?.displayNameUpdatedAtMillis ?: 0L, cloudNameStamp
-                )
-                val targetLocalWins = localFieldWins(
-                    local?.dailyTargetUpdatedAtMillis ?: 0L, cloudTargetStamp
-                )
-                val remindersLocalWins = localFieldWins(
-                    local?.remindersUpdatedAtMillis ?: 0L, cloudRemindersStamp
-                )
-                val themeLocalWins = localFieldWins(
-                    local?.themeUpdatedAtMillis ?: 0L, cloudThemeStamp
-                ) || (local != null && local.pendingSync && !local.setupCompleted)
-                val localStarted = local?.startedAtMillis?.takeIf { it > 0L }
-                val cloudStarted = cloudStartedMillis.takeIf { it > 0L }
-                val resolvedStartedAt = when {
-                    localStarted != null && cloudStarted != null ->
-                        minOf(localStarted, cloudStarted)
-                    else -> localStarted ?: cloudStarted ?: 0L
-                }
-                val cloudTarget = (if (rawDailyTarget > 0L) {
-                    rawDailyTarget
-                } else {
-                    cloudProfile.dailyTarget
-                }).coerceIn(1L, ONE_CRORE).toInt()
-                val cloudName = sanitizeCloudName(
-                    cloudProfile.displayName, local?.displayName ?: "Friend"
-                )
-                val cloudR1Hour = (runCatching {
-                    cloudProfileSnap.getLong("reminder1Hour")
-                }.getOrNull() ?: cloudProfile.reminder1Hour)
-                    .coerceIn(0L, 23L).toInt()
-                val cloudR1Minute = (runCatching {
-                    cloudProfileSnap.getLong("reminder1Minute")
-                }.getOrNull() ?: cloudProfile.reminder1Minute)
-                    .coerceIn(0L, 59L).toInt()
-                val cloudR2Hour = (runCatching {
-                    cloudProfileSnap.getLong("reminder2Hour")
-                }.getOrNull() ?: cloudProfile.reminder2Hour)
-                    .coerceIn(0L, 23L).toInt()
-                val cloudR2Minute = (runCatching {
-                    cloudProfileSnap.getLong("reminder2Minute")
-                }.getOrNull() ?: cloudProfile.reminder2Minute)
-                    .coerceIn(0L, 59L).toInt()
-                val cloudRemindersEnabled = runCatching {
-                    cloudProfileSnap.getBoolean("remindersEnabled")
-                }.getOrNull() ?: cloudProfile.remindersEnabled
-                val rawCloudTheme = runCatching {
-                    cloudProfileSnap.getString("themeMode")
-                }.getOrNull() ?: cloudProfile.themeMode
-                val cloudTheme = com.example.ui.theme.AppThemeMode
-                    .fromStorageKey(rawCloudTheme).storageKey
-                val merged = UserProfileEntity(
-                    userId = uid,
-                    displayName = if (nameLocalWins) {
-                        cleanProfileName(local!!.displayName)
-                    } else {
-                        cloudName
-                    },
-                    dailyTarget = if (targetLocalWins) {
-                        local!!.dailyTarget.coerceIn(1, ONE_CRORE.toInt())
-                    } else {
-                        cloudTarget
-                    },
-                    setupCompleted = true,
-                    reminder1Hour = if (remindersLocalWins) {
-                        local!!.reminder1Hour
-                    } else {
-                        cloudR1Hour
-                    },
-                    reminder1Minute = if (remindersLocalWins) {
-                        local!!.reminder1Minute
-                    } else {
-                        cloudR1Minute
-                    },
-                    reminder2Hour = if (remindersLocalWins) {
-                        local!!.reminder2Hour
-                    } else {
-                        cloudR2Hour
-                    },
-                    reminder2Minute = if (remindersLocalWins) {
-                        local!!.reminder2Minute
-                    } else {
-                        cloudR2Minute
-                    },
-                    remindersEnabled = if (remindersLocalWins) {
-                        local!!.remindersEnabled
-                    } else {
-                        cloudRemindersEnabled
-                    },
-                    startedAtMillis = resolvedStartedAt,
-                    lastSyncedAtMillis = local?.lastSyncedAtMillis ?: 0L,
-                    pendingSync = false,
-                    updatedAtMillis = maxOf(
-                        local?.updatedAtMillis ?: 0L, cloudUpdatedMillis
-                    ),
-                    themeMode = if (themeLocalWins) {
-                        com.example.ui.theme.AppThemeMode
-                            .fromStorageKey(local!!.themeMode).storageKey
-                    } else {
-                        cloudTheme
-                    },
-                    // Round 7 Area A P2: winning side's stamp
-                    // only (see mergedProfileStamp).
-                    displayNameUpdatedAtMillis = mergedProfileStamp(
-                        localWins = nameLocalWins,
-                        valuesEqual = local != null &&
-                            cleanProfileName(local.displayName) == cloudName,
-                        localStamp = local?.displayNameUpdatedAtMillis ?: 0L,
-                        cloudStamp = cloudNameStamp
-                    ),
-                    dailyTargetUpdatedAtMillis = mergedProfileStamp(
-                        localWins = targetLocalWins,
-                        valuesEqual = local != null &&
-                            local.dailyTarget.coerceIn(1, ONE_CRORE.toInt()) == cloudTarget,
-                        localStamp = local?.dailyTargetUpdatedAtMillis ?: 0L,
-                        cloudStamp = cloudTargetStamp
-                    ),
-                    remindersUpdatedAtMillis = mergedProfileStamp(
-                        localWins = remindersLocalWins,
-                        valuesEqual = local != null &&
-                            local.reminder1Hour == cloudR1Hour &&
-                            local.reminder1Minute == cloudR1Minute &&
-                            local.reminder2Hour == cloudR2Hour &&
-                            local.reminder2Minute == cloudR2Minute &&
-                            local.remindersEnabled == cloudRemindersEnabled,
-                        localStamp = local?.remindersUpdatedAtMillis ?: 0L,
-                        cloudStamp = cloudRemindersStamp
-                    ),
-                    themeUpdatedAtMillis = mergedProfileStamp(
-                        localWins = themeLocalWins,
-                        valuesEqual = local != null &&
-                            com.example.ui.theme.AppThemeMode
-                                .fromStorageKey(local.themeMode).storageKey == cloudTheme,
-                        localStamp = local?.themeUpdatedAtMillis ?: 0L,
-                        cloudStamp = cloudThemeStamp
-                    )
-                )
-                val mergedNeedsPush =
-                    merged.displayName != cloudName ||
-                        merged.dailyTarget != cloudTarget ||
-                        merged.reminder1Hour != cloudR1Hour ||
-                        merged.reminder1Minute != cloudR1Minute ||
-                        merged.reminder2Hour != cloudR2Hour ||
-                        merged.reminder2Minute != cloudR2Minute ||
-                        merged.remindersEnabled != cloudRemindersEnabled ||
-                        merged.themeMode != cloudTheme ||
-                        merged.startedAtMillis != (cloudStarted ?: 0L) ||
-                        // Stamp-only heal: merged stamps the cloud
-                        // doc lacks (or holds older) must upload,
-                        // or every later merge re-judges the field
-                        // against absent evidence.
-                        merged.displayNameUpdatedAtMillis != (cloudNameStamp ?: 0L) ||
-                        merged.dailyTargetUpdatedAtMillis != (cloudTargetStamp ?: 0L) ||
-                        merged.remindersUpdatedAtMillis != (cloudRemindersStamp ?: 0L) ||
-                        merged.themeUpdatedAtMillis != (cloudThemeStamp ?: 0L) ||
-                        !cloudProfile.setupCompleted
-                val mergedPending = merged.copy(pendingSync = mergedNeedsPush)
-                // Compare-and-upsert against the fresh read — an
-                // edit landing during the cloud fetch is not
-                // overwritten; it stays pending for the next sync
-                // and nothing pushes from the stale merge.
-                val landed = profileDao.upsertProfileIfUnchanged(
-                    expected = freshLocalProfile, entity = mergedPending
-                )
-                if (landed) {
-                    profileSnapshotBeforePush = mergedPending
-                    if (mergedNeedsPush) {
-                        val updatePayload = mapOf(
-                            "startedAtMillis" to merged.startedAtMillis.coerceAtLeast(0L),
-                            "displayName" to cleanProfileName(merged.displayName),
-                            "dailyTarget" to merged.dailyTarget.coerceIn(1, 10_000_000).toLong(),
-                            "setupCompleted" to true,
-                            "reminder1Hour" to merged.reminder1Hour.coerceIn(0, 23).toLong(),
-                            "reminder1Minute" to merged.reminder1Minute.coerceIn(0, 59).toLong(),
-                            "reminder2Hour" to merged.reminder2Hour.coerceIn(0, 23).toLong(),
-                            "reminder2Minute" to merged.reminder2Minute.coerceIn(0, 59).toLong(),
-                            "remindersEnabled" to merged.remindersEnabled,
-                            "themeMode" to merged.themeMode,
-                            "displayNameUpdatedAtMillis" to
-                                merged.displayNameUpdatedAtMillis.coerceAtLeast(0L),
-                            "dailyTargetUpdatedAtMillis" to
-                                merged.dailyTargetUpdatedAtMillis.coerceAtLeast(0L),
-                            "remindersUpdatedAtMillis" to
-                                merged.remindersUpdatedAtMillis.coerceAtLeast(0L),
-                            "themeUpdatedAtMillis" to merged.themeUpdatedAtMillis.coerceAtLeast(0L),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                        try {
-                            updateProfileGuarded(uid, updatePayload)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            if (e.message?.contains(
-                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                                ) != true
-                            ) {
-                                handleFirestoreError(
-                                    e, OperationType.UPDATE, profileRef.path, auth
-                                )
-                            }
-                            // Round 45 Area A F1: a rules-denied
-                            // profile push isolates with an honest
-                            // warning — days/counters still sync,
-                            // the profile stays pending. Tombstone
-                            // and transient failures still abort.
-                            if (e.message?.contains(
-                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                                ) == true ||
-                                !isIsolatablePushFailure(e)
-                            ) throw e
-                            profilePushDenied = true
-                            syncWarnings.add(
-                                "Your profile could not be uploaded " +
-                                    "— the server refused it, so it " +
-                                    "stays pending on this phone. " +
-                                    "Your counts still synced. " +
-                                    "Please contact support if " +
-                                    "this keeps happening."
-                            )
-                        }
-                    } else if (
-                        cloudProfileRepairFields(
-                            cloudProfileSnap?.data, uid
-                        ).isNotEmpty()
-                    ) {
-                        // Round 46 Area A F1: nothing to
-                        // push, but the cloud doc itself
-                        // is type-valid/rules-invalid
-                        // (deleted non-bool, deletedAtMillis
-                        // negative, userId mismatch, future
-                        // createdAt, out-of-range core
-                        // fields the merge merely clamped).
-                        // Heal it now through the fresh-tx
-                        // salvage merge instead of leaving
-                        // it to deny the next profile edit
-                        // whole-doc forever.
-                        try {
-                            val healed =
-                                healMalformedProfileGuarded(
-                                    uid, mergedPending
-                                )
-                            val healedSynced =
-                                healed.copy(pendingSync = false)
-                            if (profileDao
-                                    .upsertProfileIfUnchanged(
-                                        expected = mergedPending,
-                                        entity = healedSynced
-                                    )
-                            ) {
-                                profileSnapshotBeforePush =
-                                    healedSynced
-                            }
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            if (e.message?.contains(
-                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                                ) != true
-                            ) {
-                                handleFirestoreError(
-                                    e, OperationType.UPDATE,
-                                    profileRef.path, auth
-                                )
-                            }
-                            if (e.message?.contains(
-                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                                ) == true ||
-                                !isIsolatablePushFailure(e)
-                            ) throw e
-                            profilePushDenied = true
-                            syncWarnings.add(
-                                "Your profile could not be uploaded " +
-                                    "— the server refused it, so it " +
-                                    "stays pending on this phone. " +
-                                    "Your counts still synced. " +
-                                    "Please contact support if " +
-                                    "this keeps happening."
-                            )
-                        }
-                    }
-                }
-            } else if (cloudProfileSnap != null && freshLocalProfile != null &&
-                freshLocalProfile.setupCompleted
-            ) {
-                // Cloud doc exists without setup (or unparseable).
-                // Round 13 Area A P2-1: heal REGARDLESS of
-                // pendingSync — a malformed cloud profile with
-                // a synced (non-pending) local row fell through
-                // every branch and sync reported plain success
-                // while the damaged doc stayed unhealed forever.
-                // Round 14 Area A P2-1: the heal no longer
-                // pushes the local row WHOLE. Re-read the
-                // local row fresh, then merge per-field by
-                // stamp against the FRESH cloud doc inside
-                // one transaction (healMalformedProfileGuarded)
-                // — salvageable newer cloud fields survive,
-                // unreadable / unstamped fields heal from
-                // local, target/reminders coerced.
-                val healLocal = profileDao.getProfile(uid)
-                    ?.takeIf { it.setupCompleted }
-                if (healLocal == null) {
-                    malformedCloudProfileWarning(
-                        cloudDocExists = true,
-                        cloudProfileParsed = cloudProfile != null,
-                        localSetupCompleted = false
-                    )?.let { syncWarnings.add(it) }
-                } else {
-                    profileSnapshotBeforePush = healLocal
-                    try {
-                        val healed = healMalformedProfileGuarded(
-                            uid, healLocal
-                        )
-                        // Land the merged row locally only if
-                        // no edit landed during the heal — a
-                        // mid-heal edit stays pending (its
-                        // stamp is newer and the next sync
-                        // pushes it) instead of being
-                        // overwritten by the merge.
-                        val healedSynced =
-                            healed.copy(pendingSync = false)
-                        if (profileDao.upsertProfileIfUnchanged(
-                                expected = healLocal,
-                                entity = healedSynced
-                            )
-                        ) {
-                            profileSnapshotBeforePush = healedSynced
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        if (e.message?.contains(
-                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                            ) != true
-                        ) {
-                            handleFirestoreError(
-                                e, OperationType.UPDATE,
-                                profileRef.path, auth
-                            )
-                        }
-                        // Round 45 Area A F1: a rules-denied
-                        // profile push isolates with an honest
-                        // warning — days/counters still sync,
-                        // the profile stays pending. Tombstone
-                        // and transient failures still abort.
-                        if (e.message?.contains(
-                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                            ) == true ||
-                            !isIsolatablePushFailure(e)
-                        ) throw e
-                        profilePushDenied = true
-                        syncWarnings.add(
-                            "Your profile could not be uploaded " +
-                                "— the server refused it, so it " +
-                                "stays pending on this phone. " +
-                                "Your counts still synced. " +
-                                "Please contact support if " +
-                                "this keeps happening."
-                        )
-                    }
-                }
-            } else {
-                // P2-1: no local row to heal from — report the
-                // damaged cloud profile instead of plain
-                // success (see malformedCloudProfileWarning).
-                malformedCloudProfileWarning(
-                    cloudDocExists = cloudProfileSnap?.exists() == true,
-                    cloudProfileParsed = cloudProfile != null,
-                    localSetupCompleted =
-                        freshLocalProfile?.setupCompleted == true
-                )?.let { syncWarnings.add(it) }
-            }
-
-            // 2. Fetch cloud daily counts
-            val cloudCountsSnap = try {
-                countsCollection.get(Source.SERVER)
-                    .awaitSyncRead("daily counts fetch")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.LIST, countsCollection.path, auth)
-                throw e
-            }
-
-            // Round 3 Area A P2-5: bound every cloud day field before
-            // it can enter Room or be used as a doc id. The doc id is
-            // authoritative for the date (a model dateKey disagreeing
-            // with it is crafted); invalid dates are skipped entirely.
-            // P3-7: skip (and count) malformed day docs instead
-            // of failing the whole sync on every run. Their ids
-            // are remembered so the push phases below do not read
-            // the same malformed doc inside a transaction and
-            // throw there instead.
-            val malformedDayKeys = mutableSetOf<String>()
-            // Round 12 Area A P3-1: invalid-id docs were
-            // skipped with no warning at all.
-            var invalidDayDocCount = 0
-            val salvagedDayModels =
-                mutableMapOf<String, FirestoreDailyCount>()
-            val cloudByDate = cloudCountsSnap.documents.mapNotNull { doc ->
-                if (!isValidCloudDateKey(doc.id)) {
-                    invalidDayDocCount++
-                    return@mapNotNull null
-                }
-                // Round 11 Area A P3-3: a malformed doc whose
-                // count reads exactly from the raw map is
-                // salvaged and healed below; only a count that
-                // cannot be read exactly stays malformed (its
-                // local row stays pending, and the warning at
-                // the end of sync says why instead of plain
-                // success forever).
-                val parsed = parseCloudDocOrNull(doc.id) {
-                    doc.toObject(FirestoreDailyCount::class.java)
-                }
-                // Round 46 Area A F1: a TYPE-valid but
-                // RULES-invalid doc (manualEditAtMillis
-                // -5, deltaPushIds non-map/>16, userId/
-                // dateKey mismatch, future createdAt,
-                // count/target/stamp out of range) parses
-                // cleanly and never reached the heal —
-                // every later push that did not write
-                // the damaged field was denied whole-doc
-                // and the row stayed pending forever.
-                // Judge the whole doc and route it into
-                // the same salvage heal; a legit doc
-                // judges empty and is untouched.
-                val model = if (parsed != null &&
-                    cloudDayRepairFields(
-                        doc.data, uid, doc.id,
-                        existingDeltaDeviceKey()
-                    ).isEmpty()
-                ) {
-                    parsed
-                } else {
-                    salvageCloudDay(doc.id, doc.data)?.also {
-                        salvagedDayModels[doc.id] = it
-                    }
-                }
-                if (model == null) {
-                    malformedDayKeys.add(doc.id)
-                    return@mapNotNull null
-                }
-                doc.id to model.copy(
-                    dateKey = doc.id,
-                    count = model.count.coerceIn(0L, MAX_COUNT),
-                    clientUpdatedAt = boundedCloudMillis(model.clientUpdatedAt),
-                    manualEditAtMillis = boundedCloudMillis(model.manualEditAtMillis),
-                    dailyTarget = sanitizeCloudDailyTarget(model.dailyTarget)
-                )
-            }.toMap().toMutableMap()
-            // Heal BEFORE the push phases: their transactions
-            // read count with getLong, which throws on the
-            // malformed type that made toObject fail.
-            for ((dateKey, salvaged) in salvagedDayModels) {
-                // P3-1: the merge snapshot takes the FRESH
-                // healed model, not the fetch-time salvage.
-                val healedModel = try {
-                    healMalformedCloudDay(uid, salvaged)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // Round 15 Area A P2-1: a tombstone seen
-                    // by the heal tx is not a malformed doc —
-                    // abort the sync as deleted-elsewhere.
-                    if (e.message?.contains(
-                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                        ) == true
-                    ) throw e
-                    null
-                }
-                if (healedModel != null) {
-                    cloudByDate[dateKey] = healedModel
-                } else {
-                    cloudByDate.remove(dateKey)
-                    malformedDayKeys.add(dateKey)
-                }
-            }
-            if (malformedDayKeys.isNotEmpty()) {
-                Log.w(
-                    "DuroodRepository",
-                    "sync skipped ${malformedDayKeys.size} malformed " +
-                        "daily_counts doc(s): ${malformedDayKeys.take(5)}"
-                )
-                syncWarnings.add(
-                    "${malformedDayKeys.size} day record(s) in the cloud " +
-                        // Round 38 Area A F2: each shown
-                        // id is bounded (they are 10-char
-                        // validated date keys today, but
-                        // the warning must stay composed-
-                        // length-safe even if that
-                        // validation ever loosens).
-                        "are damaged (${malformedDayKeys.take(3).joinToString(", ") { capErrorDetailText(it, 40) }}) " +
-                        "and could not be repaired safely — those days stay " +
-                        "pending on this phone. Please contact support."
-                )
-            }
-            invalidCloudDocWarning("day", invalidDayDocCount)
-                ?.let { syncWarnings.add(it) }
-
-            // 3. Push explicit manual edits first so intentional reductions stay authoritative.
-            // S-P2-1 + Round 5 P1: one transaction per chunk, conflict
-            // check inside it on fresh reads (see pushManualDaysToCloudBatch).
-            // Round 9 Area A P1: re-check the tombstone before
-            // the push phases begin; every push transaction
-            // then re-reads the profile atomically inside the
-            // tx (see the helpers above), so no extra server
-            // read is spent before each phase.
-            assertProfileNotTombstoned(uid)
-            // Round 45 Area A F1: heal corrupt pending
-            // day rows persisted before any push
-            // snapshot (see healPendingDaysForPush).
-            healPendingDaysForPush(uid)
-            val pushedManualDateKeys = mutableSetOf<String>()
-            val localDaysBeforeMerge = dailyDao.getAllDays(uid)
-            // Round 46 Area A F2: an invalid-dateKey
-            // day is quarantined — never pushed (the
-            // rules refuse its doc id), kept on the
-            // phone, warned once below where every
-            // invalid day identity is counted together
-            // (Round 47 F2: pending or not).
-            val manualEditDays = localDaysBeforeMerge.filter {
-                it.isManualEdit && it.pendingSync &&
-                    it.dateKey !in malformedDayKeys &&
-                    BackupCodec.isValidDateKey(it.dateKey)
-            }
-            val conflictedManualDateKeys = pushManualDaysToCloudBatch(
-                uid, manualEditDays, countsCollection.path,
-                syncWarnings
-            )
-            for (local in manualEditDays) {
-                // Fix 162 (Round 10 L3-P3-2): a conflict-rejected day was
-                // never written — never mark it synced, or the edit is
-                // lost silently.
-                if (local.dateKey in conflictedManualDateKeys) continue
-                // Fix 120 (Round 7 S-P2-3): only clear if the row is
-                // unchanged since it was read for the push — a second edit
-                // to the same day during the batch commit must stay pending.
-                // A changed row is NOT added to pushedManualDateKeys, so
-                // the merge loop below collects it for the post-merge batch
-                // push in this same run.
-                val afterPush = dailyDao.getDay(uid, local.dateKey)
-                if (afterPush != null && afterPush.count == local.count && afterPush.updatedAtMillis == local.updatedAtMillis) {
-                    // Fix 144 (Round 9 L3-P1-1): a manual push sets the
-                    // cloud absolutely, so the row is synced to the
-                    // pushed count itself.
-                    // Round 2 Area A P3-10: atomic compare-and-clear.
-                    dailyDao.markDaySyncedIfUnchangedAnyManual(uid, local.dateKey, local.count, local.updatedAtMillis, local.count, dailyTarget = local.dailyTarget)
-                    pushedManualDateKeys.add(local.dateKey)
-                }
-            }
-
-            // 4. Merge cloud days using conflict rules:
-            //    - Today: device count wins when a local today row exists; if no local today row exists, pull cloud.
-            //    - Past days: the larger count wins; cloud NEVER overwrites local with a smaller number.
-            val todayDateKey = LocalDate.now().toString()
-            val localMapAfterEdits = dailyDao.getAllDays(uid).associateBy { it.dateKey }.toMutableMap()
-            val manualDaysFromMerge = mutableListOf<DailyCountEntity>()
-            for ((dateKey, cloudDay) in cloudByDate) {
-                if (dateKey in pushedManualDateKeys) continue
-                val snapshotLocal = localMapAfterEdits[dateKey]
-                // Fix 127 (Round 8 S-P3-2): the loop upserted from the
-                // pre-loop snapshot — an edit landing after the snapshot
-                // read but before this row's iteration was overwritten by
-                // the resolved value. Re-read the row here and resolve
-                // from the fresh values, so a mid-sync edit survives.
-                val freshLocal = dailyDao.getDay(uid, dateKey)
-                val local = if (freshLocal != null && (snapshotLocal == null ||
-                    freshLocal.count != snapshotLocal.count || freshLocal.updatedAtMillis != snapshotLocal.updatedAtMillis)
-                ) freshLocal else snapshotLocal
-        if (local != null && local.isManualEdit && local.pendingSync) {
-            // Collect for the batch push after the merge loop (S-P2-1) — same
-            // authoritative write as before, just not one network call per day.
-            manualDaysFromMerge.add(local)
-            continue
-        }
-                val resolved = resolveDailyCountConflict(
-                    uid = uid,
-                    dateKey = dateKey,
-                    todayDateKey = todayDateKey,
-                    local = local,
-                    cloudCount = cloudDay.count.coerceIn(0L, MAX_COUNT),
-                    cloudUpdatedAtMillis = cloudDay.clientUpdatedAt,
-                    cloudDailyTarget = cloudDay.dailyTarget,
-                    // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
-                    cloudManualEditAtMillis = cloudDay.manualEditAtMillis
-                ).let { healedDayForPush(it) }
-                // Round 45 Area A F1: the resolved row is
-                // healed before landing — the resolver
-                // could carry a corrupt local target /
-                // stamp into a pending row that then
-                // pushed raw. Legit rows unchanged.
-                if (resolved != local) {
-                    // Round 3 Area A P2-2: land only if the row is
-                    // still the snapshot resolved from — a tap/edit in
-                    // between stays and merges next sync.
-                    val landed = dailyDao.upsertDayIfUnchanged(
-                        expected = local,
-                        entity = resolved
-                    )
-                    if (landed) localMapAfterEdits[dateKey] = resolved
-                }
-            }
-
-            // Manual edits that turned pending mid-sync go out in one batch too (S-P2-1).
-            val conflictedMergeManualDateKeys = pushManualDaysToCloudBatch(
-                uid,
-                manualDaysFromMerge.filter { it.dateKey !in malformedDayKeys },
-                countsCollection.path, syncWarnings
-            )
-            for (local in manualDaysFromMerge) {
-                // P3-7: a malformed cloud day was never pushed —
-                // never mark it synced either.
-                if (local.dateKey in malformedDayKeys) continue
-                // Fix 162 (Round 10 L3-P3-2): a conflict-rejected day was
-                // never written — never mark it synced, or the edit is
-                // lost silently.
-                if (local.dateKey in conflictedMergeManualDateKeys) continue
-                // Fix 120 (Round 7 S-P2-3): same compare-and-clear as
-                // above — a further edit during this batch must stay pending.
-                val afterPush = dailyDao.getDay(uid, local.dateKey)
-                if (afterPush != null && afterPush.count == local.count && afterPush.updatedAtMillis == local.updatedAtMillis) {
-                    // Fix 144 (Round 9 L3-P1-1): same re-baseline as the
-                    // pre-merge manual push above.
-                    // Round 2 Area A P3-10: atomic compare-and-clear.
-                    dailyDao.markDaySyncedIfUnchangedAnyManual(uid, local.dateKey, local.count, local.updatedAtMillis, local.count, dailyTarget = local.dailyTarget)
-                    pushedManualDateKeys.add(local.dateKey)
-                }
-            }
-
-            // 5. Push all remaining pending local days to cloud
-            // Fix 115 (Round 6 S6-P2-2): one race-safe transaction per chunk
-            // instead of one per day — a long offline stretch needed a round
-            // trip per pending day and every run reported "timed out" while
-            // converging.
-            val pendingDaysRaw = dailyDao.getPendingDays(uid)
-                .filter { it.dateKey !in malformedDayKeys }
-            // Round 47 Area A F2: count EVERY invalid
-            // day identity, not only pending ones — a
-            // non-pending quarantined row (never
-            // pushed, left out of backups) synced with
-            // plain success and no warning. Bounded
-            // candidate query + exact re-judge.
-            invalidIdentityWarning(
-                "day",
-                countInvalidDayIdentities(
-                    dailyDao.getInvalidDayKeyCandidates(
-                        uid,
-                        BackupCodec.maxValidDateKey(),
-                        BackupCodec.MAX_BACKUP_DAYS
-                    )
-                )
-            )?.let { syncWarnings.add(it) }
-            pushPendingDaysRaceSafeBatch(
-                uid,
-                pendingDaysRaw.filter {
-                    BackupCodec.isValidDateKey(it.dateKey)
-                },
-                countsCollection.path, syncWarnings
+            val cloudByDate = syncDailyCountsWithCloud(
+                uid, countsCollection, syncWarnings
             )
 
-            // Ensure all daily counts matching or behind cloud are marked synced
-            // Fix R4-S-P3-1 (Round 4): skip manual-edit rows — a History edit
-            // or count reduction landing after its row's push pass but before
-            // this loop was marked synced without ever being uploaded, and
-            // the next sync then reverted it (cloud wins). Manual edits
-            // have their own push path and stay pending until it uploads them.
-            for ((dateKey, cloudDay) in cloudByDate) {
-                val currentLocal = dailyDao.getDay(uid, dateKey)
-                // Fix 144 (Round 9 L3-P1-1): only clear a row with no
-                // unsynced delta — local.count <= cloud.count is not
-                // enough: a row can sit below the cloud total while still
-                // holding taps this device never pushed (the other
-                // phone's taps pushed the cloud past it). Clearing it
-                // would lose those taps; the push step sends the delta.
-                val cloudCount = cloudDay.count.coerceIn(0L, MAX_COUNT)
-                val baseline = if (currentLocal != null && currentLocal.lastSyncedCount >= 0L) currentLocal.lastSyncedCount else cloudCount
-                // Round 5 Area A P2: a pending day TARGET that
-                // differs from the cloud snapshot must upload, not
-                // be cleared here — a target edit landing after
-                // the pending-push pass was marked synced by this
-                // loop and reverted by the next pull.
-                // Round 6 Area A P2: only a metadata-pending row
-                // blocks the clear — a tap-pending row whose
-                // target differs from a newer cloud target is
-                // count-pending only and clears once its taps land.
-                val metadataPending = currentLocal != null &&
-                    currentLocal.metadataPendingSync &&
-                    currentLocal.dailyTarget > 0 &&
-                    currentLocal.dailyTarget != cloudDay.dailyTarget
-                if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && !metadataPending && currentLocal.count <= cloudCount && currentLocal.count <= baseline) {
-                    // Fix 135 (Round 9 B1): atomic compare-and-clear, not
-                    // the unconditional mark — a manual edit landing between
-                    // the getDay above and the clear was marked synced
-                    // without being uploaded, and the next sync reverted it.
-                    dailyDao.markDaySyncedIfUnchangedWithBaseline(uid, dateKey, currentLocal.count, currentLocal.updatedAtMillis, cloudCount, dailyTarget = currentLocal.dailyTarget)
-                }
-            }
-
-            // 6. Sync Custom Counters
-            val cloudCustomSnap = try {
-                customCollection.get(Source.SERVER)
-                    .awaitSyncRead("custom counters fetch")
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.LIST, customCollection.path, auth)
-                throw e
-            }
-
-            // Round 3 Area A P2-5: same bounds for cloud counters —
-            // doc id authoritative, name/target/timestamps sanitized.
-            // P3-7: same per-doc guard for counters. A malformed
-            // counter doc is PRESENT in the cloud — its id is
-            // remembered so the deleted-elsewhere purges below
-            // never hard-delete the local row for it, and the
-            // push loops leave it pending instead of reading the
-            // malformed doc inside a transaction.
-            val malformedCounterIds = mutableSetOf<String>()
-            var invalidCounterDocCount = 0
-            val salvagedCounterModels =
-                mutableMapOf<String, FirestoreCustomCounter>()
-            val cloudCustomById = cloudCustomSnap.documents.mapNotNull { doc ->
-                if (!isValidCloudCounterId(doc.id)) {
-                    invalidCounterDocCount++
-                    return@mapNotNull null
-                }
-                // Round 11 Area A P3-3: same salvage as days.
-                // Round 46 Area A F1: type-valid but
-                // rules-invalid counters route into the
-                // heal too (day twin above). A locally
-                // deleted counter's doc is exempt below
-                // — the delete loop removes it whole.
-                val parsed = parseCloudDocOrNull(doc.id) {
-                    doc.toObject(FirestoreCustomCounter::class.java)
-                }
-                val model = if (parsed != null &&
-                    cloudCounterRepairFields(
-                        doc.data, uid,
-                        existingDeltaDeviceKey()
-                    ).isEmpty()
-                ) {
-                    parsed
-                } else {
-                    salvageCloudCounter(doc.id, doc.data)?.also {
-                        salvagedCounterModels[doc.id] = it
-                    }
-                }
-                if (model == null) {
-                    malformedCounterIds.add(doc.id)
-                    return@mapNotNull null
-                }
-                doc.id to model.copy(
-                    id = doc.id,
-                    name = sanitizeCloudName(model.name, "Counter"),
-                    targetCount = sanitizeCloudTarget(model.targetCount),
-                    currentCount = model.currentCount.coerceIn(0L, MAX_COUNT),
-                    clientUpdatedAt = boundedCloudMillis(model.clientUpdatedAt),
-                    manualEditAtMillis = boundedCloudMillis(model.manualEditAtMillis)
-                )
-            }.toMap().toMutableMap()
-            for ((counterId, salvaged) in salvagedCounterModels) {
-                // Locally deleted: keep the id in the cloud map
-                // so the deletion loop below removes the doc —
-                // healing it would resurrect the counter, and
-                // marking it malformed would strand the doc.
-                if (customDao.getCounter(counterId)?.isDeleted == true) {
-                    continue
-                }
-                val healedModel = try {
-                    healMalformedCloudCounter(uid, salvaged)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // Round 15 Area A P2-1: tombstone abort,
-                    // not a malformed doc (see day heal).
-                    if (e.message?.contains(
-                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                        ) == true
-                    ) throw e
-                    null
-                }
-                if (healedModel != null) {
-                    // P3-1: fresh healed model in the merge
-                    // snapshot (see the day twin).
-                    cloudCustomById[counterId] = healedModel
-                } else {
-                    cloudCustomById.remove(counterId)
-                    malformedCounterIds.add(counterId)
-                }
-            }
-            if (malformedCounterIds.isNotEmpty()) {
-                Log.w(
-                    "DuroodRepository",
-                    "sync skipped ${malformedCounterIds.size} malformed " +
-                        "custom_counters doc(s): ${malformedCounterIds.take(5)}"
-                )
-                // Round 12 Area A P3-2: a malformed doc whose
-                // counter was deleted on this phone is removed
-                // by the deletion loop below — it does not
-                // "stay pending", so it earns no warning.
-                val deletedLocalIds = customDao
-                    .getAllCountersIncludingDeleted(uid)
-                    .filter { it.isDeleted }
-                    .map { it.id }
-                    .toSet()
-                val warnMalformedCount = malformedCounterIds
-                    .count { it !in deletedLocalIds }
-                if (warnMalformedCount > 0) {
-                    syncWarnings.add(
-                        "$warnMalformedCount counter record(s) in the cloud " +
-                            "are damaged and could not be repaired safely — " +
-                            "those counters stay pending on this phone. " +
-                            "Please contact support."
-                    )
-                }
-            }
-            invalidCloudDocWarning("counter", invalidCounterDocCount)
-                ?.let { syncWarnings.add(it) }
-
-            // Round 11 Area A P2-1: a re-created counter that
-            // is present in the cloud has landed — the marker
-            // has done its job (a later absence is a genuine
-            // delete elsewhere again).
-            for (counterId in cloudCustomById.keys) {
-                clearRecreatedCounter(uid, counterId)
-            }
-
-            // Process deletions & manual edits first
-            // Fix R5-S-P2-2 (Round 5): the last completed sync's timestamp,
-            // read fresh (the profile step may have pulled a newer one from
-            // another device). A counter created before it was in the cloud
-            // at that sync — a completed sync pushes every pending row, or
-            // fails without stamping — so its absence now means another
-            // device deleted it. See both push loops below.
-            val lastSyncedAtMillis = profileDao.getProfile(uid)?.lastSyncedAtMillis ?: 0L
-            val pushedManualCustomIds = mutableSetOf<String>()
-            // Round 45 Area A F1: heal corrupt pending
-            // counters persisted before manual/merge
-            // snapshots (blank/mega name, target,
-            // current, stamp wedged every push).
-            healPendingCountersForPush(uid)
-            val localCustomAll = customDao.getAllCountersIncludingDeleted(uid)
-            for (local in localCustomAll) {
-                // Round 46 Area A F2: an invalid-id
-                // active counter is quarantined (kept,
-                // warned below, pending or not — Round
-                // 47 F2);
-                // its manual push would be refused by
-                // the rules' id judge every sync, and
-                // the deleted-elsewhere guard below
-                // must never hard-delete it for cloud
-                // absence. A DELETED invalid-id row
-                // keeps the delete path — dropping the
-                // local tombstone is the user's own
-                // delete intent.
-                if (!local.isDeleted &&
-                    !BackupCodec.isValidId(local.id)
-                ) {
-                    continue
-                }
-                if (local.isDeleted) {
-                    // Round 12 Area A P3-2: keep the delete
-                    // intent for a MALFORMED doc too — it is
-                    // absent from cloudCustomById, so the doc
-                    // was never deleted, the tombstone was
-                    // hard-deleted below, and a later heal
-                    // resurrected the counter. Delete the doc
-                    // first; only then drop the tombstone (a
-                    // delete failure throws and keeps it).
-                    var deleteDenied = false
-                    if (deletedCounterCloudDocPresent(
-                            inCloudMap =
-                                cloudCustomById.containsKey(local.id),
-                            inMalformedSet =
-                                local.id in malformedCounterIds
-                        )
-                    ) {
-                        val docRef = customCollection.document(local.id)
-                        try {
-                            docRef.delete()
-                                .awaitSyncWrite("counter delete")
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            handleFirestoreError(e, OperationType.DELETE, docRef.path, auth)
-                            // Round 45 Area A F1: a denied
-                            // delete isolates — the
-                            // tombstone stays for retry,
-                            // other counters still sync.
-                            if (!isIsolatablePushFailure(e)) {
-                                throw e
-                            }
-                            deleteDenied = true
-                            syncWarnings.add(
-                                "A deleted counter could not " +
-                                    "be removed from the " +
-                                    "server yet — it stays " +
-                                    "deleted on this phone " +
-                                    "and will retry. Please " +
-                                    "contact support if this " +
-                                    "keeps happening."
-                            )
-                        }
-                    }
-                    if (deleteDenied) continue
-                    customDao.hardDeleteCounter(local.id)
-                    clearManualEditConflict(uid, counterConflictKey(local.id))
-                } else if (local.id in malformedCounterIds) {
-                    // P3-7: cloud doc exists but is malformed —
-                    // leave the local row pending and untouched.
-                    continue
-                } else if (local.isManualEdit && local.pendingSync) {
-                    // Round 3 Area A P1-3: baseline -1 = never pushed,
-                    // so cloud absence cannot mean deleted-elsewhere —
-                    // same guard the pending loop got in Round 2. A
-                    // manual edit on a never-synced counter was being
-                    // hard-deleted by its first sync.
-                    if (!cloudCustomById.containsKey(local.id) && lastSyncedAtMillis > 0L && local.createdAtMillis < lastSyncedAtMillis && local.lastSyncedCount >= 0L && !isRecreatedCounter(uid, local.id)) {
-                        // Fix R5-S-P2-2 (Round 5): deleted on another device.
-                        // Recreating the doc via set() would resurrect the
-                        // counter, and the merge loop would then bring it
-                        // back on the deleting device too. The delete wins:
-                        // drop the local row instead of pushing it.
-                        customDao.hardDeleteCounter(local.id)
-                        clearManualEditConflict(uid, counterConflictKey(local.id))
-                    } else {
-                        val pushOutcome = try {
-                            pushCustomCounterToCloud(uid, local, customCollection.path, isManualEdit = true)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            // Round 45 Area A F1: denied
-                            // counter isolates; the rest
-                            // still sync. It counts as
-                            // handled so the merge loop
-                            // cannot revert the edit.
-                            if (e.message?.contains(
-                                    ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                                ) == true ||
-                                !isIsolatablePushFailure(e)
-                            ) throw e
-                            syncWarnings.add(
-                                "The counter " +
-                                    capErrorDetailText(
-                                        healedCounterName(local.name),
-                                        80
-                                    ) +
-                                    " could not be uploaded — " +
-                                    "the server refused it, " +
-                                    "so it stays pending on " +
-                                    "this phone. Please " +
-                                    "contact support if this " +
-                                    "keeps happening."
-                            )
-                            pushedManualCustomIds.add(local.id)
-                            continue
-                        }
-                        val finalCount = pushOutcome.finalCount
-                        // Fix 186 (Lane B audit, 1 Dec): three-way
-                        // reconciliation — a reduction landing during the
-                        // await stays pending (never cleared unpushed).
-                        // The id stays in pushedManualCustomIds either
-                        // way: a changed manual row must NOT go through
-                        // the merge loop below (its maxOf would revert
-                        // the new reduction); it waits for the next
-                        // sync's manual push.
-                        // Round 4 Area A P2: null = conflicted —
-                        // never reconcile/mark synced; the id still
-                        // counts as handled so the merge loop below
-                        // cannot revert the blocked edit via maxOf.
-                        if (finalCount != null) {
-                            reconcilePushedCounter(
-                                local, finalCount,
-                                pushOutcome.landedAlready,
-                                pushOutcome.deltaClaimed
-                            )
-                            clearRecreatedCounter(uid, local.id)
-                        }
-                        pushedManualCustomIds.add(local.id)
-                    }
-                }
-            }
-
-            // Merge cloud custom counters (name, targetCount, and currentCount) without overwriting local counts with smaller cloud numbers
-            val localCustomMap = customDao.getActiveCounters(uid).associateBy { it.id }.toMutableMap()
-            // Round 11 Area A P3-2: cloud pull respects the
-            // cap too — distinct local + cloud sets used to
-            // merge past 1,000 active and break backup export.
-            // Round 12 Area A P3-4: the cap check is atomic
-            // with the insert (insertCounterIfUnderCap), not
-            // a snapshot count from before the loop — a local
-            // create landing mid-pull no longer slips past.
-            var capSkippedCloudCounters = 0
-            // Round 13 Area A P3-3: other-account skips are
-            // counted and warned, not silent.
-            var otherAccountCloudCounters = 0
-            for ((counterId, cloudCounter) in cloudCustomById) {
-                if (counterId in pushedManualCustomIds) continue
-                val snapshotLocal = localCustomMap[counterId]
-                // Fix 127 (Round 8 S-P3-2): same stale-snapshot hazard as
-                // the days loop — re-read the row and resolve from the
-                // fresh values, so a rename / target / count edit landing
-                // mid-sync is not overwritten by the merge.
-                val freshLocal = customDao.getCounter(counterId)
-                if (freshLocal?.isDeleted == true) continue
-                // Round 3 Area A P2-4: a row owned by ANOTHER user on
-                // this phone must never be stolen by the merge — the
-                // local==null insert below re-owned it to this uid.
-                if (freshLocal != null && freshLocal.userId != uid) {
-                    otherAccountCloudCounters++
-                    continue
-                }
-                val local = if (freshLocal != null && freshLocal.userId == uid && (snapshotLocal == null ||
-                    freshLocal.currentCount != snapshotLocal.currentCount || freshLocal.updatedAtMillis != snapshotLocal.updatedAtMillis ||
-                    freshLocal.name != snapshotLocal.name || freshLocal.targetCount != snapshotLocal.targetCount)
-                ) freshLocal else snapshotLocal
-                // Fix 123 (Round 8 S-P2-1): mirror the days loop — a manual
-                // row still pending at merge time must not go through the
-                // merge's maxOf: a reduction that landed after the manual
-                // loop's snapshot would be reverted in this same sync and
-                // never pushed. It stays pending; the pending loop below
-                // pushes it with the flag in this same run.
-                if (local != null && local.isManualEdit && local.pendingSync) continue
-                val wasDeletedLocally = localCustomAll.any { it.id == counterId && it.isDeleted }
-                if (wasDeletedLocally) continue
-                val cloudUpdatedMillis = boundedCloudMillis(
-                    maxOf(
-                        cloudCounter.clientUpdatedAt,
-                        cloudCounter.updatedAt?.toDate()?.time ?: 0L
-                    )
-                )
-                if (local == null) {
-                    val inserted = CustomCounterEntity(
-                        id = counterId,
-                        userId = uid,
-                        name = cloudCounter.name,
-                        targetCount = cloudCounter.targetCount.coerceAtLeast(1L),
-                        currentCount = cloudCounter.currentCount.coerceIn(0L, MAX_COUNT),
-                        pendingSync = false,
-                        isManualEdit = false,
-                        isDeleted = false,
-                        createdAtMillis = cloudUpdatedMillis,
-                        updatedAtMillis = cloudUpdatedMillis,
-                        // Fix 186: a pulled-down counter is fully synced
-                        // — its baseline is the cloud count.
-                        lastSyncedCount = cloudCounter.currentCount.coerceIn(0L, MAX_COUNT)
-                    )
-                    // Round 3 Area A P2-2/P2-4: insert only if still
-                    // absent (and never over another user's row).
-                    // P3-4: cap recount inside the same
-                    // transaction as the insert.
-                    when (customDao.insertCounterIfUnderCap(
-                        inserted, MAX_CUSTOM_COUNTERS
-                    )) {
-                        1 -> localCustomMap[counterId] = inserted
-                        0 -> capSkippedCloudCounters++
-                        else -> {
-                            // Appeared meanwhile. Same account:
-                            // next sync merges it. Another
-                            // account's row: P3-3 — count it
-                            // for the warning below instead of
-                            // skipping silently forever.
-                            val appeared = customDao.getCounter(counterId)
-                            if (appeared != null &&
-                                appeared.userId != uid
-                            ) {
-                                otherAccountCloudCounters++
-                            }
-                        }
-                    }
-                } else {
-                    val cloudName = cloudCounter.name.ifBlank { local.name }
-                    val cloudTarget = cloudCounter.targetCount.coerceAtLeast(1L)
-                    val cloudCount = cloudCounter.currentCount.coerceIn(0L, MAX_COUNT)
-
-                    // Fix 118 (Round 6 S6-P3-9): a local rename/target edit
-                    // made after the last successful sync must not lose to
-                    // a STALE cloud copy. The old rule preferred the cloud
-                    // whenever the row was already pushed (!pendingSync),
-                    // even when the cloud copy had not changed since the
-                    // last sync — so a rename lost silently to older cloud
-                    // metadata. The cloud only wins when it actually
-                    // changed since the last sync; a genuine two-phone
-                    // conflict (both changed) still resolves by timestamp.
-                    // Round 5 Area A P2: pending local metadata
-                    // must upload — it never loses the merge. The
-                    // old rule let a newer cloud clientUpdatedAt
-                    // win, but that stamp is bumped by ANY tap
-                    // push from another phone, so a pending rename
-                    // was reverted by an unrelated count push
-                    // carrying the old name. Cloud metadata wins
-                    // only over a non-pending local row, and only
-                    // when it changed since the last sync
-                    // (Fix 118).
-                    // Round 6 Area A P2: metadata-pending, not
-                    // any-pending — a tap-only pending counter no
-                    // longer blocks (and then reverts) a cloud
-                    // rename with its stale local name.
-                    val preferCloudMetadata = preferCloudCounterMetadata(
-                        localMetadataPending = local.metadataPendingSync,
-                        cloudUpdatedMillis = cloudUpdatedMillis,
-                        lastSyncedAtMillis = lastSyncedAtMillis
-                    )
-                    // Round 45 Area A F1: corrupt local
-                    // metadata with no pending intent
-                    // loses to the cloud value instead of
-                    // becoming a pending blank/mega push
-                    // that wedges; a metadata-pending
-                    // corrupt value heals bounded.
-                    val resolvedName = if (
-                        preferCloudMetadata ||
-                        (nameNeedsHeal(local.name) &&
-                            !local.metadataPendingSync)
-                    ) {
-                        cloudName
-                    } else {
-                        healedCounterName(local.name)
-                    }
-                    val resolvedTarget = if (
-                        preferCloudMetadata ||
-                        (local.targetCount !in 1L..MAX_COUNT &&
-                            !local.metadataPendingSync)
-                    ) {
-                        cloudTarget.coerceIn(1L, MAX_COUNT)
-                    } else {
-                        local.targetCount.coerceIn(1L, MAX_COUNT)
-                    }
-                    // Fix 186 (Lane B audit, 1 Dec): count resolution
-                    // lives in resolveCustomCounterCount (same three rules
-                    // as days) — a manual correction on another phone wins
-                    // when its flag is newer; a row holding taps this
-                    // device never pushed keeps its local count + pending
-                    // flag instead of being overwritten by maxOf (the old
-                    // code lost the second phone's taps here); otherwise
-                    // the larger count wins.
-                    val resolved = resolveCustomCounterCount(
-                        local = local,
-                        cloudCount = cloudCount,
-                        cloudUpdatedAtMillis = cloudUpdatedMillis,
-                        cloudManualEditAtMillis = cloudCounter.manualEditAtMillis
-                    )
-                    val resolvedCount = resolved.count
-                    val resolvedUpdatedMillis = if (
-                        stampNeedsHeal(resolved.updatedAtMillis)
-                    ) {
-                        healedWriteStamp(
-                            System.currentTimeMillis()
-                        )
-                    } else {
-                        resolved.updatedAtMillis
-                    }
-
-                    // Fix 186: the pending flag comes from the resolver,
-                    // not from resolvedCount > cloudCount — a row holding
-                    // unsynced taps while sitting BELOW the cloud total
-                    // (local > baseline, local < cloud: the other phone
-                    // pushed past it) must stay pending, or its delta
-                    // would never be pushed and the taps would sit
-                    // un-uploaded forever. Metadata diffs upload too.
-                    val metadataNeedsUpload =
-                        resolvedName != cloudName || resolvedTarget != cloudTarget
-                    val needsUploadToCloud = resolved.pendingSync ||
-                        metadataNeedsUpload
-
-                    val localFieldsChanged = resolvedName != local.name ||
-                        resolvedTarget != local.targetCount ||
-                        resolvedCount != local.currentCount
-
-                    if (localFieldsChanged || local.pendingSync != needsUploadToCloud || local.isManualEdit || resolved.lastSyncedCount != local.lastSyncedCount || local.metadataPendingSync != metadataNeedsUpload || resolvedUpdatedMillis != local.updatedAtMillis) {
-                        val updated = local.copy(
-                            name = resolvedName,
-                            targetCount = resolvedTarget,
-                            currentCount = resolvedCount,
-                            pendingSync = needsUploadToCloud,
-                            isManualEdit = false,
-                            updatedAtMillis = resolvedUpdatedMillis,
-                            lastSyncedCount = resolved.lastSyncedCount,
-                            metadataPendingSync = metadataNeedsUpload
-                        )
-                        // Round 3 Area A P2-2: compare-and-upsert —
-                        // a tap/rename landing mid-merge survives.
-                        if (customDao.upsertCounterIfUnchanged(expected = local, entity = updated)) {
-                            localCustomMap[counterId] = updated
-                        }
-                    }
-                }
-            }
-
-            if (capSkippedCloudCounters > 0) {
-                syncWarnings.add(
-                    "$capSkippedCloudCounters counter(s) from the cloud were " +
-                        "not downloaded — the limit is $MAX_CUSTOM_COUNTERS " +
-                        "custom counters. Delete a counter on this phone " +
-                        "and sync again to bring them down."
-                )
-            }
-            otherAccountCounterWarning(otherAccountCloudCounters)
-                ?.let { syncWarnings.add(it) }
-
-            // Round 45 Area A F1: heal rows the merge
-            // just made pending too, before their
-            // push snapshot.
-            // Round 46 Area A F2/F3: an invalid-id
-            // counter is quarantined (skipped with a
-            // warning, kept on the phone — the rules
-            // refuse its doc id on every push), and a
-            // row re-owned/vanished since the snapshot
-            // is skipped, never pushed under this uid.
-            val pendingCountersRaw =
-                customDao.getPendingCounters(uid)
-                    .filter {
-                        !it.isDeleted &&
-                            it.id !in malformedCounterIds
-                    }
-            // Round 47 Area A F2: every ACTIVE invalid
-            // counter identity counts, pending or not
-            // (day twin above) — bounded candidate
-            // query + exact re-judge.
-            invalidIdentityWarning(
-                "counter",
-                countInvalidCounterIdentities(
-                    customDao
-                        .getInvalidCounterIdCandidates(
-                            uid,
-                            BackupCodec.MAX_BACKUP_DAYS
-                        )
-                )
-            )?.let { syncWarnings.add(it) }
-            val pendingCustom = pendingCountersRaw
-                .filter { BackupCodec.isValidId(it.id) }
-                .mapNotNull { healCounterRowForPush(it) }
-            for (pending in pendingCustom) {
-                // Round 2 Area A P1-2: baseline -1 = never pushed, so
-                // cloud absence cannot mean deleted-elsewhere (e.g. it
-                // was created during the previous sync, after that
-                // sync's cloud fetch but before its stamp).
-                if (!cloudCustomById.containsKey(pending.id) && lastSyncedAtMillis > 0L && pending.createdAtMillis < lastSyncedAtMillis && pending.lastSyncedCount >= 0L && !isRecreatedCounter(uid, pending.id)) {
-                    // Fix R5-S-P2-2 (Round 5): same resurrection guard as the
-                    // manual-edit loop above — a pending row created before
-                    // the last completed sync was in the cloud then, so its
-                    // absence now means another device deleted it. Drop it
-                    // locally instead of recreating it via set().
-                    customDao.hardDeleteCounter(pending.id)
-                    clearManualEditConflict(uid, counterConflictKey(pending.id))
-                    continue
-                }
-                // Fix 123 (Round 8 S-P2-2): the pending loop is the catch-all
-                // for rows still pending after the merge — including manual
-                // rows whose edit landed after the merge snapshot. Push them
-                // WITH the flag, or the other phone's merge reverts the
-                // reduction via maxOf. (The manual loop above already passes
-                // isManualEdit = true; this loop used to drop it.)
-                val pushOutcome = try {
-                    pushCustomCounterToCloud(uid, pending, customCollection.path, isManualEdit = pending.isManualEdit)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    // Round 45 Area A F1: denied counter
-                    // isolates (see manual loop); it
-                    // counts as pushed-handled so the
-                    // deleted-elsewhere purge below
-                    // cannot drop it for cloud absence.
-                    if (e.message?.contains(
-                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
-                        ) == true ||
-                        !isIsolatablePushFailure(e)
-                    ) throw e
-                    syncWarnings.add(
-                        "The counter " +
-                            capErrorDetailText(
-                                healedCounterName(pending.name),
-                                80
-                            ) +
-                            " could not be uploaded — " +
-                            "the server refused it, " +
-                            "so it stays pending on " +
-                            "this phone. Please " +
-                            "contact support if this " +
-                            "keeps happening."
-                    )
-                    pushedManualCustomIds.add(pending.id)
-                    continue
-                }
-                val finalCount = pushOutcome.finalCount
-                // Fix 186 (Lane B audit, 1 Dec): three-way
-                // reconciliation — an edit landing during the await stays
-                // pending; a row the cloud overtook adopts the cloud
-                // count instead of being marked synced below it.
-                if (finalCount != null) {
-                    reconcilePushedCounter(
-                        pending, finalCount,
-                        pushOutcome.landedAlready,
-                        pushOutcome.deltaClaimed
-                    )
-                    clearRecreatedCounter(uid, pending.id)
-                }
-                // Fix R3-S-P2-1 (Round 3): record ids pushed in THIS sync.
-                // The Fix-79 purge below runs against the pre-push snapshot
-                // (cloudCustomById) and checks pendingSync AFTER this loop
-                // cleared it — without this, a counter created on this
-                // phone was hard-deleted by its own first sync.
-                pushedManualCustomIds.add(pending.id)
-            }
-
-            // Ensure all custom counters matching or behind cloud are marked synced
-            // Fix R4-S-P3-1 (Round 4): skip manual-edit rows — a rename or
-            // count reduction landing mid-sync was marked synced without
-            // being uploaded, and the next sync reverted it. Manual edits
-            // have their own push path and stay pending until it uploads them.
-            for ((counterId, cloudCounter) in cloudCustomById) {
-                val currentLocal = customDao.getCounter(counterId)
-                // Fix 186 (Lane B audit, 1 Dec): only clear a row with no
-                // unsynced delta — mirroring the days ensure loop (Fix
-                // 144). A row can sit below the cloud total while still
-                // holding taps this device never pushed; clearing it
-                // would lose those taps.
-                val cloudCount = cloudCounter.currentCount.coerceIn(0L, MAX_COUNT)
-                val baseline = if (currentLocal != null && currentLocal.lastSyncedCount >= 0L) currentLocal.lastSyncedCount else cloudCount
-                // Round 5 Area A P2: same metadata guard as the
-                // days ensure loop — a rename/target edit landing
-                // after the pending-push pass must upload on the
-                // next sync, not be cleared here unpushed.
-                val metadataPending = currentLocal != null &&
-                    currentLocal.metadataPendingSync &&
-                    (currentLocal.name != cloudCounter.name ||
-                        currentLocal.targetCount != cloudCounter.targetCount.coerceAtLeast(1L))
-                if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && !metadataPending && currentLocal.currentCount <= cloudCount && currentLocal.currentCount <= baseline) {
-                    // Fix 135 (Round 9 B1): atomic compare-and-clear, same
-                    // as the days loop above — a rename or count reduction
-                    // landing between the read and the clear stays pending.
-                    customDao.markCounterSyncedIfUnchangedWithBaseline(counterId, currentLocal.currentCount, currentLocal.updatedAtMillis, cloudCount, name = currentLocal.name, targetCount = currentLocal.targetCount)
-                }
-            }
-
-            // Fix R2-S-P2-1 (Round 2): a counter deleted on another device
-            // is absent from this server list. A locally-active, non-pending
-            // counter missing from cloud was deleted elsewhere — drop it, or
-            // it lingers forever and one tap on it resurrects it in the
-            // cloud. Pending rows are skipped: a counter created on this
-            // phone and not yet pushed is also absent from cloud,
-            // legitimately. Runs only on a server-confirmed list — a cached
-            // snapshot must never delete local counters.
-            // Fix R3-S-P2-1 (Round 3): ids pushed in THIS sync are also
-            // skipped — the snapshot above predates the push, and the push
-            // already cleared their pendingSync, so the pending guard
-            // alone protects nothing.
-            if (!cloudCustomSnap.metadata.isFromCache) {
-                val cloudIds = cloudCustomById.keys
-                for (local in customDao.getActiveCounters(uid)) {
-                    if (!local.pendingSync && local.id !in cloudIds && local.id !in pushedManualCustomIds &&
-                        local.id !in malformedCounterIds &&
-                        // Round 46 Area A F2: a quarantined
-                        // invalid-id counter is absent from
-                        // the cloud by construction — never
-                        // purge it as deleted-elsewhere.
-                        BackupCodec.isValidId(local.id) &&
-                        // Round 11 Area A P2-1: a restored
-                        // (re-created) counter is never purged
-                        // for cloud absence.
-                        !isRecreatedCounter(uid, local.id) &&
-                        local.createdAtMillis < syncStartedAtMillis
-                    ) {
-                        customDao.hardDeleteCounter(local.id)
-                        clearManualEditConflict(uid, counterConflictKey(local.id))
-                    }
-                }
-            }
+            val cloudCustomById = syncCustomCountersWithCloud(
+                uid, customCollection, syncStartedAtMillis, syncWarnings
+            )
 
             // If existing counts or custom counters were found in Firestore (or locally), ensure setupCompleted is true
             val hasAnyCountsOrCounters = cloudByDate.isNotEmpty() ||
@@ -4146,6 +2551,1694 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    // Extracted from performSyncWithCloud (JVM 64KB method
+    // limit): step 1, profile sync. The two deleted-elsewhere
+    // early returns come back as Failed carrying the exact
+    // Result the inline code returned; the caller returns it
+    // before the day/counter phases, as before. Everything
+    // the later phases read is in Completed.
+    private sealed interface ProfileSyncOutcome {
+        data class Completed(
+            val profilePushDenied: Boolean,
+            val profileSnapshotBeforePush: UserProfileEntity?,
+            val cloudProfileSnap:
+                com.google.firebase.firestore.DocumentSnapshot,
+            val cloudProfileConfirmed: Boolean,
+            val cloudProfile: FirestoreUserProfile?,
+            val cloudStartedMillis: Long,
+            val cloudDocHasSetup: Boolean
+        ) : ProfileSyncOutcome
+
+        data class Failed(
+            val result: Result<Unit>
+        ) : ProfileSyncOutcome
+    }
+
+    private suspend fun syncProfileWithCloud(
+        uid: String,
+        profileRef: com.google.firebase.firestore.DocumentReference,
+        syncWarnings: MutableList<String>
+    ): ProfileSyncOutcome {
+        // 1. Sync user profile
+        // Round 45 Area A F1: heal the local
+        // profile row persisted BEFORE any push
+        // snapshot — reminder 99 / negative field
+        // stamps rejected the profile push and
+        // aborted sync before days/counters ran.
+        // Compare-and-upsert: a Settings edit
+        // landing in between wins and is re-read.
+        val rawLocalProfile = profileDao.getProfile(uid)
+        val localProfile = rawLocalProfile?.let { raw ->
+            val healed = healedProfileForPush(raw)
+            when {
+                healed == raw -> raw
+                profileDao.upsertProfileIfUnchanged(
+                    expected = raw, entity = healed
+                ) -> healed
+                else -> profileDao.getProfile(uid)
+            }
+        }
+        // Round 45 Area A F1: a rules-denied
+        // profile push isolates (warning below,
+        // pending stays set) instead of aborting
+        // the day/counter pushes behind it.
+        var profilePushDenied = false
+        // Fix 124 (Round 8 S-P2-3): snapshot the profile BEFORE step 1
+        // — the values the push branches below actually send to the
+        // cloud. Fix 120 took it AFTER the push, so an edit landing
+        // during the push await was captured in the snapshot, the
+        // end-of-sync comparison matched, pendingSync was cleared, and
+        // the next sync's cloud pull reverted the edit. A pre-push
+        // snapshot mismatches on any mid-sync edit, so the stamp below
+        // keeps pendingSync and the next sync uploads it. (A branch-1/2
+        // upsert already sets pendingSync=false, so falling through to
+        // stampLastSyncedAt there is safe.)
+        // Round 4 Area A P1: var — the push branches below re-read the
+        // row and snapshot the FRESH row they actually push.
+        var profileSnapshotBeforePush = localProfile
+        // Round 6 Area A P2: destructive decisions are
+        // server-only. The default source can answer from the
+        // local cache offline: a cached tombstone/missing
+        // profile refused sync forever, a cached counter list
+        // purged live counters, a cached day list conflicted
+        // manual edits. Profile/days/counters now read
+        // Source.SERVER — offline sync fails and retries
+        // instead of deciding on stale cache.
+        val cloudProfileSnap = try {
+            profileRef.get(Source.SERVER)
+                .awaitSyncRead("profile fetch")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, profileRef.path, auth)
+            throw e
+        }
+        // Round 15 Area A P2-3: a first-ever lastSynced
+        // stamp is proof the cloud profile exists (the
+        // Fix 112 deleted-elsewhere guard reads it that
+        // way). Track confirmation — doc existed at
+        // fetch, or a create/heal below succeeded — and
+        // never stamp a never-synced profile without it.
+        var cloudProfileConfirmed =
+            cloudProfileSnap?.exists() == true
+
+        // Round 10 Area A P3-7: a malformed cloud doc (field
+        // type mismatch) made toObject throw and poisoned
+        // EVERY sync. Guard per document: a malformed profile
+        // parses as null but the doc EXISTS — raw field reads
+        // below still apply, and the missing-doc branch must
+        // not treat it as deleted/missing.
+        val cloudProfile = cloudProfileSnap?.let { snap ->
+            parseCloudDocOrNull(snap.id) {
+                snap.toObject(FirestoreUserProfile::class.java)
+            }
+        }
+        val rawCreatedAtMillis = runCatching { cloudProfileSnap?.getTimestamp("createdAt")?.toDate()?.time }.getOrNull()
+            ?: cloudProfile?.createdAt?.toDate()?.time
+            ?: 0L
+        val rawStartDateMillis = runCatching { cloudProfileSnap?.getTimestamp("startDate")?.toDate()?.time }.getOrNull()
+            ?: runCatching { cloudProfileSnap?.getLong("startDate") }.getOrNull()
+            ?: runCatching { cloudProfileSnap?.getLong("startedAtMillis") }.getOrNull()
+            ?: 0L
+        val cloudStartedMillis = boundedCloudMillis(
+            listOfNotNull(
+                rawStartDateMillis.takeIf { it > 0L },
+                rawCreatedAtMillis.takeIf { it > 0L }
+            ).minOrNull() ?: 0L
+        )
+        val rawDailyTarget = runCatching { cloudProfileSnap?.getLong("dailyTarget") }.getOrNull()
+            ?: cloudProfile?.dailyTarget
+            ?: 0L
+        val rawSetupFlag = (runCatching { cloudProfileSnap?.getBoolean("setupCompleted") }.getOrNull() == true) ||
+            (runCatching { cloudProfileSnap?.getBoolean("setupComplete") }.getOrNull() == true) ||
+            (cloudProfile?.setupCompleted == true)
+        val cloudDocHasSetup = (cloudProfileSnap?.exists() == true) && (
+            rawSetupFlag ||
+                (rawDailyTarget > 0L && (cloudStartedMillis > 0L || cloudProfileSnap?.contains("dailyTarget") == true))
+            )
+
+        // Fix 121 (Round 7 S-P2-2 + delete redesign): the account was
+        // deleted on another device — its cloud profile is a tombstone
+        // (deleted=true, setupCompleted=false). Refuse to sync or
+        // recreate anything for it, even on a never-synced device or a
+        // backup restore (Fix 112's lastSyncedAtMillis guard could not
+        // see those — a never-synced device has lastSyncedAtMillis 0
+        // and a restore rebuilds the profile with 0). The tombstone is
+        // the cloud-side signal; it outlives the ~1h ID-token window.
+        if (cloudProfileSnap?.exists() == true &&
+            runCatching { cloudProfileSnap.getBoolean("deleted") }.getOrNull() == true
+        ) {
+            return ProfileSyncOutcome.Failed(Result.failure(
+                IllegalStateException(ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE)
+            ))
+        }
+
+        // Fix 135 (Round 9 B3): re-read the profile — a Settings edit
+        // (display name / daily plan / reminders) landing during the
+        // cloud fetch await above would be overwritten by the pull
+        // branch below (full-row upsert from stale cloud values with
+        // pendingSync=false), so the edit would never upload and the
+        // next sync would re-pull the cloud copy. If the row changed
+        // since the pre-fetch snapshot, skip the pull; the edit stays
+        // pending and its own push path uploads it on the next sync.
+        val freshLocalProfile = profileDao.getProfile(uid)
+        // Round 4 Area A P1: full-row compare, not
+        // updatedAt+pending only — a same-millisecond Settings
+        // edit was invisible to the old check and the pull/push
+        // below used the stale row.
+
+        if (cloudProfileSnap != null && !cloudProfileSnap.exists()) {
+            // Fix 112 (Round 6 S6-P1-1): never recreate a cloud profile
+            // for an account that has synced before. A missing cloud doc
+            // with lastSyncedAtMillis > 0 means the account was deleted
+            // on another device — recreating it here would resurrect the
+            // deleted data (and its counts would pollute the global total
+            // forever). Only a never-synced account (lastSyncedAtMillis
+            // == 0) may create its profile. Fail visibly so the stale
+            // device tells its user to sign out and sign in again; the
+            // days/counters push below never runs after this return.
+            if (localProfile != null && localProfile.lastSyncedAtMillis > 0L) {
+                return ProfileSyncOutcome.Failed(Result.failure(
+                    IllegalStateException(ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE)
+                ))
+            }
+            // Round 4 Area A P1: push the FRESH row (re-read after
+            // the cloud fetch), never the pre-fetch snapshot — an
+            // edit landing during the fetch was overwritten in
+            // the cloud by stale values and then cleared as synced.
+            val createProfile = freshLocalProfile
+            if (createProfile != null && createProfile.setupCompleted &&
+                createProfile.lastSyncedAtMillis <= 0L
+            ) {
+                profileSnapshotBeforePush = createProfile
+                val createPayload = mapOf(
+                    "userId" to uid,
+                    "displayName" to cleanProfileName(createProfile.displayName),
+                    "dailyTarget" to createProfile.dailyTarget
+                            .coerceIn(1, ONE_CRORE.toInt()).toLong(),
+                    "setupCompleted" to true,
+                    "reminder1Hour" to createProfile.reminder1Hour.coerceIn(0, 23).toLong(),
+                    "reminder1Minute" to createProfile.reminder1Minute.coerceIn(0, 59).toLong(),
+                    "reminder2Hour" to createProfile.reminder2Hour.coerceIn(0, 23).toLong(),
+                    "reminder2Minute" to createProfile.reminder2Minute.coerceIn(0, 59).toLong(),
+                    "remindersEnabled" to createProfile.remindersEnabled,
+                    "themeMode" to com.example.ui.theme.AppThemeMode.fromStorageKey(createProfile.themeMode).storageKey,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "startedAtMillis" to createProfile.startedAtMillis.coerceAtLeast(0L),
+                    "displayNameUpdatedAtMillis" to createProfile.displayNameUpdatedAtMillis.coerceAtLeast(0L),
+                    "dailyTargetUpdatedAtMillis" to createProfile.dailyTargetUpdatedAtMillis.coerceAtLeast(0L),
+                    "remindersUpdatedAtMillis" to createProfile.remindersUpdatedAtMillis.coerceAtLeast(0L),
+                    "themeUpdatedAtMillis" to createProfile.themeUpdatedAtMillis.coerceAtLeast(0L),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                try {
+                    createProfileGuarded(uid, createPayload)
+                    cloudProfileConfirmed = true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (e.message?.contains(
+                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                        ) != true
+                    ) {
+                        handleFirestoreError(e, OperationType.CREATE, profileRef.path, auth)
+                    }
+                    // Round 45 Area A F1: a rules-denied
+                    // profile push isolates with an honest
+                    // warning — days/counters still sync,
+                    // the profile stays pending. Tombstone
+                    // and transient failures still abort.
+                    if (e.message?.contains(
+                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                        ) == true ||
+                        !isIsolatablePushFailure(e)
+                    ) throw e
+                    profilePushDenied = true
+                    syncWarnings.add(
+                        "Your profile could not be uploaded " +
+                            "— the server refused it, so it " +
+                            "stays pending on this phone. " +
+                            "Your counts still synced. " +
+                            "Please contact support if " +
+                            "this keeps happening."
+                    )
+                }
+            }
+        } else if (cloudProfileSnap != null && cloudProfile != null && cloudDocHasSetup) {
+            // Round 6 Area A P2: field-level profile merge.
+            // The old whole-row branches meant ANY pending
+            // local field pushed every field (reverting a
+            // newer plan/reminder edit from another phone),
+            // and a non-pending row pulled every field. Now
+            // each field group (name / plan / reminders /
+            // theme) resolves by its own edit stamp: a pending
+            // local field newer than the cloud stamp wins and
+            // uploads; everything else takes the cloud value.
+            // Legacy rows with no stamps at all keep the old
+            // whole-row local-wins behaviour once.
+            val cloudUpdatedMillis = boundedCloudMillis(
+                runCatching {
+                    cloudProfileSnap.getTimestamp("updatedAt")?.toDate()?.time
+                }.getOrNull() ?: 0L
+            )
+            // Absent stamp (older client) = no evidence for
+            // that field: a pending local edit wins it rather
+            // than losing to the doc's whole-row updatedAt,
+            // which any unrelated field push bumps. Once this
+            // push lands the stamps, merges are precise.
+            fun cloudStamp(key: String): Long? = boundedCloudMillis(
+                runCatching { cloudProfileSnap.getLong(key) }.getOrNull() ?: 0L
+            ).takeIf { it > 0L }
+            val cloudNameStamp = cloudStamp("displayNameUpdatedAtMillis")
+            val cloudTargetStamp = cloudStamp("dailyTargetUpdatedAtMillis")
+            val cloudRemindersStamp = cloudStamp("remindersUpdatedAtMillis")
+            val cloudThemeStamp = cloudStamp("themeUpdatedAtMillis")
+            // Round 15 Area A P3-1: merge against the
+            // bounded local copy (raw row remains the
+            // compare-and-upsert expectation below).
+            val local = freshLocalProfile?.let {
+                sanitizedLocalProfileForMerge(it)
+            }
+            // Legacy whole-row win only when NEITHER side
+            // carries stamps and the local row is newer than
+            // the cloud doc — a stamped cloud field must not
+            // lose to an unstamped local row wholesale.
+            val legacyLocalWins = local != null && local.pendingSync &&
+                local.setupCompleted &&
+                local.displayNameUpdatedAtMillis <= 0L &&
+                local.dailyTargetUpdatedAtMillis <= 0L &&
+                local.remindersUpdatedAtMillis <= 0L &&
+                local.themeUpdatedAtMillis <= 0L &&
+                cloudNameStamp == null && cloudTargetStamp == null &&
+                cloudRemindersStamp == null && cloudThemeStamp == null &&
+                local.updatedAtMillis > cloudUpdatedMillis
+            fun localFieldWins(localStamp: Long, cloudStamp: Long?): Boolean =
+                local != null && local.setupCompleted &&
+                    (legacyLocalWins && local.pendingSync ||
+                        profileFieldLocalWins(
+                            localPending = local.pendingSync,
+                            localStamp = localStamp,
+                            cloudStamp = cloudStamp,
+                            cloudUpdatedMillis = cloudUpdatedMillis
+                        ))
+            val nameLocalWins = localFieldWins(
+                local?.displayNameUpdatedAtMillis ?: 0L, cloudNameStamp
+            )
+            val targetLocalWins = localFieldWins(
+                local?.dailyTargetUpdatedAtMillis ?: 0L, cloudTargetStamp
+            )
+            val remindersLocalWins = localFieldWins(
+                local?.remindersUpdatedAtMillis ?: 0L, cloudRemindersStamp
+            )
+            val themeLocalWins = localFieldWins(
+                local?.themeUpdatedAtMillis ?: 0L, cloudThemeStamp
+            ) || (local != null && local.pendingSync && !local.setupCompleted)
+            val localStarted = local?.startedAtMillis?.takeIf { it > 0L }
+            val cloudStarted = cloudStartedMillis.takeIf { it > 0L }
+            val resolvedStartedAt = when {
+                localStarted != null && cloudStarted != null ->
+                    minOf(localStarted, cloudStarted)
+                else -> localStarted ?: cloudStarted ?: 0L
+            }
+            val cloudTarget = (if (rawDailyTarget > 0L) {
+                rawDailyTarget
+            } else {
+                cloudProfile.dailyTarget
+            }).coerceIn(1L, ONE_CRORE).toInt()
+            val cloudName = sanitizeCloudName(
+                cloudProfile.displayName, local?.displayName ?: "Friend"
+            )
+            val cloudR1Hour = (runCatching {
+                cloudProfileSnap.getLong("reminder1Hour")
+            }.getOrNull() ?: cloudProfile.reminder1Hour)
+                .coerceIn(0L, 23L).toInt()
+            val cloudR1Minute = (runCatching {
+                cloudProfileSnap.getLong("reminder1Minute")
+            }.getOrNull() ?: cloudProfile.reminder1Minute)
+                .coerceIn(0L, 59L).toInt()
+            val cloudR2Hour = (runCatching {
+                cloudProfileSnap.getLong("reminder2Hour")
+            }.getOrNull() ?: cloudProfile.reminder2Hour)
+                .coerceIn(0L, 23L).toInt()
+            val cloudR2Minute = (runCatching {
+                cloudProfileSnap.getLong("reminder2Minute")
+            }.getOrNull() ?: cloudProfile.reminder2Minute)
+                .coerceIn(0L, 59L).toInt()
+            val cloudRemindersEnabled = runCatching {
+                cloudProfileSnap.getBoolean("remindersEnabled")
+            }.getOrNull() ?: cloudProfile.remindersEnabled
+            val rawCloudTheme = runCatching {
+                cloudProfileSnap.getString("themeMode")
+            }.getOrNull() ?: cloudProfile.themeMode
+            val cloudTheme = com.example.ui.theme.AppThemeMode
+                .fromStorageKey(rawCloudTheme).storageKey
+            val merged = UserProfileEntity(
+                userId = uid,
+                displayName = if (nameLocalWins) {
+                    cleanProfileName(local!!.displayName)
+                } else {
+                    cloudName
+                },
+                dailyTarget = if (targetLocalWins) {
+                    local!!.dailyTarget.coerceIn(1, ONE_CRORE.toInt())
+                } else {
+                    cloudTarget
+                },
+                setupCompleted = true,
+                reminder1Hour = if (remindersLocalWins) {
+                    local!!.reminder1Hour
+                } else {
+                    cloudR1Hour
+                },
+                reminder1Minute = if (remindersLocalWins) {
+                    local!!.reminder1Minute
+                } else {
+                    cloudR1Minute
+                },
+                reminder2Hour = if (remindersLocalWins) {
+                    local!!.reminder2Hour
+                } else {
+                    cloudR2Hour
+                },
+                reminder2Minute = if (remindersLocalWins) {
+                    local!!.reminder2Minute
+                } else {
+                    cloudR2Minute
+                },
+                remindersEnabled = if (remindersLocalWins) {
+                    local!!.remindersEnabled
+                } else {
+                    cloudRemindersEnabled
+                },
+                startedAtMillis = resolvedStartedAt,
+                lastSyncedAtMillis = local?.lastSyncedAtMillis ?: 0L,
+                pendingSync = false,
+                updatedAtMillis = maxOf(
+                    local?.updatedAtMillis ?: 0L, cloudUpdatedMillis
+                ),
+                themeMode = if (themeLocalWins) {
+                    com.example.ui.theme.AppThemeMode
+                        .fromStorageKey(local!!.themeMode).storageKey
+                } else {
+                    cloudTheme
+                },
+                // Round 7 Area A P2: winning side's stamp
+                // only (see mergedProfileStamp).
+                displayNameUpdatedAtMillis = mergedProfileStamp(
+                    localWins = nameLocalWins,
+                    valuesEqual = local != null &&
+                        cleanProfileName(local.displayName) == cloudName,
+                    localStamp = local?.displayNameUpdatedAtMillis ?: 0L,
+                    cloudStamp = cloudNameStamp
+                ),
+                dailyTargetUpdatedAtMillis = mergedProfileStamp(
+                    localWins = targetLocalWins,
+                    valuesEqual = local != null &&
+                        local.dailyTarget.coerceIn(1, ONE_CRORE.toInt()) == cloudTarget,
+                    localStamp = local?.dailyTargetUpdatedAtMillis ?: 0L,
+                    cloudStamp = cloudTargetStamp
+                ),
+                remindersUpdatedAtMillis = mergedProfileStamp(
+                    localWins = remindersLocalWins,
+                    valuesEqual = local != null &&
+                        local.reminder1Hour == cloudR1Hour &&
+                        local.reminder1Minute == cloudR1Minute &&
+                        local.reminder2Hour == cloudR2Hour &&
+                        local.reminder2Minute == cloudR2Minute &&
+                        local.remindersEnabled == cloudRemindersEnabled,
+                    localStamp = local?.remindersUpdatedAtMillis ?: 0L,
+                    cloudStamp = cloudRemindersStamp
+                ),
+                themeUpdatedAtMillis = mergedProfileStamp(
+                    localWins = themeLocalWins,
+                    valuesEqual = local != null &&
+                        com.example.ui.theme.AppThemeMode
+                            .fromStorageKey(local.themeMode).storageKey == cloudTheme,
+                    localStamp = local?.themeUpdatedAtMillis ?: 0L,
+                    cloudStamp = cloudThemeStamp
+                )
+            )
+            val mergedNeedsPush =
+                merged.displayName != cloudName ||
+                    merged.dailyTarget != cloudTarget ||
+                    merged.reminder1Hour != cloudR1Hour ||
+                    merged.reminder1Minute != cloudR1Minute ||
+                    merged.reminder2Hour != cloudR2Hour ||
+                    merged.reminder2Minute != cloudR2Minute ||
+                    merged.remindersEnabled != cloudRemindersEnabled ||
+                    merged.themeMode != cloudTheme ||
+                    merged.startedAtMillis != (cloudStarted ?: 0L) ||
+                    // Stamp-only heal: merged stamps the cloud
+                    // doc lacks (or holds older) must upload,
+                    // or every later merge re-judges the field
+                    // against absent evidence.
+                    merged.displayNameUpdatedAtMillis != (cloudNameStamp ?: 0L) ||
+                    merged.dailyTargetUpdatedAtMillis != (cloudTargetStamp ?: 0L) ||
+                    merged.remindersUpdatedAtMillis != (cloudRemindersStamp ?: 0L) ||
+                    merged.themeUpdatedAtMillis != (cloudThemeStamp ?: 0L) ||
+                    !cloudProfile.setupCompleted
+            val mergedPending = merged.copy(pendingSync = mergedNeedsPush)
+            // Compare-and-upsert against the fresh read — an
+            // edit landing during the cloud fetch is not
+            // overwritten; it stays pending for the next sync
+            // and nothing pushes from the stale merge.
+            val landed = profileDao.upsertProfileIfUnchanged(
+                expected = freshLocalProfile, entity = mergedPending
+            )
+            if (landed) {
+                profileSnapshotBeforePush = mergedPending
+                if (mergedNeedsPush) {
+                    val updatePayload = mapOf(
+                        "startedAtMillis" to merged.startedAtMillis.coerceAtLeast(0L),
+                        "displayName" to cleanProfileName(merged.displayName),
+                        "dailyTarget" to merged.dailyTarget.coerceIn(1, 10_000_000).toLong(),
+                        "setupCompleted" to true,
+                        "reminder1Hour" to merged.reminder1Hour.coerceIn(0, 23).toLong(),
+                        "reminder1Minute" to merged.reminder1Minute.coerceIn(0, 59).toLong(),
+                        "reminder2Hour" to merged.reminder2Hour.coerceIn(0, 23).toLong(),
+                        "reminder2Minute" to merged.reminder2Minute.coerceIn(0, 59).toLong(),
+                        "remindersEnabled" to merged.remindersEnabled,
+                        "themeMode" to merged.themeMode,
+                        "displayNameUpdatedAtMillis" to
+                            merged.displayNameUpdatedAtMillis.coerceAtLeast(0L),
+                        "dailyTargetUpdatedAtMillis" to
+                            merged.dailyTargetUpdatedAtMillis.coerceAtLeast(0L),
+                        "remindersUpdatedAtMillis" to
+                            merged.remindersUpdatedAtMillis.coerceAtLeast(0L),
+                        "themeUpdatedAtMillis" to merged.themeUpdatedAtMillis.coerceAtLeast(0L),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    try {
+                        updateProfileGuarded(uid, updatePayload)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (e.message?.contains(
+                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                            ) != true
+                        ) {
+                            handleFirestoreError(
+                                e, OperationType.UPDATE, profileRef.path, auth
+                            )
+                        }
+                        // Round 45 Area A F1: a rules-denied
+                        // profile push isolates with an honest
+                        // warning — days/counters still sync,
+                        // the profile stays pending. Tombstone
+                        // and transient failures still abort.
+                        if (e.message?.contains(
+                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                            ) == true ||
+                            !isIsolatablePushFailure(e)
+                        ) throw e
+                        profilePushDenied = true
+                        syncWarnings.add(
+                            "Your profile could not be uploaded " +
+                                "— the server refused it, so it " +
+                                "stays pending on this phone. " +
+                                "Your counts still synced. " +
+                                "Please contact support if " +
+                                "this keeps happening."
+                        )
+                    }
+                } else if (
+                    cloudProfileRepairFields(
+                        cloudProfileSnap?.data, uid
+                    ).isNotEmpty()
+                ) {
+                    // Round 46 Area A F1: nothing to
+                    // push, but the cloud doc itself
+                    // is type-valid/rules-invalid
+                    // (deleted non-bool, deletedAtMillis
+                    // negative, userId mismatch, future
+                    // createdAt, out-of-range core
+                    // fields the merge merely clamped).
+                    // Heal it now through the fresh-tx
+                    // salvage merge instead of leaving
+                    // it to deny the next profile edit
+                    // whole-doc forever.
+                    try {
+                        val healed =
+                            healMalformedProfileGuarded(
+                                uid, mergedPending
+                            )
+                        val healedSynced =
+                            healed.copy(pendingSync = false)
+                        if (profileDao
+                                .upsertProfileIfUnchanged(
+                                    expected = mergedPending,
+                                    entity = healedSynced
+                                )
+                        ) {
+                            profileSnapshotBeforePush =
+                                healedSynced
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (e.message?.contains(
+                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                            ) != true
+                        ) {
+                            handleFirestoreError(
+                                e, OperationType.UPDATE,
+                                profileRef.path, auth
+                            )
+                        }
+                        if (e.message?.contains(
+                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                            ) == true ||
+                            !isIsolatablePushFailure(e)
+                        ) throw e
+                        profilePushDenied = true
+                        syncWarnings.add(
+                            "Your profile could not be uploaded " +
+                                "— the server refused it, so it " +
+                                "stays pending on this phone. " +
+                                "Your counts still synced. " +
+                                "Please contact support if " +
+                                "this keeps happening."
+                        )
+                    }
+                }
+            }
+        } else if (cloudProfileSnap != null && freshLocalProfile != null &&
+            freshLocalProfile.setupCompleted
+        ) {
+            // Cloud doc exists without setup (or unparseable).
+            // Round 13 Area A P2-1: heal REGARDLESS of
+            // pendingSync — a malformed cloud profile with
+            // a synced (non-pending) local row fell through
+            // every branch and sync reported plain success
+            // while the damaged doc stayed unhealed forever.
+            // Round 14 Area A P2-1: the heal no longer
+            // pushes the local row WHOLE. Re-read the
+            // local row fresh, then merge per-field by
+            // stamp against the FRESH cloud doc inside
+            // one transaction (healMalformedProfileGuarded)
+            // — salvageable newer cloud fields survive,
+            // unreadable / unstamped fields heal from
+            // local, target/reminders coerced.
+            val healLocal = profileDao.getProfile(uid)
+                ?.takeIf { it.setupCompleted }
+            if (healLocal == null) {
+                malformedCloudProfileWarning(
+                    cloudDocExists = true,
+                    cloudProfileParsed = cloudProfile != null,
+                    localSetupCompleted = false
+                )?.let { syncWarnings.add(it) }
+            } else {
+                profileSnapshotBeforePush = healLocal
+                try {
+                    val healed = healMalformedProfileGuarded(
+                        uid, healLocal
+                    )
+                    // Land the merged row locally only if
+                    // no edit landed during the heal — a
+                    // mid-heal edit stays pending (its
+                    // stamp is newer and the next sync
+                    // pushes it) instead of being
+                    // overwritten by the merge.
+                    val healedSynced =
+                        healed.copy(pendingSync = false)
+                    if (profileDao.upsertProfileIfUnchanged(
+                            expected = healLocal,
+                            entity = healedSynced
+                        )
+                    ) {
+                        profileSnapshotBeforePush = healedSynced
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (e.message?.contains(
+                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                        ) != true
+                    ) {
+                        handleFirestoreError(
+                            e, OperationType.UPDATE,
+                            profileRef.path, auth
+                        )
+                    }
+                    // Round 45 Area A F1: a rules-denied
+                    // profile push isolates with an honest
+                    // warning — days/counters still sync,
+                    // the profile stays pending. Tombstone
+                    // and transient failures still abort.
+                    if (e.message?.contains(
+                            ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                        ) == true ||
+                        !isIsolatablePushFailure(e)
+                    ) throw e
+                    profilePushDenied = true
+                    syncWarnings.add(
+                        "Your profile could not be uploaded " +
+                            "— the server refused it, so it " +
+                            "stays pending on this phone. " +
+                            "Your counts still synced. " +
+                            "Please contact support if " +
+                            "this keeps happening."
+                    )
+                }
+            }
+        } else {
+            // P2-1: no local row to heal from — report the
+            // damaged cloud profile instead of plain
+            // success (see malformedCloudProfileWarning).
+            malformedCloudProfileWarning(
+                cloudDocExists = cloudProfileSnap?.exists() == true,
+                cloudProfileParsed = cloudProfile != null,
+                localSetupCompleted =
+                    freshLocalProfile?.setupCompleted == true
+            )?.let { syncWarnings.add(it) }
+        }
+        return ProfileSyncOutcome.Completed(
+            profilePushDenied = profilePushDenied,
+            profileSnapshotBeforePush = profileSnapshotBeforePush,
+            cloudProfileSnap = cloudProfileSnap,
+            cloudProfileConfirmed = cloudProfileConfirmed,
+            cloudProfile = cloudProfile,
+            cloudStartedMillis = cloudStartedMillis,
+            cloudDocHasSetup = cloudDocHasSetup
+        )
+    }
+
+    // Extracted from performSyncWithCloud (JVM 64KB method
+    // limit): steps 2-5, daily counts fetch/merge/push.
+    // Returns the cloud day map the final phase reads.
+    private suspend fun syncDailyCountsWithCloud(
+        uid: String,
+        countsCollection: CollectionReference,
+        syncWarnings: MutableList<String>
+    ): MutableMap<String, FirestoreDailyCount> {
+        // 2. Fetch cloud daily counts
+        val cloudCountsSnap = try {
+            countsCollection.get(Source.SERVER)
+                .awaitSyncRead("daily counts fetch")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, countsCollection.path, auth)
+            throw e
+        }
+
+        // Round 3 Area A P2-5: bound every cloud day field before
+        // it can enter Room or be used as a doc id. The doc id is
+        // authoritative for the date (a model dateKey disagreeing
+        // with it is crafted); invalid dates are skipped entirely.
+        // P3-7: skip (and count) malformed day docs instead
+        // of failing the whole sync on every run. Their ids
+        // are remembered so the push phases below do not read
+        // the same malformed doc inside a transaction and
+        // throw there instead.
+        val malformedDayKeys = mutableSetOf<String>()
+        // Round 12 Area A P3-1: invalid-id docs were
+        // skipped with no warning at all.
+        var invalidDayDocCount = 0
+        val salvagedDayModels =
+            mutableMapOf<String, FirestoreDailyCount>()
+        val cloudByDate = cloudCountsSnap.documents.mapNotNull { doc ->
+            if (!isValidCloudDateKey(doc.id)) {
+                invalidDayDocCount++
+                return@mapNotNull null
+            }
+            // Round 11 Area A P3-3: a malformed doc whose
+            // count reads exactly from the raw map is
+            // salvaged and healed below; only a count that
+            // cannot be read exactly stays malformed (its
+            // local row stays pending, and the warning at
+            // the end of sync says why instead of plain
+            // success forever).
+            val parsed = parseCloudDocOrNull(doc.id) {
+                doc.toObject(FirestoreDailyCount::class.java)
+            }
+            // Round 46 Area A F1: a TYPE-valid but
+            // RULES-invalid doc (manualEditAtMillis
+            // -5, deltaPushIds non-map/>16, userId/
+            // dateKey mismatch, future createdAt,
+            // count/target/stamp out of range) parses
+            // cleanly and never reached the heal —
+            // every later push that did not write
+            // the damaged field was denied whole-doc
+            // and the row stayed pending forever.
+            // Judge the whole doc and route it into
+            // the same salvage heal; a legit doc
+            // judges empty and is untouched.
+            val model = if (parsed != null &&
+                cloudDayRepairFields(
+                    doc.data, uid, doc.id,
+                    existingDeltaDeviceKey()
+                ).isEmpty()
+            ) {
+                parsed
+            } else {
+                salvageCloudDay(doc.id, doc.data)?.also {
+                    salvagedDayModels[doc.id] = it
+                }
+            }
+            if (model == null) {
+                malformedDayKeys.add(doc.id)
+                return@mapNotNull null
+            }
+            doc.id to model.copy(
+                dateKey = doc.id,
+                count = model.count.coerceIn(0L, MAX_COUNT),
+                clientUpdatedAt = boundedCloudMillis(model.clientUpdatedAt),
+                manualEditAtMillis = boundedCloudMillis(model.manualEditAtMillis),
+                dailyTarget = sanitizeCloudDailyTarget(model.dailyTarget)
+            )
+        }.toMap().toMutableMap()
+        // Heal BEFORE the push phases: their transactions
+        // read count with getLong, which throws on the
+        // malformed type that made toObject fail.
+        for ((dateKey, salvaged) in salvagedDayModels) {
+            // P3-1: the merge snapshot takes the FRESH
+            // healed model, not the fetch-time salvage.
+            val healedModel = try {
+                healMalformedCloudDay(uid, salvaged)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Round 15 Area A P2-1: a tombstone seen
+                // by the heal tx is not a malformed doc —
+                // abort the sync as deleted-elsewhere.
+                if (e.message?.contains(
+                        ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                    ) == true
+                ) throw e
+                null
+            }
+            if (healedModel != null) {
+                cloudByDate[dateKey] = healedModel
+            } else {
+                cloudByDate.remove(dateKey)
+                malformedDayKeys.add(dateKey)
+            }
+        }
+        if (malformedDayKeys.isNotEmpty()) {
+            Log.w(
+                "DuroodRepository",
+                "sync skipped ${malformedDayKeys.size} malformed " +
+                    "daily_counts doc(s): ${malformedDayKeys.take(5)}"
+            )
+            syncWarnings.add(
+                "${malformedDayKeys.size} day record(s) in the cloud " +
+                    // Round 38 Area A F2: each shown
+                    // id is bounded (they are 10-char
+                    // validated date keys today, but
+                    // the warning must stay composed-
+                    // length-safe even if that
+                    // validation ever loosens).
+                    "are damaged (${malformedDayKeys.take(3).joinToString(", ") { capErrorDetailText(it, 40) }}) " +
+                    "and could not be repaired safely — those days stay " +
+                    "pending on this phone. Please contact support."
+            )
+        }
+        invalidCloudDocWarning("day", invalidDayDocCount)
+            ?.let { syncWarnings.add(it) }
+
+        // 3. Push explicit manual edits first so intentional reductions stay authoritative.
+        // S-P2-1 + Round 5 P1: one transaction per chunk, conflict
+        // check inside it on fresh reads (see pushManualDaysToCloudBatch).
+        // Round 9 Area A P1: re-check the tombstone before
+        // the push phases begin; every push transaction
+        // then re-reads the profile atomically inside the
+        // tx (see the helpers above), so no extra server
+        // read is spent before each phase.
+        assertProfileNotTombstoned(uid)
+        // Round 45 Area A F1: heal corrupt pending
+        // day rows persisted before any push
+        // snapshot (see healPendingDaysForPush).
+        healPendingDaysForPush(uid)
+        val pushedManualDateKeys = mutableSetOf<String>()
+        val localDaysBeforeMerge = dailyDao.getAllDays(uid)
+        // Round 46 Area A F2: an invalid-dateKey
+        // day is quarantined — never pushed (the
+        // rules refuse its doc id), kept on the
+        // phone, warned once below where every
+        // invalid day identity is counted together
+        // (Round 47 F2: pending or not).
+        val manualEditDays = localDaysBeforeMerge.filter {
+            it.isManualEdit && it.pendingSync &&
+                it.dateKey !in malformedDayKeys &&
+                BackupCodec.isValidDateKey(it.dateKey)
+        }
+        val conflictedManualDateKeys = pushManualDaysToCloudBatch(
+            uid, manualEditDays, countsCollection.path,
+            syncWarnings
+        )
+        for (local in manualEditDays) {
+            // Fix 162 (Round 10 L3-P3-2): a conflict-rejected day was
+            // never written — never mark it synced, or the edit is
+            // lost silently.
+            if (local.dateKey in conflictedManualDateKeys) continue
+            // Fix 120 (Round 7 S-P2-3): only clear if the row is
+            // unchanged since it was read for the push — a second edit
+            // to the same day during the batch commit must stay pending.
+            // A changed row is NOT added to pushedManualDateKeys, so
+            // the merge loop below collects it for the post-merge batch
+            // push in this same run.
+            val afterPush = dailyDao.getDay(uid, local.dateKey)
+            if (afterPush != null && afterPush.count == local.count && afterPush.updatedAtMillis == local.updatedAtMillis) {
+                // Fix 144 (Round 9 L3-P1-1): a manual push sets the
+                // cloud absolutely, so the row is synced to the
+                // pushed count itself.
+                // Round 2 Area A P3-10: atomic compare-and-clear.
+                dailyDao.markDaySyncedIfUnchangedAnyManual(uid, local.dateKey, local.count, local.updatedAtMillis, local.count, dailyTarget = local.dailyTarget)
+                pushedManualDateKeys.add(local.dateKey)
+            }
+        }
+
+        // 4. Merge cloud days using conflict rules:
+        //    - Today: device count wins when a local today row exists; if no local today row exists, pull cloud.
+        //    - Past days: the larger count wins; cloud NEVER overwrites local with a smaller number.
+        val todayDateKey = LocalDate.now().toString()
+        val localMapAfterEdits = dailyDao.getAllDays(uid).associateBy { it.dateKey }.toMutableMap()
+        val manualDaysFromMerge = mutableListOf<DailyCountEntity>()
+        for ((dateKey, cloudDay) in cloudByDate) {
+            if (dateKey in pushedManualDateKeys) continue
+            val snapshotLocal = localMapAfterEdits[dateKey]
+            // Fix 127 (Round 8 S-P3-2): the loop upserted from the
+            // pre-loop snapshot — an edit landing after the snapshot
+            // read but before this row's iteration was overwritten by
+            // the resolved value. Re-read the row here and resolve
+            // from the fresh values, so a mid-sync edit survives.
+            val freshLocal = dailyDao.getDay(uid, dateKey)
+            val local = if (freshLocal != null && (snapshotLocal == null ||
+                freshLocal.count != snapshotLocal.count || freshLocal.updatedAtMillis != snapshotLocal.updatedAtMillis)
+            ) freshLocal else snapshotLocal
+            if (local != null && local.isManualEdit && local.pendingSync) {
+                // Collect for the batch push after the merge loop (S-P2-1) — same
+                // authoritative write as before, just not one network call per day.
+                manualDaysFromMerge.add(local)
+                continue
+            }
+            val resolved = resolveDailyCountConflict(
+                uid = uid,
+                dateKey = dateKey,
+                todayDateKey = todayDateKey,
+                local = local,
+                cloudCount = cloudDay.count.coerceIn(0L, MAX_COUNT),
+                cloudUpdatedAtMillis = cloudDay.clientUpdatedAt,
+                cloudDailyTarget = cloudDay.dailyTarget,
+                // Fix 120 (Round 7 S-P2-1): the manual-correction flag.
+                cloudManualEditAtMillis = cloudDay.manualEditAtMillis
+            ).let { healedDayForPush(it) }
+            // Round 45 Area A F1: the resolved row is
+            // healed before landing — the resolver
+            // could carry a corrupt local target /
+            // stamp into a pending row that then
+            // pushed raw. Legit rows unchanged.
+            if (resolved != local) {
+                // Round 3 Area A P2-2: land only if the row is
+                // still the snapshot resolved from — a tap/edit in
+                // between stays and merges next sync.
+                val landed = dailyDao.upsertDayIfUnchanged(
+                    expected = local,
+                    entity = resolved
+                )
+                if (landed) localMapAfterEdits[dateKey] = resolved
+            }
+        }
+
+        // Manual edits that turned pending mid-sync go out in one batch too (S-P2-1).
+        val conflictedMergeManualDateKeys = pushManualDaysToCloudBatch(
+            uid,
+            manualDaysFromMerge.filter { it.dateKey !in malformedDayKeys },
+            countsCollection.path, syncWarnings
+        )
+        for (local in manualDaysFromMerge) {
+            // P3-7: a malformed cloud day was never pushed —
+            // never mark it synced either.
+            if (local.dateKey in malformedDayKeys) continue
+            // Fix 162 (Round 10 L3-P3-2): a conflict-rejected day was
+            // never written — never mark it synced, or the edit is
+            // lost silently.
+            if (local.dateKey in conflictedMergeManualDateKeys) continue
+            // Fix 120 (Round 7 S-P2-3): same compare-and-clear as
+            // above — a further edit during this batch must stay pending.
+            val afterPush = dailyDao.getDay(uid, local.dateKey)
+            if (afterPush != null && afterPush.count == local.count && afterPush.updatedAtMillis == local.updatedAtMillis) {
+                // Fix 144 (Round 9 L3-P1-1): same re-baseline as the
+                // pre-merge manual push above.
+                // Round 2 Area A P3-10: atomic compare-and-clear.
+                dailyDao.markDaySyncedIfUnchangedAnyManual(uid, local.dateKey, local.count, local.updatedAtMillis, local.count, dailyTarget = local.dailyTarget)
+                pushedManualDateKeys.add(local.dateKey)
+            }
+        }
+
+        // 5. Push all remaining pending local days to cloud
+        // Fix 115 (Round 6 S6-P2-2): one race-safe transaction per chunk
+        // instead of one per day — a long offline stretch needed a round
+        // trip per pending day and every run reported "timed out" while
+        // converging.
+        val pendingDaysRaw = dailyDao.getPendingDays(uid)
+            .filter { it.dateKey !in malformedDayKeys }
+        // Round 47 Area A F2: count EVERY invalid
+        // day identity, not only pending ones — a
+        // non-pending quarantined row (never
+        // pushed, left out of backups) synced with
+        // plain success and no warning. Bounded
+        // candidate query + exact re-judge.
+        invalidIdentityWarning(
+            "day",
+            countInvalidDayIdentities(
+                dailyDao.getInvalidDayKeyCandidates(
+                    uid,
+                    BackupCodec.maxValidDateKey(),
+                    BackupCodec.MAX_BACKUP_DAYS
+                )
+            )
+        )?.let { syncWarnings.add(it) }
+        pushPendingDaysRaceSafeBatch(
+            uid,
+            pendingDaysRaw.filter {
+                BackupCodec.isValidDateKey(it.dateKey)
+            },
+            countsCollection.path, syncWarnings
+        )
+
+        // Ensure all daily counts matching or behind cloud are marked synced
+        // Fix R4-S-P3-1 (Round 4): skip manual-edit rows — a History edit
+        // or count reduction landing after its row's push pass but before
+        // this loop was marked synced without ever being uploaded, and
+        // the next sync then reverted it (cloud wins). Manual edits
+        // have their own push path and stay pending until it uploads them.
+        for ((dateKey, cloudDay) in cloudByDate) {
+            val currentLocal = dailyDao.getDay(uid, dateKey)
+            // Fix 144 (Round 9 L3-P1-1): only clear a row with no
+            // unsynced delta — local.count <= cloud.count is not
+            // enough: a row can sit below the cloud total while still
+            // holding taps this device never pushed (the other
+            // phone's taps pushed the cloud past it). Clearing it
+            // would lose those taps; the push step sends the delta.
+            val cloudCount = cloudDay.count.coerceIn(0L, MAX_COUNT)
+            val baseline = if (currentLocal != null && currentLocal.lastSyncedCount >= 0L) currentLocal.lastSyncedCount else cloudCount
+            // Round 5 Area A P2: a pending day TARGET that
+            // differs from the cloud snapshot must upload, not
+            // be cleared here — a target edit landing after
+            // the pending-push pass was marked synced by this
+            // loop and reverted by the next pull.
+            // Round 6 Area A P2: only a metadata-pending row
+            // blocks the clear — a tap-pending row whose
+            // target differs from a newer cloud target is
+            // count-pending only and clears once its taps land.
+            val metadataPending = currentLocal != null &&
+                currentLocal.metadataPendingSync &&
+                currentLocal.dailyTarget > 0 &&
+                currentLocal.dailyTarget != cloudDay.dailyTarget
+            if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && !metadataPending && currentLocal.count <= cloudCount && currentLocal.count <= baseline) {
+                // Fix 135 (Round 9 B1): atomic compare-and-clear, not
+                // the unconditional mark — a manual edit landing between
+                // the getDay above and the clear was marked synced
+                // without being uploaded, and the next sync reverted it.
+                dailyDao.markDaySyncedIfUnchangedWithBaseline(uid, dateKey, currentLocal.count, currentLocal.updatedAtMillis, cloudCount, dailyTarget = currentLocal.dailyTarget)
+            }
+        }
+        return cloudByDate
+    }
+
+    // Extracted from performSyncWithCloud (JVM 64KB method
+    // limit): step 6, custom counters fetch/merge/push/purge.
+    // Returns the cloud counter map the final phase reads.
+    private suspend fun syncCustomCountersWithCloud(
+        uid: String,
+        customCollection: CollectionReference,
+        syncStartedAtMillis: Long,
+        syncWarnings: MutableList<String>
+    ): MutableMap<String, FirestoreCustomCounter> {
+        // 6. Sync Custom Counters
+        val cloudCustomSnap = try {
+            customCollection.get(Source.SERVER)
+                .awaitSyncRead("custom counters fetch")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, customCollection.path, auth)
+            throw e
+        }
+
+        // Round 3 Area A P2-5: same bounds for cloud counters —
+        // doc id authoritative, name/target/timestamps sanitized.
+        // P3-7: same per-doc guard for counters. A malformed
+        // counter doc is PRESENT in the cloud — its id is
+        // remembered so the deleted-elsewhere purges below
+        // never hard-delete the local row for it, and the
+        // push loops leave it pending instead of reading the
+        // malformed doc inside a transaction.
+        val malformedCounterIds = mutableSetOf<String>()
+        var invalidCounterDocCount = 0
+        val salvagedCounterModels =
+            mutableMapOf<String, FirestoreCustomCounter>()
+        val cloudCustomById = cloudCustomSnap.documents.mapNotNull { doc ->
+            if (!isValidCloudCounterId(doc.id)) {
+                invalidCounterDocCount++
+                return@mapNotNull null
+            }
+            // Round 11 Area A P3-3: same salvage as days.
+            // Round 46 Area A F1: type-valid but
+            // rules-invalid counters route into the
+            // heal too (day twin above). A locally
+            // deleted counter's doc is exempt below
+            // — the delete loop removes it whole.
+            val parsed = parseCloudDocOrNull(doc.id) {
+                doc.toObject(FirestoreCustomCounter::class.java)
+            }
+            val model = if (parsed != null &&
+                cloudCounterRepairFields(
+                    doc.data, uid,
+                    existingDeltaDeviceKey()
+                ).isEmpty()
+            ) {
+                parsed
+            } else {
+                salvageCloudCounter(doc.id, doc.data)?.also {
+                    salvagedCounterModels[doc.id] = it
+                }
+            }
+            if (model == null) {
+                malformedCounterIds.add(doc.id)
+                return@mapNotNull null
+            }
+            doc.id to model.copy(
+                id = doc.id,
+                name = sanitizeCloudName(model.name, "Counter"),
+                targetCount = sanitizeCloudTarget(model.targetCount),
+                currentCount = model.currentCount.coerceIn(0L, MAX_COUNT),
+                clientUpdatedAt = boundedCloudMillis(model.clientUpdatedAt),
+                manualEditAtMillis = boundedCloudMillis(model.manualEditAtMillis)
+            )
+        }.toMap().toMutableMap()
+        for ((counterId, salvaged) in salvagedCounterModels) {
+            // Locally deleted: keep the id in the cloud map
+            // so the deletion loop below removes the doc —
+            // healing it would resurrect the counter, and
+            // marking it malformed would strand the doc.
+            if (customDao.getCounter(counterId)?.isDeleted == true) {
+                continue
+            }
+            val healedModel = try {
+                healMalformedCloudCounter(uid, salvaged)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Round 15 Area A P2-1: tombstone abort,
+                // not a malformed doc (see day heal).
+                if (e.message?.contains(
+                        ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                    ) == true
+                ) throw e
+                null
+            }
+            if (healedModel != null) {
+                // P3-1: fresh healed model in the merge
+                // snapshot (see the day twin).
+                cloudCustomById[counterId] = healedModel
+            } else {
+                cloudCustomById.remove(counterId)
+                malformedCounterIds.add(counterId)
+            }
+        }
+        if (malformedCounterIds.isNotEmpty()) {
+            Log.w(
+                "DuroodRepository",
+                "sync skipped ${malformedCounterIds.size} malformed " +
+                    "custom_counters doc(s): ${malformedCounterIds.take(5)}"
+            )
+            // Round 12 Area A P3-2: a malformed doc whose
+            // counter was deleted on this phone is removed
+            // by the deletion loop below — it does not
+            // "stay pending", so it earns no warning.
+            val deletedLocalIds = customDao
+                .getAllCountersIncludingDeleted(uid)
+                .filter { it.isDeleted }
+                .map { it.id }
+                .toSet()
+            val warnMalformedCount = malformedCounterIds
+                .count { it !in deletedLocalIds }
+            if (warnMalformedCount > 0) {
+                syncWarnings.add(
+                    "$warnMalformedCount counter record(s) in the cloud " +
+                        "are damaged and could not be repaired safely — " +
+                        "those counters stay pending on this phone. " +
+                        "Please contact support."
+                )
+            }
+        }
+        invalidCloudDocWarning("counter", invalidCounterDocCount)
+            ?.let { syncWarnings.add(it) }
+
+        // Round 11 Area A P2-1: a re-created counter that
+        // is present in the cloud has landed — the marker
+        // has done its job (a later absence is a genuine
+        // delete elsewhere again).
+        for (counterId in cloudCustomById.keys) {
+            clearRecreatedCounter(uid, counterId)
+        }
+
+        // Process deletions & manual edits first
+        // Fix R5-S-P2-2 (Round 5): the last completed sync's timestamp,
+        // read fresh (the profile step may have pulled a newer one from
+        // another device). A counter created before it was in the cloud
+        // at that sync — a completed sync pushes every pending row, or
+        // fails without stamping — so its absence now means another
+        // device deleted it. See both push loops below.
+        val lastSyncedAtMillis = profileDao.getProfile(uid)?.lastSyncedAtMillis ?: 0L
+        val pushedManualCustomIds = mutableSetOf<String>()
+        // Round 45 Area A F1: heal corrupt pending
+        // counters persisted before manual/merge
+        // snapshots (blank/mega name, target,
+        // current, stamp wedged every push).
+        healPendingCountersForPush(uid)
+        val localCustomAll = customDao.getAllCountersIncludingDeleted(uid)
+        for (local in localCustomAll) {
+            // Round 46 Area A F2: an invalid-id
+            // active counter is quarantined (kept,
+            // warned below, pending or not — Round
+            // 47 F2);
+            // its manual push would be refused by
+            // the rules' id judge every sync, and
+            // the deleted-elsewhere guard below
+            // must never hard-delete it for cloud
+            // absence. A DELETED invalid-id row
+            // keeps the delete path — dropping the
+            // local tombstone is the user's own
+            // delete intent.
+            if (!local.isDeleted &&
+                !BackupCodec.isValidId(local.id)
+            ) {
+                continue
+            }
+            if (local.isDeleted) {
+                // Round 12 Area A P3-2: keep the delete
+                // intent for a MALFORMED doc too — it is
+                // absent from cloudCustomById, so the doc
+                // was never deleted, the tombstone was
+                // hard-deleted below, and a later heal
+                // resurrected the counter. Delete the doc
+                // first; only then drop the tombstone (a
+                // delete failure throws and keeps it).
+                var deleteDenied = false
+                if (deletedCounterCloudDocPresent(
+                        inCloudMap =
+                            cloudCustomById.containsKey(local.id),
+                        inMalformedSet =
+                            local.id in malformedCounterIds
+                    )
+                ) {
+                    val docRef = customCollection.document(local.id)
+                    try {
+                        docRef.delete()
+                            .awaitSyncWrite("counter delete")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        handleFirestoreError(e, OperationType.DELETE, docRef.path, auth)
+                        // Round 45 Area A F1: a denied
+                        // delete isolates — the
+                        // tombstone stays for retry,
+                        // other counters still sync.
+                        if (!isIsolatablePushFailure(e)) {
+                            throw e
+                        }
+                        deleteDenied = true
+                        syncWarnings.add(
+                            "A deleted counter could not " +
+                                "be removed from the " +
+                                "server yet — it stays " +
+                                "deleted on this phone " +
+                                "and will retry. Please " +
+                                "contact support if this " +
+                                "keeps happening."
+                        )
+                    }
+                }
+                if (deleteDenied) continue
+                customDao.hardDeleteCounter(local.id)
+                clearManualEditConflict(uid, counterConflictKey(local.id))
+            } else if (local.id in malformedCounterIds) {
+                // P3-7: cloud doc exists but is malformed —
+                // leave the local row pending and untouched.
+                continue
+            } else if (local.isManualEdit && local.pendingSync) {
+                // Round 3 Area A P1-3: baseline -1 = never pushed,
+                // so cloud absence cannot mean deleted-elsewhere —
+                // same guard the pending loop got in Round 2. A
+                // manual edit on a never-synced counter was being
+                // hard-deleted by its first sync.
+                if (!cloudCustomById.containsKey(local.id) && lastSyncedAtMillis > 0L && local.createdAtMillis < lastSyncedAtMillis && local.lastSyncedCount >= 0L && !isRecreatedCounter(uid, local.id)) {
+                    // Fix R5-S-P2-2 (Round 5): deleted on another device.
+                    // Recreating the doc via set() would resurrect the
+                    // counter, and the merge loop would then bring it
+                    // back on the deleting device too. The delete wins:
+                    // drop the local row instead of pushing it.
+                    customDao.hardDeleteCounter(local.id)
+                    clearManualEditConflict(uid, counterConflictKey(local.id))
+                } else {
+                    val pushOutcome = try {
+                        pushCustomCounterToCloud(uid, local, customCollection.path, isManualEdit = true)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // Round 45 Area A F1: denied
+                        // counter isolates; the rest
+                        // still sync. It counts as
+                        // handled so the merge loop
+                        // cannot revert the edit.
+                        if (e.message?.contains(
+                                ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                            ) == true ||
+                            !isIsolatablePushFailure(e)
+                        ) throw e
+                        syncWarnings.add(
+                            "The counter " +
+                                capErrorDetailText(
+                                    healedCounterName(local.name),
+                                    80
+                                ) +
+                                " could not be uploaded — " +
+                                "the server refused it, " +
+                                "so it stays pending on " +
+                                "this phone. Please " +
+                                "contact support if this " +
+                                "keeps happening."
+                        )
+                        pushedManualCustomIds.add(local.id)
+                        continue
+                    }
+                    val finalCount = pushOutcome.finalCount
+                    // Fix 186 (Lane B audit, 1 Dec): three-way
+                    // reconciliation — a reduction landing during the
+                    // await stays pending (never cleared unpushed).
+                    // The id stays in pushedManualCustomIds either
+                    // way: a changed manual row must NOT go through
+                    // the merge loop below (its maxOf would revert
+                    // the new reduction); it waits for the next
+                    // sync's manual push.
+                    // Round 4 Area A P2: null = conflicted —
+                    // never reconcile/mark synced; the id still
+                    // counts as handled so the merge loop below
+                    // cannot revert the blocked edit via maxOf.
+                    if (finalCount != null) {
+                        reconcilePushedCounter(
+                            local, finalCount,
+                            pushOutcome.landedAlready,
+                            pushOutcome.deltaClaimed
+                        )
+                        clearRecreatedCounter(uid, local.id)
+                    }
+                    pushedManualCustomIds.add(local.id)
+                }
+            }
+        }
+
+        // Merge cloud custom counters (name, targetCount, and currentCount) without overwriting local counts with smaller cloud numbers
+        val localCustomMap = customDao.getActiveCounters(uid).associateBy { it.id }.toMutableMap()
+        // Round 11 Area A P3-2: cloud pull respects the
+        // cap too — distinct local + cloud sets used to
+        // merge past 1,000 active and break backup export.
+        // Round 12 Area A P3-4: the cap check is atomic
+        // with the insert (insertCounterIfUnderCap), not
+        // a snapshot count from before the loop — a local
+        // create landing mid-pull no longer slips past.
+        var capSkippedCloudCounters = 0
+        // Round 13 Area A P3-3: other-account skips are
+        // counted and warned, not silent.
+        var otherAccountCloudCounters = 0
+        for ((counterId, cloudCounter) in cloudCustomById) {
+            if (counterId in pushedManualCustomIds) continue
+            val snapshotLocal = localCustomMap[counterId]
+            // Fix 127 (Round 8 S-P3-2): same stale-snapshot hazard as
+            // the days loop — re-read the row and resolve from the
+            // fresh values, so a rename / target / count edit landing
+            // mid-sync is not overwritten by the merge.
+            val freshLocal = customDao.getCounter(counterId)
+            if (freshLocal?.isDeleted == true) continue
+            // Round 3 Area A P2-4: a row owned by ANOTHER user on
+            // this phone must never be stolen by the merge — the
+            // local==null insert below re-owned it to this uid.
+            if (freshLocal != null && freshLocal.userId != uid) {
+                otherAccountCloudCounters++
+                continue
+            }
+            val local = if (freshLocal != null && freshLocal.userId == uid && (snapshotLocal == null ||
+                freshLocal.currentCount != snapshotLocal.currentCount || freshLocal.updatedAtMillis != snapshotLocal.updatedAtMillis ||
+                freshLocal.name != snapshotLocal.name || freshLocal.targetCount != snapshotLocal.targetCount)
+            ) freshLocal else snapshotLocal
+            // Fix 123 (Round 8 S-P2-1): mirror the days loop — a manual
+            // row still pending at merge time must not go through the
+            // merge's maxOf: a reduction that landed after the manual
+            // loop's snapshot would be reverted in this same sync and
+            // never pushed. It stays pending; the pending loop below
+            // pushes it with the flag in this same run.
+            if (local != null && local.isManualEdit && local.pendingSync) continue
+            val wasDeletedLocally = localCustomAll.any { it.id == counterId && it.isDeleted }
+            if (wasDeletedLocally) continue
+            val cloudUpdatedMillis = boundedCloudMillis(
+                maxOf(
+                    cloudCounter.clientUpdatedAt,
+                    cloudCounter.updatedAt?.toDate()?.time ?: 0L
+                )
+            )
+            if (local == null) {
+                val inserted = CustomCounterEntity(
+                    id = counterId,
+                    userId = uid,
+                    name = cloudCounter.name,
+                    targetCount = cloudCounter.targetCount.coerceAtLeast(1L),
+                    currentCount = cloudCounter.currentCount.coerceIn(0L, MAX_COUNT),
+                    pendingSync = false,
+                    isManualEdit = false,
+                    isDeleted = false,
+                    createdAtMillis = cloudUpdatedMillis,
+                    updatedAtMillis = cloudUpdatedMillis,
+                    // Fix 186: a pulled-down counter is fully synced
+                    // — its baseline is the cloud count.
+                    lastSyncedCount = cloudCounter.currentCount.coerceIn(0L, MAX_COUNT)
+                )
+                // Round 3 Area A P2-2/P2-4: insert only if still
+                // absent (and never over another user's row).
+                // P3-4: cap recount inside the same
+                // transaction as the insert.
+                when (customDao.insertCounterIfUnderCap(
+                    inserted, MAX_CUSTOM_COUNTERS
+                )) {
+                    1 -> localCustomMap[counterId] = inserted
+                    0 -> capSkippedCloudCounters++
+                    else -> {
+                        // Appeared meanwhile. Same account:
+                        // next sync merges it. Another
+                        // account's row: P3-3 — count it
+                        // for the warning below instead of
+                        // skipping silently forever.
+                        val appeared = customDao.getCounter(counterId)
+                        if (appeared != null &&
+                            appeared.userId != uid
+                        ) {
+                            otherAccountCloudCounters++
+                        }
+                    }
+                }
+            } else {
+                val cloudName = cloudCounter.name.ifBlank { local.name }
+                val cloudTarget = cloudCounter.targetCount.coerceAtLeast(1L)
+                val cloudCount = cloudCounter.currentCount.coerceIn(0L, MAX_COUNT)
+
+                // Fix 118 (Round 6 S6-P3-9): a local rename/target edit
+                // made after the last successful sync must not lose to
+                // a STALE cloud copy. The old rule preferred the cloud
+                // whenever the row was already pushed (!pendingSync),
+                // even when the cloud copy had not changed since the
+                // last sync — so a rename lost silently to older cloud
+                // metadata. The cloud only wins when it actually
+                // changed since the last sync; a genuine two-phone
+                // conflict (both changed) still resolves by timestamp.
+                // Round 5 Area A P2: pending local metadata
+                // must upload — it never loses the merge. The
+                // old rule let a newer cloud clientUpdatedAt
+                // win, but that stamp is bumped by ANY tap
+                // push from another phone, so a pending rename
+                // was reverted by an unrelated count push
+                // carrying the old name. Cloud metadata wins
+                // only over a non-pending local row, and only
+                // when it changed since the last sync
+                // (Fix 118).
+                // Round 6 Area A P2: metadata-pending, not
+                // any-pending — a tap-only pending counter no
+                // longer blocks (and then reverts) a cloud
+                // rename with its stale local name.
+                val preferCloudMetadata = preferCloudCounterMetadata(
+                    localMetadataPending = local.metadataPendingSync,
+                    cloudUpdatedMillis = cloudUpdatedMillis,
+                    lastSyncedAtMillis = lastSyncedAtMillis
+                )
+                // Round 45 Area A F1: corrupt local
+                // metadata with no pending intent
+                // loses to the cloud value instead of
+                // becoming a pending blank/mega push
+                // that wedges; a metadata-pending
+                // corrupt value heals bounded.
+                val resolvedName = if (
+                    preferCloudMetadata ||
+                    (nameNeedsHeal(local.name) &&
+                        !local.metadataPendingSync)
+                ) {
+                    cloudName
+                } else {
+                    healedCounterName(local.name)
+                }
+                val resolvedTarget = if (
+                    preferCloudMetadata ||
+                    (local.targetCount !in 1L..MAX_COUNT &&
+                        !local.metadataPendingSync)
+                ) {
+                    cloudTarget.coerceIn(1L, MAX_COUNT)
+                } else {
+                    local.targetCount.coerceIn(1L, MAX_COUNT)
+                }
+                // Fix 186 (Lane B audit, 1 Dec): count resolution
+                // lives in resolveCustomCounterCount (same three rules
+                // as days) — a manual correction on another phone wins
+                // when its flag is newer; a row holding taps this
+                // device never pushed keeps its local count + pending
+                // flag instead of being overwritten by maxOf (the old
+                // code lost the second phone's taps here); otherwise
+                // the larger count wins.
+                val resolved = resolveCustomCounterCount(
+                    local = local,
+                    cloudCount = cloudCount,
+                    cloudUpdatedAtMillis = cloudUpdatedMillis,
+                    cloudManualEditAtMillis = cloudCounter.manualEditAtMillis
+                )
+                val resolvedCount = resolved.count
+                val resolvedUpdatedMillis = if (
+                    stampNeedsHeal(resolved.updatedAtMillis)
+                ) {
+                    healedWriteStamp(
+                        System.currentTimeMillis()
+                    )
+                } else {
+                    resolved.updatedAtMillis
+                }
+
+                // Fix 186: the pending flag comes from the resolver,
+                // not from resolvedCount > cloudCount — a row holding
+                // unsynced taps while sitting BELOW the cloud total
+                // (local > baseline, local < cloud: the other phone
+                // pushed past it) must stay pending, or its delta
+                // would never be pushed and the taps would sit
+                // un-uploaded forever. Metadata diffs upload too.
+                val metadataNeedsUpload =
+                    resolvedName != cloudName || resolvedTarget != cloudTarget
+                val needsUploadToCloud = resolved.pendingSync ||
+                    metadataNeedsUpload
+
+                val localFieldsChanged = resolvedName != local.name ||
+                    resolvedTarget != local.targetCount ||
+                    resolvedCount != local.currentCount
+
+                if (localFieldsChanged || local.pendingSync != needsUploadToCloud || local.isManualEdit || resolved.lastSyncedCount != local.lastSyncedCount || local.metadataPendingSync != metadataNeedsUpload || resolvedUpdatedMillis != local.updatedAtMillis) {
+                    val updated = local.copy(
+                        name = resolvedName,
+                        targetCount = resolvedTarget,
+                        currentCount = resolvedCount,
+                        pendingSync = needsUploadToCloud,
+                        isManualEdit = false,
+                        updatedAtMillis = resolvedUpdatedMillis,
+                        lastSyncedCount = resolved.lastSyncedCount,
+                        metadataPendingSync = metadataNeedsUpload
+                    )
+                    // Round 3 Area A P2-2: compare-and-upsert —
+                    // a tap/rename landing mid-merge survives.
+                    if (customDao.upsertCounterIfUnchanged(expected = local, entity = updated)) {
+                        localCustomMap[counterId] = updated
+                    }
+                }
+            }
+        }
+
+        if (capSkippedCloudCounters > 0) {
+            syncWarnings.add(
+                "$capSkippedCloudCounters counter(s) from the cloud were " +
+                    "not downloaded — the limit is $MAX_CUSTOM_COUNTERS " +
+                    "custom counters. Delete a counter on this phone " +
+                    "and sync again to bring them down."
+            )
+        }
+        otherAccountCounterWarning(otherAccountCloudCounters)
+            ?.let { syncWarnings.add(it) }
+
+        // Round 45 Area A F1: heal rows the merge
+        // just made pending too, before their
+        // push snapshot.
+        // Round 46 Area A F2/F3: an invalid-id
+        // counter is quarantined (skipped with a
+        // warning, kept on the phone — the rules
+        // refuse its doc id on every push), and a
+        // row re-owned/vanished since the snapshot
+        // is skipped, never pushed under this uid.
+        val pendingCountersRaw =
+            customDao.getPendingCounters(uid)
+                .filter {
+                    !it.isDeleted &&
+                        it.id !in malformedCounterIds
+                }
+        // Round 47 Area A F2: every ACTIVE invalid
+        // counter identity counts, pending or not
+        // (day twin above) — bounded candidate
+        // query + exact re-judge.
+        invalidIdentityWarning(
+            "counter",
+            countInvalidCounterIdentities(
+                customDao
+                    .getInvalidCounterIdCandidates(
+                        uid,
+                        BackupCodec.MAX_BACKUP_DAYS
+                    )
+            )
+        )?.let { syncWarnings.add(it) }
+        val pendingCustom = pendingCountersRaw
+            .filter { BackupCodec.isValidId(it.id) }
+            .mapNotNull { healCounterRowForPush(it) }
+        for (pending in pendingCustom) {
+            // Round 2 Area A P1-2: baseline -1 = never pushed, so
+            // cloud absence cannot mean deleted-elsewhere (e.g. it
+            // was created during the previous sync, after that
+            // sync's cloud fetch but before its stamp).
+            if (!cloudCustomById.containsKey(pending.id) && lastSyncedAtMillis > 0L && pending.createdAtMillis < lastSyncedAtMillis && pending.lastSyncedCount >= 0L && !isRecreatedCounter(uid, pending.id)) {
+                // Fix R5-S-P2-2 (Round 5): same resurrection guard as the
+                // manual-edit loop above — a pending row created before
+                // the last completed sync was in the cloud then, so its
+                // absence now means another device deleted it. Drop it
+                // locally instead of recreating it via set().
+                customDao.hardDeleteCounter(pending.id)
+                clearManualEditConflict(uid, counterConflictKey(pending.id))
+                continue
+            }
+            // Fix 123 (Round 8 S-P2-2): the pending loop is the catch-all
+            // for rows still pending after the merge — including manual
+            // rows whose edit landed after the merge snapshot. Push them
+            // WITH the flag, or the other phone's merge reverts the
+            // reduction via maxOf. (The manual loop above already passes
+            // isManualEdit = true; this loop used to drop it.)
+            val pushOutcome = try {
+                pushCustomCounterToCloud(uid, pending, customCollection.path, isManualEdit = pending.isManualEdit)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Round 45 Area A F1: denied counter
+                // isolates (see manual loop); it
+                // counts as pushed-handled so the
+                // deleted-elsewhere purge below
+                // cannot drop it for cloud absence.
+                if (e.message?.contains(
+                        ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE
+                    ) == true ||
+                    !isIsolatablePushFailure(e)
+                ) throw e
+                syncWarnings.add(
+                    "The counter " +
+                        capErrorDetailText(
+                            healedCounterName(pending.name),
+                            80
+                        ) +
+                        " could not be uploaded — " +
+                        "the server refused it, " +
+                        "so it stays pending on " +
+                        "this phone. Please " +
+                        "contact support if this " +
+                        "keeps happening."
+                )
+                pushedManualCustomIds.add(pending.id)
+                continue
+            }
+            val finalCount = pushOutcome.finalCount
+            // Fix 186 (Lane B audit, 1 Dec): three-way
+            // reconciliation — an edit landing during the await stays
+            // pending; a row the cloud overtook adopts the cloud
+            // count instead of being marked synced below it.
+            if (finalCount != null) {
+                reconcilePushedCounter(
+                    pending, finalCount,
+                    pushOutcome.landedAlready,
+                    pushOutcome.deltaClaimed
+                )
+                clearRecreatedCounter(uid, pending.id)
+            }
+            // Fix R3-S-P2-1 (Round 3): record ids pushed in THIS sync.
+            // The Fix-79 purge below runs against the pre-push snapshot
+            // (cloudCustomById) and checks pendingSync AFTER this loop
+            // cleared it — without this, a counter created on this
+            // phone was hard-deleted by its own first sync.
+            pushedManualCustomIds.add(pending.id)
+        }
+
+        // Ensure all custom counters matching or behind cloud are marked synced
+        // Fix R4-S-P3-1 (Round 4): skip manual-edit rows — a rename or
+        // count reduction landing mid-sync was marked synced without
+        // being uploaded, and the next sync reverted it. Manual edits
+        // have their own push path and stay pending until it uploads them.
+        for ((counterId, cloudCounter) in cloudCustomById) {
+            val currentLocal = customDao.getCounter(counterId)
+            // Fix 186 (Lane B audit, 1 Dec): only clear a row with no
+            // unsynced delta — mirroring the days ensure loop (Fix
+            // 144). A row can sit below the cloud total while still
+            // holding taps this device never pushed; clearing it
+            // would lose those taps.
+            val cloudCount = cloudCounter.currentCount.coerceIn(0L, MAX_COUNT)
+            val baseline = if (currentLocal != null && currentLocal.lastSyncedCount >= 0L) currentLocal.lastSyncedCount else cloudCount
+            // Round 5 Area A P2: same metadata guard as the
+            // days ensure loop — a rename/target edit landing
+            // after the pending-push pass must upload on the
+            // next sync, not be cleared here unpushed.
+            val metadataPending = currentLocal != null &&
+                currentLocal.metadataPendingSync &&
+                (currentLocal.name != cloudCounter.name ||
+                    currentLocal.targetCount != cloudCounter.targetCount.coerceAtLeast(1L))
+            if (currentLocal != null && currentLocal.pendingSync && !currentLocal.isManualEdit && !metadataPending && currentLocal.currentCount <= cloudCount && currentLocal.currentCount <= baseline) {
+                // Fix 135 (Round 9 B1): atomic compare-and-clear, same
+                // as the days loop above — a rename or count reduction
+                // landing between the read and the clear stays pending.
+                customDao.markCounterSyncedIfUnchangedWithBaseline(counterId, currentLocal.currentCount, currentLocal.updatedAtMillis, cloudCount, name = currentLocal.name, targetCount = currentLocal.targetCount)
+            }
+        }
+
+        // Fix R2-S-P2-1 (Round 2): a counter deleted on another device
+        // is absent from this server list. A locally-active, non-pending
+        // counter missing from cloud was deleted elsewhere — drop it, or
+        // it lingers forever and one tap on it resurrects it in the
+        // cloud. Pending rows are skipped: a counter created on this
+        // phone and not yet pushed is also absent from cloud,
+        // legitimately. Runs only on a server-confirmed list — a cached
+        // snapshot must never delete local counters.
+        // Fix R3-S-P2-1 (Round 3): ids pushed in THIS sync are also
+        // skipped — the snapshot above predates the push, and the push
+        // already cleared their pendingSync, so the pending guard
+        // alone protects nothing.
+        if (!cloudCustomSnap.metadata.isFromCache) {
+            val cloudIds = cloudCustomById.keys
+            for (local in customDao.getActiveCounters(uid)) {
+                if (!local.pendingSync && local.id !in cloudIds && local.id !in pushedManualCustomIds &&
+                    local.id !in malformedCounterIds &&
+                    // Round 46 Area A F2: a quarantined
+                    // invalid-id counter is absent from
+                    // the cloud by construction — never
+                    // purge it as deleted-elsewhere.
+                    BackupCodec.isValidId(local.id) &&
+                    // Round 11 Area A P2-1: a restored
+                    // (re-created) counter is never purged
+                    // for cloud absence.
+                    !isRecreatedCounter(uid, local.id) &&
+                    local.createdAtMillis < syncStartedAtMillis
+                ) {
+                    customDao.hardDeleteCounter(local.id)
+                    clearManualEditConflict(uid, counterConflictKey(local.id))
+                }
+            }
+        }
+        return cloudCustomById
     }
 
     /**
