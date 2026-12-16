@@ -518,10 +518,17 @@ object GroupLogic {
     // extracts, a mark with another
     // alphanumeric segment straight
     // after it rejects.
+    // Round 62 Area B F7: ‽ ⸘ ꞉ ˸ ⠒
+    // ︓ ։ ፥ join the soft marks — a
+    // trailing mark alone extracts, a
+    // mark with another alphanumeric
+    // segment straight after it
+    // rejects, same context-split.
     private val INVITE_EXTRACT_SOFT_MARKS =
         """!'"<>`,)\]}。·•–—…′″‹›‼⁇⁉«»¡¿""" +
             """„“”‘’‚―】〕〉》」』！＂＇），＜＞｝］""" +
-            """؟؛،۔٪؉؊؋؎؏।॥՝՞՟።፣፤།။၊។｡､･﹐﹑﹒﹔﹕﹖﹗︰︳︴︐︑⸮⁈"""
+            """؟؛،۔٪؉؊؋؎؏।॥՝՞՟።፣፤།။၊។｡､･﹐﹑﹒﹔﹕﹖﹗︰︳︴︐︑⸮⁈""" +
+            """‽⸘꞉˸⠒︓։፥"""
     private val INVITE_EXTRACT_HARD_MARKS =
         """§¶†‡‰※⁄‖‐‑‒【〔〈《「『""" +
             """＄％＊＋－．／：；＝＠［＼＾＿｀｛｜～（"""
@@ -626,8 +633,14 @@ object GroupLogic {
     // ("main_durood" extracts nothing),
     // exactly as the share label guard
     // judges it.
+    // Round 62 Area B F7: the small /
+    // vertical / modifier colons and
+    // kin (﹕ ։ ፥ ⸮ ‽ ⁈ ⁇ ⁉ ‼ ⸘ ꞉ ˸
+    // ⠒ ︓ ﹔) ride the separator too —
+    // "Code ﹕ ABC234" extracts like
+    // the colon form.
     private val INVITE_EXTRACT_PUNCT_SEP =
-        """(?:\s*[:=\-|/>»→—–~#@*+.,;!?&%$^\\<…]+\s*""" +
+        """(?:\s*[:=\-|/>»→—–~#@*+.,;!?&%$^\\<…﹕։፥⸮‽⁈⁇⁉‼⸘꞉˸⠒︓﹔]+\s*""" +
             """|\s+_\s*|\s*_\s+)"""
     private val INVITE_EXTRACT_CODE_OPEN =
         """[(\[{"'“‘«]?\s*"""
@@ -788,10 +801,95 @@ object GroupLogic {
     // and a hyphen-split ABC-234 still
     // rejects. Long forms ride before
     // the prefixes they start with.
+    // Round 62 Area B F1/F2/F4: the
+    // plurals Chiefs / Bosses / Heads
+    // / Captains / Moderators / Mods /
+    // Crews / Helpers / Volunteers /
+    // Subscribers / Followers /
+    // Viewers / Audiences /
+    // Participants / Attendees /
+    // Players / Users / Customers /
+    // Clients / Partners / Sponsors /
+    // Donors / Patrons / Benefactors
+    // / Contributors / Organizers /
+    // Coordinators / Managers /
+    // Supervisors / Directors /
+    // Presidents / Chairmen /
+    // Secretaries / Treasurers /
+    // Founders / Creators / Authors /
+    // Editors / Publishers / Hosts /
+    // Speakers / Newcomers /
+    // Beginners / Starters / Regulars
+    // / Kings / Princes / Heroes /
+    // Legends / Champions / Winners /
+    // Usernames / Badges / Cards /
+    // Keycards / Stamps / Seals /
+    // Signatures / Permissions /
+    // Grants / Approvals /
+    // Verifications / Confirmations /
+    // Enrollments / Subscriptions /
+    // Passcodes / Passwords /
+    // Passphrases, the titles
+    // Commander / Warden / Officer /
+    // Marshal / Lieutenant / Colonel /
+    // Major / Sergeant / Inspector /
+    // Constable / Elder / Guardian /
+    // Custodian / Trustee / Keeper /
+    // Holder / Bearer / Proprietor /
+    // Landlord / Headman / Convener /
+    // Judge / Justice / Queen /
+    // Princess / Emperor / Sultan /
+    // Nawab / Raja / Rani and bare
+    // Exclusive / Personal / Unique /
+    // Special / New / Fresh / Latest
+    // / Updated / Changed / License /
+    // Licence / Certificate / Diploma
+    // / Degree / Visa / Passport /
+    // Identity / Permit extract in
+    // the join box too, under the
+    // same guards as every bare
+    // label: a tight "?label=" param
+    // is no label, a glued word is no
+    // label, the space form stays
+    // upper-only and a hyphen-split
+    // ABC-234 still rejects. Society /
+    // Imam and kin community /
+    // religious words stay
+    // owner-decision separate — not
+    // added here.
     private val INVITE_BARE_LABEL_EXTRACT =
         Regex("""(?i)(?<![A-Za-z0-9?&#;/_\-])""" +
             INVITE_EXTRACT_LABEL_OPEN +
-            """(?:confirmation|subscription""" +
+            """(?:confirmations|subscriptions|verifications|contributors""" +
+            """|coordinators|participants|benefactors|certificate""" +
+            """|enrollments|passphrases|permissions|secretaries""" +
+            """|subscribers|supervisors|lieutenant|moderators""" +
+            """|organizers|presidents|proprietor|publishers""" +
+            """|signatures|treasurers|volunteers|approvals""" +
+            """|attendees|audiences|beginners|champions""" +
+            """|commander|constable|custodian|customers""" +
+            """|directors|exclusive|followers|inspector""" +
+            """|newcomers|passcodes|passwords|usernames""" +
+            """|captains|chairmen|convener|creators""" +
+            """|founders|guardian|identity|keycards""" +
+            """|landlord|managers|partners|passport""" +
+            """|personal|princess|regulars|sergeant""" +
+            """|speakers|sponsors|starters|authors""" +
+            """|changed|clients|colonel|diploma""" +
+            """|editors|emperor|headman|helpers""" +
+            """|justice|legends|licence|license""" +
+            """|marshal|officer|patrons|players""" +
+            """|princes|special|trustee|updated""" +
+            """|viewers|winners|badges|bearer""" +
+            """|bosses|chiefs|degree|donors""" +
+            """|grants|heroes|holder|keeper""" +
+            """|latest|permit|stamps|sultan""" +
+            """|unique|warden|cards|crews""" +
+            """|elder|fresh|heads|hosts""" +
+            """|judge|kings|major|nawab""" +
+            """|queen|seals|users|mods""" +
+            """|raja|rani|visa|new""" +
+            """|confirmation|subscription""" +
             """|verification|contributor""" +
             """|coordinator|participant|benefactor""" +
             """|enrollment|individual|passphrase""" +
@@ -2524,8 +2622,43 @@ object GroupLogic {
     // home / page / site / help / info
     // routes, a bare lowercase token
     // and a FAKE123 tail still stay.
+    // Round 62 Area B F3/F4:
+    // commander / warden / officer /
+    // marshal / lieutenant / colonel /
+    // major / sergeant / inspector /
+    // constable / elder / guardian /
+    // custodian / trustee / keeper /
+    // holder / bearer / proprietor /
+    // landlord / headman / convener /
+    // judge / justice / queen /
+    // princess / emperor / sultan /
+    // nawab / raja / rani, leaders /
+    // chiefs / bosses / captains /
+    // moderators / volunteers /
+    // followers / owners / admins and
+    // license / licence / certificate
+    // / diploma / degree / visa /
+    // passport / identity ride the
+    // same route whole, host and
+    // bare (permit already rode it).
+    // about / home / page / site /
+    // help / info routes, a bare
+    // lowercase token and a FAKE123
+    // tail still stay.
     private val INVITE_ROUTE_BASE =
-        """(?:comeinside|lastchance|registerme""" +
+        """(?:certificate|lieutenant|moderators""" +
+            """|proprietor|volunteers|commander|constable""" +
+            """|custodian|followers|inspector|captains""" +
+            """|convener|guardian|identity|landlord""" +
+            """|passport|princess|sergeant|colonel""" +
+            """|diploma|emperor|headman|justice""" +
+            """|leaders|licence|license|marshal""" +
+            """|officer|trustee|admins|bearer""" +
+            """|bosses|chiefs|degree|holder""" +
+            """|keeper|owners|sultan|warden""" +
+            """|elder|judge|major|nawab""" +
+            """|queen|raja|rani|visa""" +
+            """|comeinside|lastchance|registerme""" +
             """|stepinside|walkinside|authentic""" +
             """|beginjoin|certified|countmein""" +
             """|enrollnow|includeme|startjoin""" +
@@ -2883,6 +3016,31 @@ object GroupLogic {
             // the name whole, so a paramx=
             // name, an about value and a
             // FAKE123 value still stay.
+            // Round 62 Area B F3/F4: the
+            // same commander..rani /
+            // leaders..admins words and
+            // license / licence /
+            // certificate / diploma /
+            // degree / visa / passport /
+            // identity / permit ride as
+            // the param name too, host
+            // and bare. The equals must
+            // follow the name whole, so
+            // a paramx= name, an about
+            // value and a FAKE123 value
+            // still stay.
+            """|certificate|lieutenant|moderators|proprietor""" +
+            """|volunteers|commander|constable|custodian""" +
+            """|followers|inspector|captains|convener""" +
+            """|guardian|identity|landlord|passport""" +
+            """|princess|sergeant|colonel|diploma""" +
+            """|emperor|headman|justice|leaders""" +
+            """|licence|license|marshal|officer""" +
+            """|trustee|admins|bearer|bosses""" +
+            """|chiefs|degree|holder|keeper""" +
+            """|owners|permit|sultan|warden""" +
+            """|elder|judge|major|nawab""" +
+            """|queen|raja|rani|visa""" +
             """|confirmation|subscription""" +
             """|verification|participant|authorized""" +
             """|enrollment|invitation|permission""" +
@@ -3308,6 +3466,31 @@ object GroupLogic {
             // site / help / info subdomains,
             // a non-code tail and FAKE123
             // still stay.
+            // Round 62 Area B F3/F4: the
+            // same commander..rani /
+            // leaders..admins words and
+            // license / licence /
+            // certificate / diploma /
+            // degree / visa / passport /
+            // identity / permit ride as
+            // the subdomain too, under
+            // the same guards: about /
+            // home / page / site / help /
+            // info subdomains, a
+            // non-code tail and FAKE123
+            // still stay.
+            """|certificate|lieutenant|moderators|proprietor""" +
+            """|volunteers|commander|constable|custodian""" +
+            """|followers|inspector|captains|convener""" +
+            """|guardian|identity|landlord|passport""" +
+            """|princess|sergeant|colonel|diploma""" +
+            """|emperor|headman|justice|leaders""" +
+            """|licence|license|marshal|officer""" +
+            """|trustee|admins|bearer|bosses""" +
+            """|chiefs|degree|holder|keeper""" +
+            """|owners|permit|sultan|warden""" +
+            """|elder|judge|major|nawab""" +
+            """|queen|raja|rani|visa""" +
             """|registered|authentic|certified""" +
             """|activate|complete|enrolled|internal""" +
             """|original|ultimate|genuine|install""" +
@@ -3642,7 +3825,12 @@ object GroupLogic {
             """|samjho|bharo|try|azmao""" +
             """|shuru|member|hissa|pakad""" +
             """|tham|sambhal|dekhna|sunna""" +
-            """|parhna)""" +
+            """|parhna""" +
+            // Round 62 Area B: the new
+            // bridge heads judge an -e-
+            // qualifier whole too.
+            """|group|hamare|invite""" +
+            """|link|button|chalo)""" +
             """(?![a-z0-9])[^\p{L}\p{N}]+""" +
             """(?:[a-z]+[^\p{L}\p{N}]+)*""" +
             INVITE_LABEL_CODE_TOKEN + """)""" +
@@ -3818,6 +4006,27 @@ object GroupLogic {
             """|邀請連結""" +
             """|群組連結""" +
             """|گروپ[^\p{L}\p{N}]+کود""" +
+            // Round 62 Area B F6:
+            // Vietnamese Liên kết nhóm
+            // (folded lien ket nhom),
+            // Hindi समूह आमंत्रण and
+            // Bengali দল লিঙ্ক rode whole
+            // under the same guard as
+            // every label. رابط
+            // المجموعة, Код группы,
+            // Ссылка группы, Grup
+            // bağlantısı, دعوت کوڈ, رمز
+            // الدعوة, رمز المجموعة and
+            // Mã mời already ride the
+            // branches below in folded
+            // spelling; regression twins
+            // in the tests (the titlecase
+            // Код fold twin Koд is added
+            // to the Russian branch
+            // below).
+            """|lien[^\p{L}\p{N}]+ket[^\p{L}\p{N}]+nhom""" +
+            """|समूह[^\p{L}\p{N}]+आमंत्रण""" +
+            """|দল[^\p{L}\p{N}]+লিঙ্ক""" +
             """|(?:invite[^\p{L}\p{N}]+)?""" +
             """(?:codes?|kod|pin|otp)""" +
             """[^\p{L}\p{N}]+(?:for|of)""" +
@@ -3952,6 +4161,18 @@ object GroupLogic {
             """|unique|special|official""" +
             """|new|fresh|latest|updated""" +
             """|changed|welcome|connect""" +
+            // Round 62 Area B F4: license
+            // / licence / certificate /
+            // diploma / degree / visa /
+            // passport / identity /
+            // permit join the prefix x
+            // noun matrix too (License
+            // link, Permit link), under
+            // the same guard as every
+            // label.
+            """|license|licence|certificate""" +
+            """|diploma|degree|visa|passport""" +
+            """|identity|permit""" +
             // Round 58 Area B F1: Instant /
             // Quick / Fast / Easy / Simple /
             // Open / Public / Main /
@@ -4213,7 +4434,58 @@ object GroupLogic {
             // owner-decision separate —
             // bare "Halqa: FAKE12" is not
             // stripped here.
-            """|(?<![a-z0-9][-_])(?:confirmation|subscription""" +
+            // Round 62 Area B F1/F2/F4:
+            // the plurals (Chiefs..
+            // Passphrases), the titles
+            // (Commander..Rani) and bare
+            // Exclusive / Personal /
+            // Unique / Special / New /
+            // Fresh / Latest / Updated /
+            // Changed / License / Licence
+            // / Certificate / Diploma /
+            // Degree / Visa / Passport /
+            // Identity / Permit rode whole
+            // with a code token. Same
+            // guard as every label: no
+            // token, a space-only
+            // lowercase token, a glued
+            // longer word and a
+            // "?label=" param all stay.
+            // Society / Imam and kin
+            // community / religious words
+            // stay owner-decision
+            // separate — not added here.
+            """|(?<![a-z0-9][-_])(?:confirmations|subscriptions|verifications""" +
+            """|contributors|coordinators|participants|benefactors""" +
+            """|certificate|enrollments|passphrases|permissions""" +
+            """|secretaries|subscribers|supervisors|lieutenant""" +
+            """|moderators|organizers|presidents|proprietor""" +
+            """|publishers|signatures|treasurers|volunteers""" +
+            """|approvals|attendees|audiences|beginners""" +
+            """|champions|commander|constable|custodian""" +
+            """|customers|directors|exclusive|followers""" +
+            """|inspector|newcomers|passcodes|passwords""" +
+            """|usernames|captains|chairmen|convener""" +
+            """|creators|founders|guardian|identity""" +
+            """|keycards|landlord|managers|partners""" +
+            """|passport|personal|princess|regulars""" +
+            """|sergeant|speakers|sponsors|starters""" +
+            """|authors|changed|clients|colonel""" +
+            """|diploma|editors|emperor|headman""" +
+            """|helpers|justice|legends|licence""" +
+            """|license|marshal|officer|patrons""" +
+            """|players|princes|special|trustee""" +
+            """|updated|viewers|winners|badges""" +
+            """|bearer|bosses|chiefs|degree""" +
+            """|donors|grants|heroes|holder""" +
+            """|keeper|latest|permit|stamps""" +
+            """|sultan|unique|warden|cards""" +
+            """|crews|elder|fresh|heads""" +
+            """|hosts|judge|kings|major""" +
+            """|nawab|queen|seals|users""" +
+            """|mods|raja|rani|visa""" +
+            """|new""" +
+            """|confirmation|subscription""" +
             """|verification|contributor""" +
             """|coordinator|participant|benefactor""" +
             """|enrollment|individual|permission""" +
@@ -4431,7 +4703,7 @@ object GroupLogic {
             // Cyrillic letters that survive
             // the fold need their upper /
             // title forms named.
-            """|(?:koд|KOД)[^\p{L}\p{N}]+""" +
+            """|(?:koд|Koд|KOД)[^\p{L}\p{N}]+""" +
             """(?:пpиглaшeния|Пpиглaшeния""" +
             """|ПPИГЛAШEHИЯ|гpuппы|Гpuппы""" +
             """|ГPУППЫ)""" +
@@ -4754,7 +5026,35 @@ object GroupLogic {
             // / paste karna / utha lo / le).
             // Same guard: a bridge with no
             // code token after it stays.
-            """(?:is[^\p{L}\p{N}]+(?:se|par|mein)(?![a-z0-9])""" +
+            // Round 62 Area B F5 bridges:
+            // group mein / me aao /
+            // shamil ho, hamare saath
+            // shamil ho, saath shamil
+            // ho, join ho, group ke
+            // member bano, aao / chalo
+            // group mein, group mein
+            // chalo, invite accept karo,
+            // link / button dabao —
+            // heads Code / Kod / Link /
+            // Invite / Join / Group ride
+            // the same folded-label
+            // branch (shamil ho already
+            // rode it below). Multi-word
+            // bridges ride before their
+            // one-word heads (aao /
+            // chalo / saath hai). Same
+            // guard: a bridge with no
+            // code token after it stays.
+            """(?:group[^\p{L}\p{N}]+(?:mein|me)(?![a-z0-9])[^\p{L}\p{N}]+(?:aao|shamil[^\p{L}\p{N}]+ho)(?![a-z0-9])""" +
+            """|hamare[^\p{L}\p{N}]+saath[^\p{L}\p{N}]+shamil[^\p{L}\p{N}]+ho(?![a-z0-9])""" +
+            """|saath[^\p{L}\p{N}]+shamil[^\p{L}\p{N}]+ho(?![a-z0-9])""" +
+            """|group[^\p{L}\p{N}]+ke[^\p{L}\p{N}]+member[^\p{L}\p{N}]+bano(?![a-z0-9])""" +
+            """|(?:aao|chalo)(?![a-z0-9])[^\p{L}\p{N}]+group[^\p{L}\p{N}]+(?:mein|me)(?![a-z0-9])""" +
+            """|group[^\p{L}\p{N}]+(?:mein|me)(?![a-z0-9])[^\p{L}\p{N}]+chalo(?![a-z0-9])""" +
+            """|join[^\p{L}\p{N}]+ho(?![a-z0-9])""" +
+            """|invite[^\p{L}\p{N}]+accept[^\p{L}\p{N}]+karo(?![a-z0-9])""" +
+            """|(?:link|button)(?![a-z0-9])[^\p{L}\p{N}]+dabao(?![a-z0-9])""" +
+            """|is[^\p{L}\p{N}]+(?:se|par|mein)(?![a-z0-9])""" +
             """|(?:yahan|idhar)[^\p{L}\p{N}]+se(?![a-z0-9])""" +
             """|samne[^\p{L}\p{N}]+hai(?![a-z0-9])""" +
             """|saath[^\p{L}\p{N}]+(?:hai|do|aao)(?![a-z0-9])""" +
