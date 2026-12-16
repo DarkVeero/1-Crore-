@@ -309,6 +309,28 @@ internal fun boundedPendingActorUid(raw: String): String {
 }
 
 /**
+ * Round 48 Area B F2: the signed-out actor judge.
+ * The gates that tell "signed out" from "invalid
+ * actor" (kept consume/clear, dismissal match,
+ * save notice replace/clear) read the RAW actor
+ * with isBlank() — a 257-space actor is blank raw
+ * yet past the 256 padded-id bound, so the actor
+ * judge above reads it blank-as-invalid while
+ * isBlank aliased it to signed out: it consumed
+ * and cleared the UNBOUND kept notice, matched
+ * the unbound dismissal, and its save replaced /
+ * cleared unbound notices. A mega-whitespace
+ * actor was also blank-scanned whole. Signed out
+ * is now bounded blank — raw at or under the
+ * 256 padded-id bound and blank (length judged
+ * first, so a mega actor is never scanned);
+ * anything larger is an invalid actor, never
+ * the signed-out owner. Pure for tests.
+ */
+internal fun boundedActorIsSignedOut(raw: String): Boolean =
+    raw.length <= MAX_PADDED_ID_CHARS && raw.isBlank()
+
+/**
  * Round 5 Area B P3: pending-invite decisions, pure for tests.
  * Peek/expiry/clear are all ACCOUNT-BOUND: a code bound to
  * account A is invisible to account B and to a signed-out peek
@@ -537,7 +559,9 @@ fun isClipboardDismissalActive(
     // otherwise equal.
     if (normalized.isEmpty()) return false
     val uid = boundedPendingActorUid(userId)
-    if (userId.isNotBlank() && uid.isEmpty()) {
+    if (!boundedActorIsSignedOut(userId) &&
+        uid.isEmpty()
+    ) {
         return false
     }
     var examined = 0
@@ -1001,7 +1025,8 @@ object PendingInviteStore {
             val notices = readKeptNotices(prefs, nowMillis)
             notices.removeAll {
                 it.owner == actorUid &&
-                    (actorUid.isNotEmpty() || userId.isBlank())
+                    (actorUid.isNotEmpty() ||
+                        boundedActorIsSignedOut(userId))
             }
             // Round 44 Area B audit: an actor uid past
             // the real-uid bound (128 trimmed) can
@@ -1021,7 +1046,8 @@ object PendingInviteStore {
             // Store nothing for it, like the separator
             // actor above.
             if (actorUid.length <= 128 &&
-                (actorUid.isNotEmpty() || userId.isBlank()) &&
+                (actorUid.isNotEmpty() ||
+                    boundedActorIsSignedOut(userId)) &&
                 actorUid.none {
                     it == '|' || it == '\n' || it == '\r' ||
                         it == '\u0000'
@@ -1042,7 +1068,8 @@ object PendingInviteStore {
         val notices = readKeptNotices(prefs, nowMillis)
         notices.removeAll {
             it.code == normalized &&
-                (actorUid.isNotEmpty() || userId.isBlank()) &&
+                (actorUid.isNotEmpty() ||
+                    boundedActorIsSignedOut(userId)) &&
                 (it.owner == actorUid || it.owner.isEmpty())
         }
         writeKeptNotices(
@@ -1073,7 +1100,7 @@ object PendingInviteStore {
         // judge reads blank (mega / NUL-carrying) is
         // not the signed-out claimer — it must not
         // consume an unbound (or sentinel) notice.
-        if (userId.isNotBlank() &&
+        if (!boundedActorIsSignedOut(userId) &&
             boundedPendingActorUid(userId).isEmpty()
         ) {
             return null
@@ -1123,7 +1150,9 @@ object PendingInviteStore {
         // Round 46 Area B F1: as consume — an invalid
         // non-blank actor clears nothing, not even an
         // unbound notice.
-        if (userId.isNotBlank() && actorUid.isEmpty()) return
+        if (!boundedActorIsSignedOut(userId) &&
+            actorUid.isEmpty()
+        ) return
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val notices = readKeptNotices(prefs)

@@ -748,6 +748,31 @@ object GroupLogic {
     // (/join?code=, /join/?code=, code among other
     // params), so no fake invite rides the name
     // line above the real Join line.
+    // Round 48 Area B F1: a hyphen-split code in
+    // the URL ("evil.com/join/FAKE-12",
+    // "evil.com/join?code=FAKE-12") missed the
+    // [a-z0-9]{6} token, yet WhatsApp linkifies
+    // the whole URL and the landing normalize
+    // strips the punctuation back to FAKE12 — a
+    // working fake invite above the real Join
+    // line. The URL code token now also takes
+    // exactly six alphanumerics split by one
+    // hyphen (any split point), never a longer
+    // hyphenated word ("evil.com/join/well-known"
+    // is no code shape and stays): the split
+    // form may not run into more alphanumerics
+    // or another hyphen segment, while the
+    // plain form keeps its old whole-token
+    // swallow.
+    private val INVITE_URL_CODE_TOKEN =
+        """(?:[a-z0-9]{6}|""" +
+            """(?:[a-z0-9]-[a-z0-9]{5}|""" +
+            """[a-z0-9]{2}-[a-z0-9]{4}|""" +
+            """[a-z0-9]{3}-[a-z0-9]{3}|""" +
+            """[a-z0-9]{4}-[a-z0-9]{2}|""" +
+            """[a-z0-9]{5}-[a-z0-9])""" +
+            """(?![a-z0-9])(?![-][a-z0-9]))"""
+
     private val INVITE_URL_IN_NAME = Regex(
         """(?i)(?:\bjoin\s*:?\s*)?(?:https?://|onecrore://)?""" +
             """(?:[a-z0-9-]+\.)*""" +
@@ -755,15 +780,21 @@ object GroupLogic {
             """(?:/\S*)?""" +
             """|(?:\bjoin\s*:?\s*)?""" +
             """(?:https?://|onecrore://)\S*?""" +
-            """(?:/join/[a-z0-9]{6}(?:\S*)?""" +
-            """|/join/?\?(?:\S*?&)?code=[a-z0-9]{6}(?:\S*)?""" +
-            """|(?<=onecrore://)join/[a-z0-9]{6}(?:\S*)?""" +
+            """(?:/join/""" + INVITE_URL_CODE_TOKEN +
+            """(?:\S*)?""" +
+            """|/join/?\?(?:\S*?&)?code=""" +
+            INVITE_URL_CODE_TOKEN + """(?:\S*)?""" +
+            """|(?<=onecrore://)join/""" +
+            INVITE_URL_CODE_TOKEN + """(?:\S*)?""" +
             """|(?<=onecrore://)join/?\?(?:\S*?&)?""" +
-            """code=[a-z0-9]{6}(?:\S*)?)""" +
+            """code=""" + INVITE_URL_CODE_TOKEN +
+            """(?:\S*)?)""" +
             """|(?:\bjoin\s*:?\s*)?\S+\.[a-z]{2,}""" +
             """(?::\d+)?""" +
-            """(?:/join/[a-z0-9]{6}(?:\S*)?""" +
-            """|/join/?\?(?:\S*?&)?code=[a-z0-9]{6}(?:\S*)?)"""
+            """(?:/join/""" + INVITE_URL_CODE_TOKEN +
+            """(?:\S*)?""" +
+            """|/join/?\?(?:\S*?&)?code=""" +
+            INVITE_URL_CODE_TOKEN + """(?:\S*)?)"""
     )
 
     // Round 46 Area B F4: an "Invite Code" label
@@ -780,17 +811,35 @@ object GroupLogic {
     // hyphen (any split point), never a longer
     // hyphenated word ("Invite Code: well-known"
     // is no code shape and stays).
+    // Round 48 Area B F1: the split knew only the
+    // hyphen — "Invite Code: FAKE_12" / "FAKE.12"
+    // / "FAKE/12" / "FAKE–12" (en dash) and the
+    // bare "Code: FAKE_12" stayed visible, and
+    // normalize strips the punctuation back to
+    // FAKE12 for whoever types it. The label
+    // split now takes any one separator of
+    // - _ . / – — − between exactly six
+    // alphanumerics (any split point), never a
+    // longer separated word ("well-known",
+    // "well.known", "my_group" stay): the split
+    // form may not run into more alphanumerics
+    // or another separator segment, while a
+    // trailing sentence mark still strips.
+    private val INVITE_LABEL_CODE_TOKEN =
+        """(?:[a-z0-9]{6}\b|""" +
+            """(?:[a-z0-9][\-_./–—−][a-z0-9]{5}|""" +
+            """[a-z0-9]{2}[\-_./–—−][a-z0-9]{4}|""" +
+            """[a-z0-9]{3}[\-_./–—−][a-z0-9]{3}|""" +
+            """[a-z0-9]{4}[\-_./–—−][a-z0-9]{2}|""" +
+            """[a-z0-9]{5}[\-_./–—−][a-z0-9])""" +
+            """(?![a-z0-9])""" +
+            """(?![\-_./–—−][a-z0-9]))"""
+
     private val INVITE_CODE_LABEL_IN_NAME = Regex(
         """(?i)\b(?:invite|join)[\s\-_]*code\s*[:：]?\s*""" +
-            """(?:[a-z0-9]{6}\b|""" +
-            """(?:[a-z0-9]-[a-z0-9]{5}|[a-z0-9]{2}-[a-z0-9]{4}|""" +
-            """[a-z0-9]{3}-[a-z0-9]{3}|[a-z0-9]{4}-[a-z0-9]{2}|""" +
-            """[a-z0-9]{5}-[a-z0-9])(?![a-z0-9-]))""" +
+            INVITE_LABEL_CODE_TOKEN +
             """|\bcode\s*[:：]\s*""" +
-            """(?:[a-z0-9]{6}\b|""" +
-            """(?:[a-z0-9]-[a-z0-9]{5}|[a-z0-9]{2}-[a-z0-9]{4}|""" +
-            """[a-z0-9]{3}-[a-z0-9]{3}|[a-z0-9]{4}-[a-z0-9]{2}|""" +
-            """[a-z0-9]{5}-[a-z0-9])(?![a-z0-9-]))"""
+            INVITE_LABEL_CODE_TOKEN
     )
 
     /**
