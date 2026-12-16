@@ -10462,13 +10462,21 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             if (millis < 946_684_800_000L) return 0L
             // Round 57 Area A F7: saturating
             // bound (now near Long.MAX wrapped).
-            return minOf(
-                millis,
-                saturatingAddLong(
-                    nowMillis,
-                    7L * 24L * 60L * 60L * 1000L
-                )
+            // Round 58 Area A F6: low end too —
+            // now=0 capped at 604800000 (pre-2000)
+            // and now=Long.MIN capped negative,
+            // both handed back as a "time". A
+            // bound below the plausible floor
+            // reads unknown (0), like the stamp
+            // itself would.
+            val capMillis = saturatingAddLong(
+                nowMillis,
+                7L * 24L * 60L * 60L * 1000L
             )
+            if (capMillis < 946_684_800_000L) {
+                return 0L
+            }
+            return minOf(millis, capMillis)
         }
 
         /**

@@ -194,7 +194,14 @@ internal fun isInvisibleNameCodePoint(cp: Int): Boolean {
     // the ranges above) stays; only the honorific
     // marks strip. ZWNJ/ZWJ stay the one deliberate
     // difference from the announcement strip.
+    // Round 58 Area A F3: private-use (Co) is
+    // invisible IN A NAME — a Co-only name
+    // persisted blank-ish and shadowed the
+    // fallback. NAME predicate only: labels
+    // keep Co (icon fonts, owner decision;
+    // stripUrlFormatControls untouched).
     return type == Character.FORMAT.toInt() ||
+        type == Character.PRIVATE_USE.toInt() ||
         type == Character.UNASSIGNED.toInt() ||
         type == Character.SURROGATE.toInt() ||
         type == Character.CONTROL.toInt() ||
@@ -279,7 +286,15 @@ internal fun stripInvisibleNameChars(text: String): String {
     while (i < text.length) {
         val cp = Character.codePointAt(text, i)
         val len = Character.charCount(cp)
-        if (!isInvisibleNameCodePoint(cp)) {
+        if (cp == 0x2028 || cp == 0x2029) {
+            // Round 58 Area A F3: Zl/Zp line /
+            // paragraph separators space-convert
+            // (owner-decision strip-vs-space:
+            // space chosen — it preserves the
+            // word boundary, "Ali\u2028Rza" reads
+            // "Ali Rza", never "AliRza").
+            out.append(' ')
+        } else if (!isInvisibleNameCodePoint(cp)) {
             out.append(text, i, i + len)
         }
         i += len

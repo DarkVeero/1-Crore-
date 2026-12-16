@@ -742,11 +742,32 @@ data class MainUiState(
     // clamped count — a raw Long.MAX (future/mega
     // key) day outranked every real day, then
     // displayed clamped beside its nonsense date.
+    // Round 58 Area A F4: ONE valid-days list for
+    // active/best/average — the clamped count
+    // alone let a corrupt future day win the tie
+    // (DAO dateKey DESC put 2999-01-01 first, both
+    // clamped to the cap, maxBy kept it) and an
+    // invalid/ancient key counted active and fed
+    // the average. Valid = BackupCodec's window,
+    // 2000-01-01..today+2 (owner-decision
+    // today+1/+2 count: the +2 allowance is kept
+    // consistent with backup/cloud/heal judges).
+    private val validStatsDays:
+        List<DailyCountEntity> by lazy {
+            allDays.filter {
+                BackupCodec.isValidDateKey(
+                    it.dateKey, currentDate
+                )
+            }
+        }
     val activeDaysCount: Int by lazy {
-        allDays.count { boundedDisplayCount(it.count) > 0L }
+        validStatsDays.count {
+            boundedDisplayCount(it.count) > 0L
+        }
     }
     val bestDay: DailyCountEntity? by lazy {
-        allDays.filter { boundedDisplayCount(it.count) > 0L }
+        validStatsDays
+            .filter { boundedDisplayCount(it.count) > 0L }
             .maxByOrNull { boundedDisplayCount(it.count) }
     }
     // Fix 322 Step 12: round instead of truncating — 101 over 3 days is
@@ -757,7 +778,9 @@ data class MainUiState(
         // Long.MAX day poisoned the average raw.
         if (activeDaysCount == 0) 0L
         else boundedDisplayCount(
-            (allDays.sumOf { boundedDisplayCount(it.count) } +
+            (validStatsDays.sumOf {
+                boundedDisplayCount(it.count)
+            } +
                 activeDaysCount / 2) / activeDaysCount
         )
     }

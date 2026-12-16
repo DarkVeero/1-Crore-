@@ -120,13 +120,20 @@ internal fun healedWriteStamp(
 internal fun healedBoundedMillis(
     stamp: Long,
     nowMillis: Long = System.currentTimeMillis()
-): Long = when {
-    stamp < HEAL_MIN_MILLIS -> 0L
-    else -> minOf(
-        stamp, saturatingAddLong(
-            nowMillis, HEAL_FUTURE_ALLOWANCE_MILLIS
-        )
+): Long {
+    // Round 58 Area A F6: low-end twin of
+    // boundedCloudMillis — a cap below the
+    // plausible floor (now=0 / Long.MIN) reads
+    // unknown (0), never a pre-2000/negative
+    // "time".
+    val capMillis = saturatingAddLong(
+        nowMillis, HEAL_FUTURE_ALLOWANCE_MILLIS
     )
+    return when {
+        stamp < HEAL_MIN_MILLIS -> 0L
+        capMillis < HEAL_MIN_MILLIS -> 0L
+        else -> minOf(stamp, capMillis)
+    }
 }
 
 /** Round 45 Area A F1/F3: a counter/profile name

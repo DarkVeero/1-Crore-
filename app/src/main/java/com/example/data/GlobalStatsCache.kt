@@ -182,13 +182,29 @@ object GlobalStatsCache {
                         // thousands-list ambiguity
                         // ("50,000,100,000" is two
                         // milestones, not 50000100000).
+                        // Round 58 Area A F2: ONE comma
+                        // fallback for both shapes —
+                        // the scalar judge fell back to
+                        // the plain-list (separator)
+                        // reading while a list entry
+                        // stripped commas as thousands,
+                        // so "50,00" read [50] scalar
+                        // but [5000] in a list (and
+                        // "50,0000" [50] vs [500000]).
+                        // A malformed grouping is a
+                        // separator list, never an
+                        // invented thousands value.
                         parseMilestoneCommaList(bounded)
-                            ?: listOfNotNull(
-                                parseNonNegativeLong(
-                                    bounded.replace(",", ""),
-                                    MAX_GLOBAL_TOTAL_COUNT
-                                )?.takeIf { it > 0L }
-                            )
+                            ?: if (bounded.contains(",")) {
+                                parseCachedMilestones(bounded)
+                            } else {
+                                listOfNotNull(
+                                    parseNonNegativeLong(
+                                        bounded,
+                                        MAX_GLOBAL_TOTAL_COUNT
+                                    )?.takeIf { it > 0L }
+                                )
+                            }
                     }
                 }
                 else -> listOfNotNull(
@@ -198,6 +214,33 @@ object GlobalStatsCache {
                 )
             }
         }.distinct().sorted().take(MAX_SENT_MILESTONES)
+    }
+
+    /** Round 58 Area A F1: Nd digits (Arabic-Indic,
+     *  fullwidth, ...) normalised to ASCII via
+     *  [Character.digit]; null when any code point
+     *  is not an Nd digit. Char.isDigit() is true
+     *  for every Nd digit while toLong() is
+     *  ASCII-only, so the segment judge passed
+     *  "٥٠,٠٠٠" and the parse then threw
+     *  NumberFormatException — uncaught on the
+     *  snapshot-listener path, crashing on every
+     *  snapshot. Pure. */
+    private fun asciiNdDigitsOrNull(
+        text: String
+    ): String? {
+        val out = StringBuilder(text.length)
+        // A leading '+' is the ASCII parse's
+        // accepted sign — keep it accepted.
+        var i = if (text.startsWith("+")) 1 else 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            val digit = Character.digit(cp, 10)
+            if (digit < 0) return null
+            out.append('0' + digit)
+            i += Character.charCount(cp)
+        }
+        return out.toString()
     }
 
     /**
@@ -226,17 +269,20 @@ object GlobalStatsCache {
         text: String
     ): List<Long>? {
         if (!text.contains(",")) return null
-        val segments = text.split(",").map { it.trim() }
+        val segments = text.split(",").map {
+            asciiNdDigitsOrNull(it.trim())
+        }
         if (segments.size < 2 ||
             segments.any { segment ->
-                segment.isEmpty() ||
-                    segment.length > 13 ||
-                    !segment.all { it.isDigit() }
+                segment.isNullOrEmpty() ||
+                    segment.length > 13
             }
         ) {
             return null
         }
-        val n = segments.size
+        @Suppress("UNCHECKED_CAST")
+        val digitSegments = segments as List<String>
+        val n = digitSegments.size
         // best[i] = (thousandsCount, totalCount,
         // firstValue, nextIndex) for segments[i..],
         // or null when no valid partition exists.
@@ -246,7 +292,7 @@ object GlobalStatsCache {
         val bestNext = IntArray(n + 1) { n }
         bestThousands[n] = 0
         for (i in n - 1 downTo 0) {
-            val segment = segments[i]
+            val segment = digitSegments[i]
             var chosenThousands = -1
             var chosenTotal = -1
             var chosenValue = 0L
@@ -276,8 +322,9 @@ object GlobalStatsCache {
             if (segment.length == 1 ||
                 segment[0] != '0'
             ) {
-                val value = segment.toLong()
-                if (value in 1L..MAX_GLOBAL_TOTAL_COUNT) {
+                val value = segment.toLongOrNull()
+                if (value != null &&
+                    value in 1L..MAX_GLOBAL_TOTAL_COUNT) {
                     consider(0, value, i + 1)
                 }
             }
@@ -288,13 +335,13 @@ object GlobalStatsCache {
                 var digits = segment
                 var groups = 0
                 while (i + groups + 1 < n &&
-                    segments[i + groups + 1].length == 3 &&
+                    digitSegments[i + groups + 1].length == 3 &&
                     digits.length + 3 <= 13
                 ) {
                     groups++
-                    digits += segments[i + groups]
-                    val value = digits.toLong()
-                    if (value in
+                    digits += digitSegments[i + groups]
+                    val value = digits.toLongOrNull()
+                    if (value != null && value in
                         1L..MAX_GLOBAL_TOTAL_COUNT
                     ) {
                         consider(1, value, i + groups + 1)
@@ -364,12 +411,36 @@ object GlobalStatsCache {
                 false
             } else {
                 val normalized = span.lowercase()
+                // Round 58 Area A F2: "off" /
+                // "disabled" / "pending" / "none"
+                // are explicit not-sent forms too,
+                // and an Nd zero ("٠", "٠٠",
+                // "٠.٠") is zero — digit-normalise
+                // (Arabic decimal separator too)
+                // before the numeric judge, which
+                // is ASCII-only.
+                val digitNormalized = buildString(
+                    normalized.length
+                ) {
+                    for (ch in normalized) {
+                        val digit =
+                            Character.digit(ch, 10)
+                        when {
+                            digit >= 0 ->
+                                append('0' + digit)
+                            ch == '\u066B' -> append('.')
+                            else -> append(ch)
+                        }
+                    }
+                }
                 normalized in setOf(
                     "", "false", "no", "nan",
+                    "off", "disabled", "pending",
+                    "none",
                     "inf", "+inf", "-inf",
                     "infinity", "+infinity",
                     "-infinity"
-                ) || normalized.toDoubleOrNull()
+                ) || digitNormalized.toDoubleOrNull()
                     ?.let {
                         !it.isFinite() || it == 0.0
                     } == true
@@ -747,7 +818,11 @@ object GlobalStatsCache {
         return entries
             .take(MAX_RAW_MILESTONE_ENTRIES)
             .mapNotNull {
-                it.trim().toLongOrNull()
+                // Round 58 Area A F1: Nd entries
+                // normalise like the comma judge
+                // (the scalar fallback lands here).
+                asciiNdDigitsOrNull(it.trim())
+                    ?.toLongOrNull()
                     ?.takeIf { v ->
                         v in 1L..MAX_GLOBAL_TOTAL_COUNT
                     }

@@ -576,7 +576,25 @@ internal fun parseConfigLanguages(
             if (raw.isBlank()) {
                 return listOf("ur", "en", "ar")
             }
-            raw.split(Regex("[,;|/\\s]+"))
+            // Round 58 Area A F5: separators
+            // widened — "ur،en" (Arabic comma),
+            // "ur:en", "ur+en", NBSP-joined and
+            // "ur_en" read as ONE entry whose
+            // first token was ur, silently
+            // dropping en. Arabic semicolon,
+            // fullwidth comma/semicolon, the
+            // ideographic comma and the other
+            // Unicode spaces join the class.
+            // Hyphen stays OUT ("roman-urdu" is
+            // one language), list entries and
+            // "English (US)" read as before.
+            raw.split(
+                Regex(
+                    "[,;|/\\s\\u060C\\u061B:+_" +
+                        "\\u00A0\\u202F\\u3000" +
+                        "\\uFF0C\\uFF1B\\u3001]+"
+                )
+            )
                 .filter { it.isNotEmpty() }
         }
         // Present but neither list nor string

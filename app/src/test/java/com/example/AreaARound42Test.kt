@@ -141,8 +141,12 @@ class AreaARound42Test {
         // Best is judged clamped: both cap at 100M,
         // the real day (first at the cap) stands.
         assertEquals("2026-12-10", state.bestDay?.dateKey)
-        // Negative day is not active; the rest are.
-        assertEquals(4, state.activeDaysCount)
+        // Round 58 Area A F4: the 2999 day is not
+        // a valid day at all (this assert masked
+        // it as active before) — negative and
+        // future days are not active; the three
+        // real days are.
+        assertEquals(3, state.activeDaysCount)
         // Streak: today + yesterday meet target,
         // the negative day breaks it.
         assertEquals(2, state.currentStreak)
