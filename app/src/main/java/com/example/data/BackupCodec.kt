@@ -110,12 +110,27 @@ object BackupCodec {
     // strict <= today dropped it (and failed export on that phone).
     const val FUTURE_DATE_ALLOWANCE_DAYS = 2L
 
+    // Round 60 Area A F1: the 2100 ceiling the
+    // heal/badge judges already cap at. A wall
+    // clock near Long.MAX saturated the bound
+    // to Long.MAX, so a Long.MAX stamp read
+    // ALLOWED here (and plausible on the
+    // display/sync/global judges) and crashed
+    // Instant.ofEpochMilli downstream.
+    internal const val MAX_PLAUSIBLE_MILLIS =
+        4_102_444_800_000L // 2100-01-01 UTC
+
     internal fun maxAllowedMillis(nowMillis: Long = System.currentTimeMillis()): Long =
         // Round 57 Area A F7: saturate — a
         // now near Long.MAX wrapped the bound
         // negative and refused every stamp.
-        saturatingAddLong(
-            nowMillis, FUTURE_MILLIS_ALLOWANCE
+        // Round 60 Area A F1: cap at the 2100
+        // ceiling on top of the saturate.
+        minOf(
+            saturatingAddLong(
+                nowMillis, FUTURE_MILLIS_ALLOWANCE
+            ),
+            MAX_PLAUSIBLE_MILLIS
         )
 
     internal fun isAllowedMillis(millis: Long, nowMillis: Long = System.currentTimeMillis()): Boolean =
@@ -240,6 +255,78 @@ object BackupCodec {
         }
         return out.toString()
     }
+
+    /**
+     * Round 60 Area A F5: ONE grouped-integer
+     * judge for every numeric string parse
+     * (backup boundedLong, global total, cloud
+     * salvage, milestone false). The old
+     * replace(",", "") invented a value from
+     * malformed grouping — ",100", "100,",
+     * "1,,000" and "-,100" all read as real
+     * counts. A grouping separator now counts
+     * ONLY singly between two digits; the
+     * legit separators are comma, apostrophe
+     * (ASCII + U+2019), space, NBSP / narrow
+     * NBSP, underscore and fullwidth comma
+     * (U+066C already folds to comma in
+     * [normalizeNdDigits]). Input is the
+     * Nd-normalised, span-trimmed text; an
+     * optional leading sign stays. Returns
+     * the sign+digits text, or null when the
+     * grouping is malformed or any other
+     * character rides along. Pure.
+     */
+    internal fun stripGroupingSeparatorsOrNull(
+        normalized: String
+    ): String? {
+        if (normalized.isEmpty()) return null
+        val out = StringBuilder(normalized.length)
+        var i = 0
+        if (normalized[0] == '+' || normalized[0] == '-') {
+            out.append(normalized[0])
+            i = 1
+            if (i >= normalized.length) return null
+        }
+        var prevDigit = false
+        var prevSeparator = false
+        while (i < normalized.length) {
+            val ch = normalized[i]
+            when {
+                ch in '0'..'9' -> {
+                    out.append(ch)
+                    prevDigit = true
+                    prevSeparator = false
+                }
+                ch == ',' || ch == '\'' ||
+                    ch == '\u2019' || ch == ' ' ||
+                    ch == '\u00A0' || ch == '\u202F' ||
+                    ch == '_' || ch == '\uFF0C' -> {
+                    // Singly between digits only:
+                    // a leading / trailing / doubled
+                    // separator, or one right after
+                    // the sign, is malformed.
+                    if (!prevDigit || prevSeparator) {
+                        return null
+                    }
+                    prevDigit = false
+                    prevSeparator = true
+                }
+                else -> return null
+            }
+            i++
+        }
+        if (prevSeparator || !prevDigit) return null
+        return out.toString()
+    }
+
+    /** [stripGroupingSeparatorsOrNull] then
+     *  parse; null on malformed grouping. Pure. */
+    internal fun parseGroupedLongOrNull(
+        normalized: String
+    ): Long? =
+        stripGroupingSeparatorsOrNull(normalized)
+            ?.toLongOrNull()
 
     /**
      * Round 55 Area A F2: backup NAME span. The
@@ -974,9 +1061,14 @@ object BackupCodec {
             is String -> boundedTrimmedSpan(
                 raw, MAX_NUMERIC_SPAN_CHARS
             )?.let {
-                normalizeNdDigits(it)
-                    .replace(",", "")
-                    .toLongOrNull()
+                // Round 60 Area A F5: grouped
+                // judge — malformed grouping
+                // rejects, legit 1'000 / 1 000 /
+                // NBSP / 1_000 / fullwidth comma
+                // read like 1,000.
+                parseGroupedLongOrNull(
+                    normalizeNdDigits(it)
+                )
             } ?: return null
             else -> return null
         }
@@ -1008,8 +1100,25 @@ object BackupCodec {
                 // Nd/separator-normalised form, so
                 // an Nd fractional rejects its
                 // entry like the ASCII twin.
-                val normalized = normalizeNdDigits(span)
-                    .replace(",", "")
+                // Round 60 Area A F5: grouping
+                // separators drop only in the
+                // well-formed positions (between
+                // digits); a malformed grouping
+                // keeps its separators so the
+                // double judge below refuses it
+                // instead of inventing a value.
+                val ndNormalized = normalizeNdDigits(span)
+                val normalized =
+                    stripGroupingSeparatorsOrNull(
+                        ndNormalized
+                    ) ?: ndNormalized.replace(
+                        Regex(
+                            "(?<=[0-9])[, '\u2019" +
+                                "\u00A0\u202F_\uFF0C]" +
+                                "(?=[0-9])"
+                        ),
+                        ""
+                    )
                 normalized.toLongOrNull() == null &&
                     normalized.toDoubleOrNull()
                         ?.let {

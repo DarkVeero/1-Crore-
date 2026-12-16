@@ -469,9 +469,14 @@ fun SetupScreen(
                             // max) with no warning. Keep
                             // enough digits for the over-max
                             // warning to show and block Start.
+                            // Round 60 Area A F4:
+                            // sign/decimal paste
+                            // refuses whole (no
+                            // touched / years side
+                            // effects).
                             val filtered = GroupLogic
-                                .normalizeDigitInput(raw)
-                                .filter { it.isDigit() }.take(12)
+                                .integerInputOrNull(raw, 12)
+                                ?: return@OutlinedTextField
                             dailyTouched = true
                             dailyInput = filtered
                             yearsEditInvalid = false

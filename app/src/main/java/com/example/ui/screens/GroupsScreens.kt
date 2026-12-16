@@ -2158,12 +2158,13 @@ fun GroupDetailScreen(
                             }
                             // Round 17 P3-9: Arabic/Urdu digits
                             // normalize to ASCII on entry.
-                            val normalized =
-                                GroupLogic.normalizeDigitInput(input)
-                            if (normalized.all { it.isDigit() } &&
-                                normalized.length <= 7
-                            ) {
-                                mainCustomAmountText = normalized
+                            // Round 60 Area A F4:
+                            // shared integer judge.
+                            GroupLogic.integerInputOrNull(
+                                input, 7,
+                                refuseOverMax = true
+                            )?.let {
+                                mainCustomAmountText = it
                             }
                         },
                         label = { Text("Amount") },
@@ -2786,12 +2787,12 @@ private fun TargetPeriodForm(
                 ) {
                     return@OutlinedTextField
                 }
-                val normalized = GroupLogic.normalizeDigitInput(input)
-                if (normalized.all { it.isDigit() } &&
-                    normalized.length <= 9
-                ) {
-                    onAmountChange(normalized)
-                }
+                // Round 60 Area A F4: shared
+                // integer judge.
+                GroupLogic.integerInputOrNull(
+                    input, 9,
+                    refuseOverMax = true
+                )?.let { onAmountChange(it) }
             },
             label = { Text(amountLabel) },
             singleLine = true,
@@ -3004,13 +3005,12 @@ fun CreateGroupDialog(
                         ) {
                             return@OutlinedTextField
                         }
-                        val normalized =
-                            GroupLogic.normalizeDigitInput(input)
-                        if (normalized.all { it.isDigit() } &&
-                            normalized.length <= 9
-                        ) {
-                            targetInput = normalized
-                        }
+                        // Round 60 Area A F4:
+                        // shared integer judge.
+                        GroupLogic.integerInputOrNull(
+                            input, 9,
+                            refuseOverMax = true
+                        )?.let { targetInput = it }
                     },
                     label = { Text("Group target") },
                     singleLine = true,

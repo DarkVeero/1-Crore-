@@ -200,12 +200,21 @@ class DriveVersionJsonUpdateSource(
                 Log.w("AppUpdate", "Version check failed: ${url.host} body over ${MAX_VERSION_JSON_BYTES} bytes")
                 return null
             }
-            if (body.isBlank() || !body.trimStart().startsWith("{")) {
+            // Round 60 Area A F8: a BOM-led
+            // version.json (editor re-save) is
+            // still version.json — strip the
+            // BOM like the backup decode does
+            // instead of reading non-JSON.
+            val bomStripped =
+                BackupCodec.stripLeadingBom(body)
+            if (bomStripped.isBlank() ||
+                !bomStripped.trimStart().startsWith("{")
+            ) {
                 Log.w("AppUpdate", "Version check failed: ${url.host} returned a non-JSON body")
                 return null
             }
 
-            val parsed = parseVersionJson(body)
+            val parsed = parseVersionJson(bomStripped)
             if (parsed == null) {
                 Log.w("AppUpdate", "Version check failed: ${url.host} body did not parse as version info")
             }
@@ -444,7 +453,13 @@ class DriveVersionJsonUpdateSource(
                 return null
             }
             return try {
-                val obj = JSONObject(jsonText)
+                // Round 60 Area A F8: BOM strip
+                // at parse too — the cached copy
+                // feeds this directly and
+                // org.json does not skip U+FEFF.
+                val obj = JSONObject(
+                    BackupCodec.stripLeadingBom(jsonText)
+                )
                 // Round 49 Area A F2: exact integral
                 // only, via the BackupCodec sibling
                 // judges. Number.toInt() truncated a

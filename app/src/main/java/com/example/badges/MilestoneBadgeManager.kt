@@ -220,7 +220,18 @@ object MilestoneBadgeManager {
             return result
         }
         if (raw.isBlank()) return result
-        raw.split(';').forEach { entry ->
+        // Round 60 Area A F6: Nd digits and
+        // fullwidth colon/semicolon parse like
+        // their ASCII twins — a stored
+        // "١:١٧٦٧…؛٢:…" rejected whole and
+        // sync overwrote the real earned
+        // stamps with now.
+        val normalized =
+            com.example.data.BackupCodec
+                .normalizeNdDigits(raw)
+                .replace('\uFF1A', ':')
+                .replace('\uFF1B', ';')
+        normalized.split(';').forEach { entry ->
             val parts = entry.split(':')
             if (parts.size == 2) {
                 // Round 59 Area A F6: padded

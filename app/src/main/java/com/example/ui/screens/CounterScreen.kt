@@ -334,8 +334,15 @@ internal fun CustomAmountDialog(
                                 MAX_NUMERIC_INPUT_RAW_CHARS
                             )
                         ) {
-                            refused = false
-                            input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9)
+                            // Round 60 Area A F4:
+                            // sign/decimal paste
+                            // refuses whole.
+                            GroupLogic.integerInputOrNull(
+                                raw, 9
+                            )?.let {
+                                refused = false
+                                input = it
+                            }
                         }
                     },
                     label = { Text("Enter Amount") },

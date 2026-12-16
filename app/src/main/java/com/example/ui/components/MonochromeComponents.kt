@@ -148,9 +148,17 @@ internal fun isPlausibleSyncMillis(
     millis: Long,
     nowMillis: Long = System.currentTimeMillis()
 ): Boolean =
+    // Round 60 Area A F1: 2100 ceiling cap —
+    // a wall near Long.MAX made a Long.MAX
+    // last-synced stamp plausible and the
+    // sync line formatted a nonsense date.
     millis >= 946_684_800_000L &&
-        millis <= saturatingAddLong(
-            nowMillis, 7L * 24L * 60L * 60L * 1000L
+        millis <= minOf(
+            saturatingAddLong(
+                nowMillis, 7L * 24L * 60L * 60L * 1000L
+            ),
+            com.example.data.BackupCodec
+                .MAX_PLAUSIBLE_MILLIS
         )
 
 fun formatSyncTime(

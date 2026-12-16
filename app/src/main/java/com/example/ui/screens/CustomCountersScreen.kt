@@ -917,8 +917,12 @@ private fun CreateOrEditCustomCounterDialog(
                                 MAX_NUMERIC_INPUT_RAW_CHARS
                             )
                         ) {
-                            targetTouched = true
-                            targetInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                            GroupLogic.integerInputOrNull(
+                                raw, 12
+                            )?.let {
+                                targetTouched = true
+                                targetInput = it
+                            }
                         }
                     },
                     label = { Text("Target Count") },
@@ -954,8 +958,13 @@ private fun CreateOrEditCustomCounterDialog(
                                     MAX_NUMERIC_INPUT_RAW_CHARS
                                 )
                             ) {
-                                countTouched = true
-                                countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                                GroupLogic
+                                    .integerInputOrNull(
+                                        raw, 12
+                                    )?.let {
+                                        countTouched = true
+                                        countInput = it
+                                    }
                             }
                         },
                         label = { Text("Current Count") },
@@ -1084,8 +1093,12 @@ private fun CustomCounterAmountDialog(
                                 MAX_NUMERIC_INPUT_RAW_CHARS
                             )
                         ) {
-                            refused = false
-                            input = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(9)
+                            GroupLogic.integerInputOrNull(
+                                raw, 9
+                            )?.let {
+                                refused = false
+                                input = it
+                            }
                         }
                     },
                     label = { Text("Enter Amount") },

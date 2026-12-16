@@ -587,9 +587,18 @@ internal fun plausibleDisplayMillis(
     millis: Long,
     nowMillis: Long = System.currentTimeMillis()
 ): Long? = millis.takeIf {
+    // Round 60 Area A F1: cap at the 2100
+    // ceiling — a wall near Long.MAX made a
+    // Long.MAX startedAt "plausible" and
+    // Instant.ofEpochMilli(millis) crashed
+    // Home, the exact crash this bound
+    // exists to prevent.
     it >= 946_684_800_000L &&
-        it <= saturatingAddLong(
-            nowMillis, 7L * 24L * 60L * 60L * 1000L
+        it <= minOf(
+            saturatingAddLong(
+                nowMillis, 7L * 24L * 60L * 60L * 1000L
+            ),
+            BackupCodec.MAX_PLAUSIBLE_MILLIS
         )
 }
 

@@ -230,6 +230,13 @@ internal fun isInvisibleNameCodePoint(cp: Int): Boolean {
  *  stay through [stripInvisibleNameChars]). */
 internal fun isSpeakableNameCodePoint(cp: Int): Boolean {
     if (cp == 0x200C || cp == 0x200D) return false
+    // Round 60 Area A F7: tatweel (U+0640)
+    // alone is not a name — it is Lm by
+    // class, so a tatweel-only name read
+    // speakable and shadowed the fallback.
+    // Embedded tatweel on a real base stays
+    // through the strip, like airaab.
+    if (cp == 0x0640) return false
     if (isInvisibleNameCodePoint(cp)) return false
     if (Character.isWhitespace(cp) ||
         Character.isSpaceChar(cp)
@@ -293,11 +300,16 @@ internal fun stripInvisibleNameChars(text: String): String {
     while (i < text.length) {
         val cp = Character.codePointAt(text, i)
         val len = Character.charCount(cp)
+        // Round 60 Area A F7: EVERY Cc
+        // control space-converts, not only
+        // the whitespace ones — the remaining
+        // Cc (BEL, BS, ESC, DEL, the C1
+        // range) stripped and JOINED the
+        // words ("Ali\u0007Rza" read
+        // "AliRza").
         if (cp == 0x2028 || cp == 0x2029 ||
-            cp == 0x0009 || cp == 0x000A ||
-            cp == 0x000B || cp == 0x000C ||
-            cp == 0x000D || cp == 0x0085 ||
-            cp in 0x001C..0x001F
+            Character.getType(cp) ==
+                Character.CONTROL.toInt()
         ) {
             // Round 58 Area A F3: Zl/Zp line /
             // paragraph separators space-convert

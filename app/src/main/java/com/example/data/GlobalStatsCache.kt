@@ -88,13 +88,23 @@ object GlobalStatsCache {
     // saturate — now/fetchedAt near Long.MAX
     // wrapped the bound negative and every real
     // stamp read future/implausible.
+    // Round 60 Area A F1: every bound here also
+    // caps at the 2100 ceiling — a wall /
+    // fetchedAt near Long.MAX saturated the
+    // skew bound to Long.MAX, so a Long.MAX
+    // fetchedAt/server stamp read plausible
+    // (and Date/Instant formatting downstream
+    // carried the poison).
     internal fun isPlausibleFetchedAt(
         millis: Long,
         nowMillis: Long = System.currentTimeMillis()
     ): Boolean =
         millis >= MIN_PLAUSIBLE_FETCHED_AT_MILLIS &&
-            millis <= saturatingAddLong(
-                nowMillis, MAX_FETCHED_AT_AHEAD_MILLIS
+            millis <= minOf(
+                saturatingAddLong(
+                    nowMillis, MAX_FETCHED_AT_AHEAD_MILLIS
+                ),
+                BackupCodec.MAX_PLAUSIBLE_MILLIS
             )
 
     /** A fetchedAt beyond the skew bound: clock-poisoned. */
@@ -102,17 +112,23 @@ object GlobalStatsCache {
         millis: Long,
         nowMillis: Long = System.currentTimeMillis()
     ): Boolean =
-        millis > saturatingAddLong(
-            nowMillis, MAX_FETCHED_AT_AHEAD_MILLIS
+        millis > minOf(
+            saturatingAddLong(
+                nowMillis, MAX_FETCHED_AT_AHEAD_MILLIS
+            ),
+            BackupCodec.MAX_PLAUSIBLE_MILLIS
         )
 
     internal fun boundedServerUpdatedAtMillis(
         rawMillis: Long,
         fetchedAtMillis: Long
     ): Long = rawMillis.takeIf {
-        it > 0L && it <= saturatingAddLong(
-            fetchedAtMillis,
-            MAX_SERVER_UPDATED_AHEAD_MILLIS
+        it > 0L && it <= minOf(
+            saturatingAddLong(
+                fetchedAtMillis,
+                MAX_SERVER_UPDATED_AHEAD_MILLIS
+            ),
+            BackupCodec.MAX_PLAUSIBLE_MILLIS
         )
     } ?: 0L
 
@@ -127,6 +143,14 @@ object GlobalStatsCache {
         val ageMillis = nowMillis - cached.fetchedAtMillis
         return ageMillis < 0L || ageMillis >= CACHE_TTL_MILLIS
     }
+
+    // Round 60 Area A F5: plain decimal /
+    // exponent shape only for the double
+    // fallback (see parseNonNegativeLong).
+    private val EXPONENT_SHAPE = Regex(
+        "[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)" +
+            "(?:[eE][+-]?[0-9]+)?"
+    )
 
     private fun parseNonNegativeLong(raw: Any?, maxValue: Long = Long.MAX_VALUE): Long? {
         val value = when (raw) {
@@ -150,8 +174,23 @@ object GlobalStatsCache {
                 // caps unchanged.
                 val cleaned = BackupCodec
                     .normalizeNdDigits(raw.trim())
-                    .replace(",", "")
-                cleaned.toLongOrNull() ?: cleaned.toDoubleOrNull()
+                // Round 60 Area A F5: grouped
+                // judge first (malformed grouping
+                // rejects; 1'000 / space / NBSP /
+                // 1_000 / fullwidth comma read
+                // like 1,000). The double fallback
+                // keeps ONLY the plain decimal /
+                // exponent shape ("1e5" guard) —
+                // Double.parseDouble also accepts
+                // the Java literal forms "100d" /
+                // "100f" and hex float
+                // "0x1.0p4", which invented a
+                // total from a corrupt doc.
+                BackupCodec.parseGroupedLongOrNull(
+                    cleaned
+                ) ?: cleaned.takeIf {
+                    EXPONENT_SHAPE.matches(it)
+                }?.toDoubleOrNull()
                     ?.takeIf { it.isFinite() && it % 1.0 == 0.0 }
                     ?.toLong()
             }
@@ -431,11 +470,22 @@ object GlobalStatsCache {
                 // "(false)" read as SENT. Internal
                 // punctuation ("n/a", "-0", "0.0")
                 // is untouched.
-                val normalized = span.lowercase()
+                // Round 60 Area A F3: Cf format
+                // controls strip ANYWHERE, not
+                // only at the edges — an internal
+                // one ("fal\u200Bse") read as SENT.
+                // Locale.ROOT lowercase: a Turkish
+                // default locale folded "DISABLED"
+                // to a dotless-i form that matched
+                // no status word.
+                val normalized = span
+                    .filter { ch ->
+                        Character.getType(ch) !=
+                            Character.FORMAT.toInt()
+                    }
+                    .lowercase(Locale.ROOT)
                     .trim { ch ->
-                        Character.getType(ch) ==
-                            Character.FORMAT.toInt() ||
-                            ch in "()[]{}<>.,;:!?\"'\u00AB\u00BB"
+                        ch in "()[]{}<>.,;:!?\"'\u00AB\u00BB"
                     }
                 // Round 58 Area A F2: "off" /
                 // "disabled" / "pending" / "none"
@@ -453,9 +503,24 @@ object GlobalStatsCache {
                 // superscript zero is not zero.
                 // Thousands separators drop like
                 // every other numeric judge.
-                val digitNormalized = BackupCodec
+                // Round 60 Area A F5: grouping
+                // separators drop only between
+                // digits — ",0" / "0," is not a
+                // zero form.
+                val ndNormalized = BackupCodec
                     .normalizeNdDigits(normalized)
-                    .replace(",", "")
+                val digitNormalized =
+                    BackupCodec
+                        .stripGroupingSeparatorsOrNull(
+                            ndNormalized
+                        ) ?: ndNormalized.replace(
+                            Regex(
+                                "(?<=[0-9])[, '\u2019" +
+                                    "\u00A0\u202F_\uFF0C]" +
+                                    "(?=[0-9])"
+                            ),
+                            ""
+                        )
                 normalized in setOf(
                     "", "false", "no", "nan",
                     "off", "disabled", "pending",
@@ -471,6 +536,18 @@ object GlobalStatsCache {
                     "disable", "unsent",
                     "not sent", "not_sent",
                     "not-sent", "null", "n/a",
+                    // Round 60 Area A F3: the
+                    // remaining not-sent status
+                    // words (snake/kebab twins
+                    // where the phrase has one).
+                    "cancelled", "canceled",
+                    "deleted", "removed",
+                    "failed", "queued", "draft",
+                    "paused", "blocked",
+                    "rejected", "archived",
+                    "never sent", "never_sent",
+                    "never-sent", "un-sent",
+                    "un_sent",
                     "inf", "+inf", "-inf",
                     "infinity", "+infinity",
                     "-infinity"

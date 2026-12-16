@@ -351,8 +351,14 @@ fun ScheduleAnnouncementDialog(
                     OutlinedTextField(
                         value = inactiveDaysInput,
                         onValueChange = { raw ->
-                            inactiveDaysInput = announcementDayCountInput(raw)
-                            validationError = null
+                            // Round 60 Area A F4:
+                            // sign/decimal paste
+                            // refuses whole.
+                            announcementDayCountInput(raw)
+                                ?.let {
+                                    inactiveDaysInput = it
+                                    validationError = null
+                                }
                         },
                         label = { Text("Inactive Days Threshold (default 3, max 365)") },
                         singleLine = true,
@@ -698,8 +704,11 @@ fun ScheduleAnnouncementDialog(
                 OutlinedTextField(
                     value = durationDaysInput,
                     onValueChange = { raw ->
-                        durationDaysInput = announcementDayCountInput(raw)
-                        validationError = null
+                        announcementDayCountInput(raw)
+                            ?.let {
+                                durationDaysInput = it
+                                validationError = null
+                            }
                     },
                     label = { Text("Duration in days (default 7, max 365)") },
                     singleLine = true,
@@ -1055,8 +1064,15 @@ internal fun isValidHttpUrl(url: String): Boolean =
  * Folded on entry, ۹۹۹ shows as 999 and meets the honest
  * max-365 error; ٧ shows as a valid 7.
  */
-internal fun announcementDayCountInput(raw: String): String =
-    normalizeUrduDigits(raw).filter { it in '0'..'9' }.take(3)
+internal fun announcementDayCountInput(
+    raw: String
+): String? =
+    // Round 60 Area A F4: the shared
+    // integer-field judge — "-30" / "1.5"
+    // refuse whole instead of landing as
+    // 30 / 15 days. Null = keep previous.
+    com.example.groups.GroupLogic
+        .integerInputOrNull(raw, 3)
 
 /**
  * Round 28 Area C (P3): the day-count fields accept three

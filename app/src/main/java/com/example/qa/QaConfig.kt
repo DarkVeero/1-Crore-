@@ -192,7 +192,14 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
         "gemini_enabled", "gemini-enabled",
         // Round 59 Area C (F11): useAi
         // names the same switch.
-        "useAi", "use_ai", "use-ai"
+        "useAi", "use_ai", "use-ai",
+        // Round 60 Area A F2: enableAI /
+        // aiEnable / ai_on / gemini name the
+        // same switch — an explicit OFF
+        // written under any of them was
+        // ignored and AI failed OPEN.
+        "enableAI", "aiEnable",
+        "ai_on", "ai-on", "gemini"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             return data[key] as? Boolean ?: false
@@ -691,7 +698,14 @@ internal fun parseConfigLanguages(
         "supported-locales",
         "languageCodes",
         "language_codes",
-        "supported_langs"
+        "supported_langs",
+        // Round 60 Area A F2: supportedLangs /
+        // available_langs / enabledLanguages /
+        // languageList read too (first present
+        // wins, unrecognised fails closed).
+        "supportedLangs", "available_langs",
+        "enabledLanguages", "enabled_languages",
+        "languageList", "language_list"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             raw = data[key]
@@ -709,12 +723,21 @@ internal fun parseConfigLanguages(
     // class. Hyphen stays OUT ("roman-urdu" is
     // one language); "English (US)" still reads
     // en (the region piece judges null).
+    // Round 60 Area A F2: ^ $ % ! ? ' " ( )
+    // [ ] { } < > ` and ZWJ / BOM /
+    // soft-hyphen separate too — "ur^en"
+    // read as one entry whose first token
+    // was ur, silently dropping en.
+    // "English (US)" still reads en (the
+    // region piece judges null).
     val separator = Regex(
         "[,;|/\\\\\\s\\u060C\\u061B:+_&." +
             "\\u00A0\\u202F\\u3000" +
             "\\uFF0C\\uFF1B\\u3001" +
             "\\u2022\\u00B7~=#@*" +
-            "\\u200B\\u200C]+"
+            "\\u200B\\u200C" +
+            "^\\$%!?'\"()\\[\\]{}<>`" +
+            "\\u200D\\uFEFF\\u00AD]+"
     )
     val entries: List<*> = when (raw) {
         is List<*> -> raw
@@ -923,7 +946,15 @@ internal fun containsSpeakableLetterOrDigit(
     var i = 0
     while (i < text.length) {
         val cp = Character.codePointAt(text, i)
-        if (Character.isLetterOrDigit(cp)) return true
+        // Round 60 Area A F7: tatweel
+        // (U+0640, a letter by class) alone
+        // is not speakable — a tatweel-only
+        // pill label shadowed the default.
+        if (cp != 0x0640 &&
+            Character.isLetterOrDigit(cp)
+        ) {
+            return true
+        }
         i += Character.charCount(cp)
     }
     return false

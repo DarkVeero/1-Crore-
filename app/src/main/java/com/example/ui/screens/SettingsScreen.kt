@@ -2563,11 +2563,22 @@ internal fun normalizeYearsInput(raw: String): String {
     ) {
         val codePoint = Character.codePointAt(raw, index)
         index += Character.charCount(codePoint)
+        // Round 60 Area A F8: fullwidth dot
+        // (U+FF0E), Arabic comma (U+060C)
+        // and middle dot (U+00B7) are decimal
+        // separators like ',' / U+066B —
+        // "1\uFF0E5" dropped the dot and read
+        // 15 years. Fullwidth comma (the
+        // comma twin) folds too.
         if (Character.getType(codePoint) ==
             Character.DECIMAL_DIGIT_NUMBER.toInt() ||
             codePoint == '.'.code ||
             codePoint == ','.code ||
-            codePoint == 0x066B
+            codePoint == 0x066B ||
+            codePoint == 0xFF0E ||
+            codePoint == 0x060C ||
+            codePoint == 0x00B7 ||
+            codePoint == 0xFF0C
         ) {
             survivors.appendCodePoint(codePoint)
             survivorCount++
@@ -2576,7 +2587,14 @@ internal fun normalizeYearsInput(raw: String): String {
     return GroupLogic.normalizeDigitInput(
         survivors.toString()
     ).map { ch ->
-        if (ch == ',' || ch == '\u066B') '.' else ch
+        if (ch == ',' || ch == '\u066B' ||
+            ch == '\uFF0E' || ch == '\u060C' ||
+            ch == '\u00B7' || ch == '\uFF0C'
+        ) {
+            '.'
+        } else {
+            ch
+        }
     }.joinToString("")
 }
 
@@ -2850,7 +2868,12 @@ private fun EditPlanDialog(
                         // 10000000 (the max) with no warning. Keep
                         // enough digits for the over-max warning
                         // above to show and block Save instead.
-                        val filtered = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                        // Round 60 Area A F4:
+                        // sign/decimal paste refuses
+                        // whole.
+                        val filtered = GroupLogic
+                            .integerInputOrNull(raw, 12)
+                            ?: return@OutlinedTextField
                         dailyInput = filtered
                         // P2-2: daily drives again — a
                         // standing invalid years edit no

@@ -564,9 +564,12 @@ private fun EditDayCountDialog(
                                 MAX_NUMERIC_INPUT_RAW_CHARS
                             )
                         ) {
-                            saveRefused = false
-                            input = GroupLogic.normalizeDigitInput(raw)
-                                .filter { it.isDigit() }.take(12)
+                            GroupLogic.integerInputOrNull(
+                                raw, 12
+                            )?.let {
+                                saveRefused = false
+                                input = it
+                            }
                         }
                     },
                     label = { Text("Durood Count") },
@@ -730,8 +733,12 @@ private fun AddPastDateDialog(
                                 MAX_NUMERIC_INPUT_RAW_CHARS
                             )
                         ) {
-                            countTouched = true
-                            countInput = GroupLogic.normalizeDigitInput(raw).filter { it.isDigit() }.take(12)
+                            GroupLogic.integerInputOrNull(
+                                raw, 12
+                            )?.let {
+                                countTouched = true
+                                countInput = it
+                            }
                         }
                     },
                     isError = showCountError,

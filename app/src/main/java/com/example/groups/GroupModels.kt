@@ -702,6 +702,57 @@ object GroupLogic {
     fun parseDigitInput(raw: String): Long? =
         normalizeDigitInput(raw).trim().toLongOrNull()
 
+    /**
+     * Round 60 Area A F4: ONE integer-field
+     * input judge for every amount / target /
+     * count field. The fields filtered digits
+     * out of the raw paste, so "-100" landed
+     * as 100 and "1.5" as 15 — an invented
+     * amount the user never typed. Now a sign
+     * (ASCII or unicode minus), a decimal
+     * separator (dot / Arabic decimal /
+     * fullwidth dot / middle dot), an
+     * exponent or any letter refuses the edit
+     * WHOLE (null — the caller keeps the
+     * previous value and its touched/error
+     * state). Digits (any Nd, folded) and
+     * well-formed grouping separators
+     * (comma / apostrophe / space / NBSP /
+     * underscore / fullwidth comma, singly
+     * between digits) read as the plain
+     * digits; blank clears. [maxDigits] caps
+     * the digit count exactly as the old
+     * take() did. Pure for tests.
+     */
+    fun integerInputOrNull(
+        raw: String,
+        maxDigits: Int,
+        refuseOverMax: Boolean = false
+    ): String? {
+        val normalized = normalizeDigitInput(raw)
+            .trim()
+        if (normalized.isEmpty()) return ""
+        // Grouping judge with NO sign allowed:
+        // stripGroupingSeparatorsOrNull keeps a
+        // leading sign, so refuse it first.
+        if (normalized[0] == '+' ||
+            normalized[0] == '-' ||
+            normalized[0] == '\u2212' ||
+            normalized[0] == '\uFF0D'
+        ) {
+            return null
+        }
+        val digits = com.example.data.BackupCodec
+            .stripGroupingSeparatorsOrNull(normalized)
+            ?: return null
+        if (refuseOverMax &&
+            digits.length > maxDigits
+        ) {
+            return null
+        }
+        return digits.take(maxDigits)
+    }
+
     // Round 42 Area B N1: the pasted share message /
     // link / bare code is a few hundred chars. A mega
     // paste is rejected on length before trim and the

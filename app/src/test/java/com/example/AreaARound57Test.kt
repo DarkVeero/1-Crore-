@@ -540,33 +540,49 @@ class AreaARound57Test {
 
     // F7: plausible bounds saturate at Long.MAX
     // instead of wrapping negative.
+    // Round 60 Area A F1: every bound ALSO
+    // caps at the 2100 ceiling — a MAX wall
+    // no longer makes a MAX stamp plausible
+    // on ANY judge (backup / display / sync /
+    // global fetched+server included).
     @Test
     fun plausibleBoundsSaturate() {
         val nearMax = Long.MAX_VALUE - 10L
         val stamp = Long.MAX_VALUE - 5L
-        assertTrue(
+        val ceiling = 4_102_444_800_000L
+        assertFalse(
             GlobalStatsCache.isPlausibleFetchedAt(
                 stamp, nearMax
             )
         )
-        assertFalse(
+        assertTrue(
             GlobalStatsCache.isFutureFetchedAt(
                 stamp, nearMax
             )
         )
         assertEquals(
-            stamp,
+            0L,
             GlobalStatsCache
                 .boundedServerUpdatedAtMillis(
                     stamp, nearMax
                 )
         )
         assertEquals(
-            Long.MAX_VALUE,
+            ceiling,
             BackupCodec.maxAllowedMillis(nearMax)
         )
-        assertTrue(
+        assertFalse(
             BackupCodec.isAllowedMillis(stamp, nearMax)
+        )
+        // Ceiling itself still plausible /
+        // allowed under a MAX wall.
+        assertTrue(
+            GlobalStatsCache.isPlausibleFetchedAt(
+                ceiling, nearMax
+            )
+        )
+        assertTrue(
+            BackupCodec.isAllowedMillis(ceiling, nearMax)
         )
         // Round 59 Area A F6: the heal family
         // caps at the 2100 ceiling — a MAX wall
@@ -577,9 +593,14 @@ class AreaARound57Test {
             healedBoundedMillis(Long.MAX_VALUE, nearMax)
         )
         assertEquals(
-            stamp, plausibleDisplayMillis(stamp, nearMax)
+            null, plausibleDisplayMillis(stamp, nearMax)
         )
-        assertTrue(isPlausibleSyncMillis(stamp, nearMax))
+        assertFalse(isPlausibleSyncMillis(stamp, nearMax))
+        assertEquals(
+            ceiling,
+            plausibleDisplayMillis(ceiling, nearMax)
+        )
+        assertTrue(isPlausibleSyncMillis(ceiling, nearMax))
         assertEquals(
             4_102_444_800_000L,
             DuroodRepository.boundedCloudMillis(

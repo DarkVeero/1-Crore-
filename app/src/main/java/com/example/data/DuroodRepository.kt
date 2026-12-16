@@ -9399,9 +9399,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // superscripts still reject.
             is String -> BackupCodec.boundedTrimmedSpan(raw, 32)
                 ?.let {
-                    BackupCodec.normalizeNdDigits(it)
-                        .replace(",", "")
-                        .toLongOrNull()
+                    // Round 60 Area A F5: grouped
+                    // judge — malformed grouping
+                    // rejects instead of inventing
+                    // a salvaged count; legit
+                    // separators read like 1,000.
+                    BackupCodec.parseGroupedLongOrNull(
+                        BackupCodec.normalizeNdDigits(it)
+                    )
                 }
             else -> null
         }
