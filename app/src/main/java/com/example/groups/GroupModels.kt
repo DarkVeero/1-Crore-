@@ -1067,14 +1067,38 @@ object GroupLogic {
     // seven alphanumerics, and a non-join
     // segment ("example.com/about;param/
     // FAKE12") is no route at all.
-    private val INVITE_JOIN_SEGMENT =
+    // Round 54 Area B F4: the code param
+    // also rides the join segment's matrix
+    // tail itself — "join%3bcode=FAKE12",
+    // "join;code%3dFAKE12", "join%3bcode
+    // %3dFAKE12" — and the query equals
+    // rides encoded too ("join?code%3d
+    // FAKE12", "join;param?code%3dFAKE12"):
+    // the matrix tail swallowed the whole
+    // code param and the literal "=" never
+    // matched its %3d form, so the fake
+    // rode whole. The join letters split
+    // out as a base so the matrix route
+    // below can take the ; / %3b itself
+    // instead of the tail swallowing it,
+    // and one shared code-param-equals
+    // takes "=" or %3d everywhere a code
+    // param rides. A non-code value still
+    // stays ("join;code=about", a seven-
+    // alphanumeric FAKE123, a fullwidth
+    // token on an encoded route).
+    private val INVITE_JOIN_BASE =
         """(?:j|%6a|%4a)(?:o|%6f|%4f)""" +
-            """(?:i|%69|%49)(?:n|%6e|%4e)""" +
+            """(?:i|%69|%49)(?:n|%6e|%4e)"""
+
+    private val INVITE_JOIN_SEGMENT =
+        INVITE_JOIN_BASE +
             """(?:(?:;|%3b)[^/\s?#\\]*)?"""
 
     private val INVITE_CODE_PARAM =
         """(?:c|%63|%43)(?:o|%6f|%4f)""" +
-            """(?:d|%64|%44)(?:e|%65|%45)"""
+            """(?:d|%64|%44)(?:e|%65|%45)""" +
+            """(?:=|%3d)"""
 
     // Round 51 Area B F1: a dot segment also
     // rides percent-encoded — WHATWG URL
@@ -1129,16 +1153,38 @@ object GroupLogic {
     private val INVITE_QUERY_MARK =
         """(?:[?#]|%3f|%23)"""
 
+    // Round 54 Area B F4: an EMPTY segment
+    // carrying only a matrix param rides
+    // the route too — "join/;param/FAKE12",
+    // "join/%3bparam/FAKE12" — the segment
+    // is no dot segment, so the slash-dot
+    // run refused it and the fake rode
+    // whole; matrix-stripping servers drop
+    // the empty segment and land on the
+    // working fake. It rides wherever a
+    // dot segment rides (before join,
+    // between join and code, before the
+    // query mark) under the same guards:
+    // "join/;param/about" and a FAKE123
+    // tail are no code shape and stay.
+    private val INVITE_EMPTY_SEGMENT =
+        """(?:;|%3b)[^/\s?#\\]*"""
+
+    private val INVITE_ROUTE_SEGMENT =
+        """(?:""" + INVITE_DOT_SEGMENT +
+            """|""" + INVITE_EMPTY_SEGMENT +
+            """)"""
+
     private val INVITE_SLASH_DOT =
         INVITE_ROUTE_SEP + """+(?:""" +
-            INVITE_DOT_SEGMENT +
+            INVITE_ROUTE_SEGMENT +
             INVITE_ROUTE_SEP + """+)*"""
 
     private val INVITE_QUERY_SLASH =
         """(?:""" + INVITE_ROUTE_SEP +
-            """+(?:""" + INVITE_DOT_SEGMENT +
+            """+(?:""" + INVITE_ROUTE_SEGMENT +
             INVITE_ROUTE_SEP + """+)*(?:""" +
-            INVITE_DOT_SEGMENT +
+            INVITE_ROUTE_SEGMENT +
             """|\.*)?)?"""
 
     private val INVITE_JOIN_LABEL_PREFIX =
@@ -1155,7 +1201,19 @@ object GroupLogic {
             INVITE_QUERY_SLASH +
             INVITE_QUERY_MARK +
             """(?:\S*?[&;])?""" + INVITE_CODE_PARAM +
-            """=""" + INVITE_URL_CODE_TOKEN +
+            INVITE_URL_CODE_TOKEN +
+            """(?:\S*)?"""
+
+    // Round 54 Area B F4: the matrix code
+    // route — join, a ; / %3b matrix mark,
+    // then the code param itself (other
+    // matrix params may ride before it),
+    // no slash or query mark between.
+    private val INVITE_URL_ROUTE_MATRIX =
+        INVITE_SLASH_DOT + INVITE_JOIN_BASE +
+            """(?:;|%3b)(?:[^/\s?#\\]*?[&;])?""" +
+            INVITE_CODE_PARAM +
+            INVITE_URL_CODE_TOKEN +
             """(?:\S*)?"""
 
     // Round 52 Area B F2: the bare join route
@@ -1172,15 +1230,21 @@ object GroupLogic {
     // and a glued word ("joinery%2fFAKE12",
     // "ajoin%2fFAKE12") is no route.
     private val INVITE_BARE_JOIN_ROUTE =
-        """(?<![a-z0-9])""" + INVITE_JOIN_SEGMENT +
+        """(?<![a-z0-9])""" + INVITE_JOIN_BASE +
+            """(?:(?:;|%3b)[^/\s?#\\]*)?""" +
             """(?:""" + INVITE_SLASH_DOT +
             INVITE_UPPER_URL_CODE_TOKEN +
             """(?:\S*)?""" +
             """|""" + INVITE_QUERY_SLASH +
             INVITE_QUERY_MARK +
             """(?:\S*?[&;])?""" + INVITE_CODE_PARAM +
-            """=""" + INVITE_URL_CODE_TOKEN +
-            """(?:\S*)?)"""
+            INVITE_URL_CODE_TOKEN +
+            """(?:\S*)?)""" +
+            """|(?<![a-z0-9])""" + INVITE_JOIN_BASE +
+            """(?:;|%3b)(?:[^/\s?#\\]*?[&;])?""" +
+            INVITE_CODE_PARAM +
+            INVITE_URL_CODE_TOKEN +
+            """(?:\S*)?"""
 
     // Round 50 Area B F2: a bare host takes a
     // trailing dot ("evil.com./join/FAKE12")
@@ -1200,6 +1264,7 @@ object GroupLogic {
             """(?:""" +
             INVITE_URL_ROUTE_PATH +
             """|""" + INVITE_URL_ROUTE_QUERY +
+            """|""" + INVITE_URL_ROUTE_MATRIX +
             """|(?<=onecrore://)""" +
             INVITE_JOIN_SEGMENT + INVITE_SLASH_DOT +
             INVITE_URL_CODE_TOKEN + """(?:\S*)?""" +
@@ -1207,7 +1272,13 @@ object GroupLogic {
             INVITE_JOIN_SEGMENT + INVITE_QUERY_SLASH +
             INVITE_QUERY_MARK +
             """(?:\S*?[&;])?""" + INVITE_CODE_PARAM +
-            """=""" + INVITE_URL_CODE_TOKEN +
+            INVITE_URL_CODE_TOKEN +
+            """(?:\S*)?""" +
+            """|(?<=onecrore://)""" +
+            INVITE_JOIN_BASE +
+            """(?:;|%3b)(?:[^/\s?#\\]*?[&;])?""" +
+            INVITE_CODE_PARAM +
+            INVITE_URL_CODE_TOKEN +
             """(?:\S*)?)""" +
             """|""" + INVITE_JOIN_LABEL_PREFIX +
             """\S+\.[a-z]{2,}\.?(?::\d+)?""" +
@@ -1215,7 +1286,9 @@ object GroupLogic {
             """\S*?)?""" +
             """(?:""" +
             INVITE_URL_ROUTE_PATH +
-            """|""" + INVITE_URL_ROUTE_QUERY + """)""" +
+            """|""" + INVITE_URL_ROUTE_QUERY +
+            """|""" + INVITE_URL_ROUTE_MATRIX +
+            """)""" +
             """|""" + INVITE_BARE_JOIN_ROUTE
     )
 
@@ -1376,14 +1449,10 @@ object GroupLogic {
     // and the English code branches refuse
     // a -e- qualifier so they cannot eat
     // it first), so the real fake after it
-    // strips too. The qualifier separator
-    // is a hyphen chain or spaces, never a
-    // colon — "Code: e-abcde" stays the
-    // split-token form it always was — and
-    // a qualifier word is a listed noun or
-    // a lowercase word of 5+, so an
-    // uppercase split token ("E-FAKE1")
-    // is never mistaken for a qualifier.
+    // strips too. (Round 54 F1 widened
+    // the separator/word forms below; an
+    // uppercase split token "E-FAKE1" is
+    // still never a qualifier.)
     // All of it under the SAME guard as
     // before: no code token, a space-only
     // lowercase token, a glued longer word
@@ -1393,14 +1462,66 @@ object GroupLogic {
     // phrase below and by the English code
     // branches' refusal lookahead, so both
     // judge the qualifier whole the same way.
+    // Round 54 Area B F1: the tail knew
+    // only a listed noun or a lowercase
+    // word of 5+ between single [-_./|]
+    // separators, so a short qualifier
+    // (kod-e-noor / -nabi / -ali, code-e-
+    // deen), a titlecase one (kod-e-Madina,
+    // invite-kod-e-Noor, kod-e-Islam), a
+    // second short tail (kod-e-dawat-e-
+    // noor), a digit tail (kod-e-dawat2)
+    // and a separator RUN (kod--e--dawat,
+    // kod-e--dawat, kod__e__dawat, kod–e–
+    // dawat, kod:e:dawat) all survived or
+    // had the qualifier eaten as the token
+    // with the real fake left standing —
+    // and a legit "kod-e-Islam circle" was
+    // stripped to "circle" the same way.
+    // ROOT: the qualifier is ANY word form
+    // (lowercase or titlecase, any length
+    // from two, an optional digit tail, or
+    // a listed noun in any case) between
+    // separator RUNS of any punctuation,
+    // judged whole as the label phrase
+    // before the token; a legit qualifier
+    // name with no code token after it
+    // stays byte-identical. An uppercase /
+    // digit split token ("Code: E-FAKE1")
+    // is still no word form and strips as
+    // the token it always was.
     private val INVITE_E_QUALIFIER_TAIL =
-        """(?:\s*[-_./|]\s*|\s+)e""" +
-            """(?:\s*[-_./|]\s*|\s+)""" +
-            """(?:dawat|group|join|invite""" +
-            """|halqa|durood|kod|code|pin""" +
-            """|(?-i:[a-z]{5,}))""" +
+        """(?:\s*[^\s\p{L}\p{N}]+\s*|\s+)e""" +
+            """(?:\s*[^\s\p{L}\p{N}]+\s*|\s+)""" +
+            """(?:(?-i:[a-z]{2,}[0-9]*""" +
+            """|[A-Z][a-z]+[0-9]*)""" +
+            """|dawat|group|join|invite""" +
+            """|halqa|durood|kod|code|pin)""" +
             """(?![\p{L}\p{N}])"""
 
+    // Round 54 Area B F2/F3: code-first
+    // qualifier phrases (Code/Kod group,
+    // Code dawat, Kod for group, Code /
+    // Invite code of group, PIN/OTP group),
+    // Arabic كود/رمز المجموعة, كود الجروب,
+    // شفرة الانضمام, الشفرة, كلمة السر,
+    // رمز المرور, رابط الدعوة/الانضمام,
+    // معرف/رقم المجموعة, رمز الدخول
+    // للمجموعة, Urdu/Persian انوائٹ/جوائن/
+    // دعوت لنک, پاس ورڈ, گروپ آئی ڈی,
+    // کد گروه/عضویت, رمز عبور, کد ورود,
+    // شناسه گروه, and Access/Entry/Secret
+    // key, Invite/Join/Group/Access token,
+    // Password/Group password/Passphrase/
+    // Pass phrase, Invite/Join/Group link,
+    // Invite/Joining ID, katılım/grup kodu,
+    // kode undangan, kod kumpulan all rode
+    // the share name whole. They join the
+    // same table in folded spellings under
+    // the SAME guard as every label before
+    // them: no code token, a space-only
+    // lowercase token, a glued longer word
+    // and a "?label=" param all stay.
     private val INVITE_FOLDED_CODE_LABEL =
         """(?:(?:(?:invite|join|group|dawat)""" +
             """(?:[^\p{L}\p{N}]*""" +
@@ -1409,16 +1530,29 @@ object GroupLogic {
             INVITE_E_QUALIFIER_TAIL +
             """(?:""" + INVITE_E_QUALIFIER_TAIL +
             """)*""" +
-            """|(?:invite[^\p{L}\p{N}]+)?code""" +
-            """[^\p{L}\p{N}]+for""" +
-            """[^\p{L}\p{N}]+(?:joining|group)""" +
-            """|davet[^\p{L}\p{N}]+kodu""" +
-            """|kod[^\p{L}\p{N}]+jemputan""" +
-            """|group[^\p{L}\p{N}]+id""" +
+            """|(?:invite[^\p{L}\p{N}]+)?(?:code|kod)""" +
+            """[^\p{L}\p{N}]+(?:for|of)""" +
+            """[^\p{L}\p{N}]+(?:the[^\p{L}\p{N}]+)?""" +
+            """(?:joining|group|dawat)""" +
+            """|(?:codes?|kod|pin|otp)""" +
+            """[^\p{L}\p{N}]+(?:group|dawat)""" +
             """(?:[^\p{L}\p{N}]+code)?""" +
-            """|(?:invite|join)""" +
-            """[^\p{L}\p{N}]+key""" +
+            """|(?:davet|grup""" +
+            """|kat(?:ı|i)l(?:ı|i)m)""" +
+            """[^\p{L}\p{N}]+kodu""" +
+            """|kod[^\p{L}\p{N}]+(?:jemputan|kumpulan)""" +
+            """|kode[^\p{L}\p{N}]+undangan""" +
+            """|(?:group|invite|joining|join)""" +
+            """[^\p{L}\p{N}]+id(?:[^\p{L}\p{N}]+code)?""" +
+            """|(?:invite|join|group|access""" +
+            """|entry|secret)[^\p{L}\p{N}]+key""" +
             """(?:[^\p{L}\p{N}]+code)?""" +
+            """|(?:invite|join|group|access)""" +
+            """[^\p{L}\p{N}]+token(?:[^\p{L}\p{N}]+code)?""" +
+            """|(?:invite|join|group)""" +
+            """[^\p{L}\p{N}]+link(?:[^\p{L}\p{N}]+code)?""" +
+            """|(?:group[^\p{L}\p{N}]+)?password""" +
+            """|pass[^\p{L}\p{N}]*phrase""" +
             """|joining[^\p{L}\p{N}]+code""" +
             """|(?:invite|join|group|dawat""" +
             """|دعوت|انوائٹ|جوائن)""" +
@@ -1437,14 +1571,26 @@ object GroupLogic {
             """[^\p{L}\p{N}]+(?:دعوت|شمولیت)""" +
             """|(?:ال)?کود[^\p{L}\p{N}]+""" +
             """(?:دعوت|شمولیت|الدعوہ""" +
-            """|الانضمام|الدخول)""" +
+            """|الانضمام|الدخول""" +
+            """|المجموعہ|الجروب)""" +
             """|دعوہ[^\p{L}\p{N}]*کود""" +
             """|(?:ال)?رمز[^\p{L}\p{N}]+""" +
-            """(?:الدعوہ|الانضمام|الدخول""" +
-            """|دعوت)""" +
+            """(?:الدعوہ|الانضمام|دعوت""" +
+            """|المجموعہ|المرور|عبور""" +
+            """|الدخول(?:[^\p{L}\p{N}]+للمجموعہ)?)""" +
+            """|الشفرہ""" +
             """|(?:ال)?شفرہ[^\p{L}\p{N}]+""" +
-            """(?:الدعوہ|دعوہ)""" +
-            """|کد[^\p{L}\p{N}]*دعوت""" +
+            """(?:الدعوہ|دعوہ|الانضمام)""" +
+            """|کلمہ[^\p{L}\p{N}]+السر""" +
+            """|رابط[^\p{L}\p{N}]+(?:الدعوہ|الانضمام)""" +
+            """|(?:معرف|رقم)[^\p{L}\p{N}]+المجموعہ""" +
+            """|(?:دعوت|انوائٹ|جوائن)""" +
+            """[^\p{L}\p{N}]+لنک""" +
+            """|پاس[^\p{L}\p{N}]*ورد""" +
+            """|گروپ[^\p{L}\p{N}]+ائی[^\p{L}\p{N}]*دی""" +
+            """|شناسہ[^\p{L}\p{N}]+گروہ""" +
+            """|کد[^\p{L}\p{N}]*(?:دعوت|گروہ""" +
+            """|عضویت|ورود)""" +
             """|والکود|والرمز|الکود|الرمز""" +
             """|کود|kod|رمز|کد|codes?""" +
             """|pass[^\p{L}\p{N}]*code""" +
@@ -1510,11 +1656,29 @@ object GroupLogic {
             // ("ڪوڊ آهي FAKE12", folded
             // کود اہی) — same bridge guard as
             // ہے / hai / نمبر before them.
-            """(?:(?:یہ[^\p{L}\p{N}]+)?ہے|है""" +
+            // Round 54 Area B F3 bridges:
+            // Kod hai ye, Kod/Code is this,
+            // Kod no, کوڈ یہ رہا, कोड ये है,
+            // ਕੋਡ ਇਹ ਹੈ, কোড এটি — the
+            // two-word bridges ride before
+            // their one-word heads (hai / is /
+            // یہ / ये) so the head alone
+            // cannot eat the second word as
+            // part of the token. Same guard:
+            // a bridge with no code token
+            // after it stays.
+            """(?:یہ[^\p{L}\p{N}]+(?:رہا|ہے)|ہے""" +
+            """|ये[^\p{L}\p{N}]+(?:है|रहा)|है""" +
+            """|ਇਹ[^\p{L}\p{N}]+ਹੈ|এটি""" +
             """|(?:ye|yeh)(?![a-z0-9])""" +
             """[^\p{L}\p{N}]+(?:hai|raha)""" +
             """(?![a-z0-9])""" +
-            """|(?:is|hai|ialah)(?![a-z0-9])""" +
+            """|hai(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """(?:ye|yeh)(?![a-z0-9])""" +
+            """|is(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """this(?![a-z0-9])""" +
+            """|(?:is|hai|ialah|no)""" +
+            """(?![a-z0-9])""" +
             """|دی|اہی""" +
             """|(?:نمبر|नंबर|ਨੰਬਰ|নম্বর""" +
             """|number(?![a-z0-9]))""" +
