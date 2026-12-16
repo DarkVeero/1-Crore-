@@ -27,6 +27,8 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.example.BuildConfig
 import com.example.R
+import com.example.announcements.singleLineDisplayText
+import com.example.announcements.stripUrlFormatControls
 import com.example.capErrorDetailTextOrNull
 import com.example.data.BackupCodec
 import kotlinx.coroutines.CancellationException
@@ -314,7 +316,14 @@ class DriveVersionJsonUpdateSource(
             ) {
                 return null
             }
-            return raw.trim().takeIf { it.isNotEmpty() }
+            // Round 52 Area A (P4): a legacy cached
+            // name saved before the parse strip
+            // must not re-spoof the share/dialog
+            // title on read-back — same strip +
+            // single-line route as parse.
+            return singleLineDisplayText(
+                stripUrlFormatControls(raw.trim())
+            ).takeIf { it.isNotEmpty() }
         }
 
         /** Truncate to [maxChars] with an ellipsis,
@@ -411,8 +420,27 @@ class DriveVersionJsonUpdateSource(
                 ) ?: -1
                 // Round 35 Area A F1: capped display
                 // fields (see MAX_VERSION_NAME_CHARS).
+                // Round 52 Area A (P4): both fields
+                // were capped for LENGTH only — a
+                // bidi/format control in versionName
+                // ("150\u202Egnittes") spoofed the
+                // update dialog title and TalkBack,
+                // and an RLO in the changelog
+                // reordered its lines. Both now parse
+                // through the ONE stripUrlFormatControls
+                // every other cloud display string
+                // uses. versionName is a one-line
+                // label, so ISO controls/separators
+                // also collapse to spaces; the
+                // changelog keeps its legit newlines
+                // (the strip removes only Cf/format).
                 val versionName = capUpdateText(
-                    obj.optString("versionName", "").trim(),
+                    singleLineDisplayText(
+                        stripUrlFormatControls(
+                            obj.optString("versionName", "")
+                                .trim()
+                        )
+                    ),
                     MAX_VERSION_NAME_CHARS
                 )
                 val downloadUrl = (
@@ -425,7 +453,9 @@ class DriveVersionJsonUpdateSource(
                     }
                 ).trim()
                 val changelog = capUpdateText(
-                    obj.optString("changelog", "").trim(),
+                    stripUrlFormatControls(
+                        obj.optString("changelog", "").trim()
+                    ).trim(),
                     MAX_CHANGELOG_CHARS
                 )
                 val isForced = obj.optBoolean("isForced", false) ||

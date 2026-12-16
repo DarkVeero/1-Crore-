@@ -1707,6 +1707,68 @@ internal fun stripUrlFormatControls(text: String): String {
     return out.toString()
 }
 
+/**
+ * Round 52 Area A (P4): single-line twin of the
+ * strip above. ISO controls (Cc: newline, tab,
+ * BEL, NEL, DEL...) and the Unicode line/paragraph
+ * separators are not Cf, so they survived
+ * stripUrlFormatControls into one-line labels
+ * (config pill/share text, update version name,
+ * announcement title/button): the pill truncated
+ * visually at maxLines=1 while TalkBack spoke the
+ * whole multi-line value. Each control/separator
+ * becomes a space — never a bare strip, so
+ * "Visit\nNow" reads "Visit Now", not
+ * "VisitNow" — space runs collapse and the ends
+ * trim. Text with no control/separator is
+ * returned byte-identical (legit spacing kept).
+ * Multiline surfaces (changelog, announcement
+ * body, config instructions) never call this.
+ */
+internal fun singleLineDisplayText(text: String): String {
+    var needsClean = false
+    var i = 0
+    while (i < text.length) {
+        val cp = Character.codePointAt(text, i)
+        val type = Character.getType(cp)
+        if (type == Character.CONTROL.toInt() ||
+            type == Character.LINE_SEPARATOR.toInt() ||
+            type == Character.PARAGRAPH_SEPARATOR.toInt()
+        ) {
+            needsClean = true
+            break
+        }
+        i += Character.charCount(cp)
+    }
+    if (!needsClean) return text
+    val out = StringBuilder(text.length)
+    i = 0
+    var lastWasSpace = true
+    while (i < text.length) {
+        val cp = Character.codePointAt(text, i)
+        val len = Character.charCount(cp)
+        val type = Character.getType(cp)
+        if (type == Character.CONTROL.toInt() ||
+            type == Character.LINE_SEPARATOR.toInt() ||
+            type == Character.PARAGRAPH_SEPARATOR.toInt() ||
+            cp == ' '.code
+        ) {
+            if (!lastWasSpace) {
+                out.append(' ')
+                lastWasSpace = true
+            }
+        } else {
+            out.append(text, i, i + len)
+            lastWasSpace = false
+        }
+        i += len
+    }
+    if (out.isNotEmpty() && out.last() == ' ') {
+        out.deleteCharAt(out.length - 1)
+    }
+    return out.toString()
+}
+
 /** The encoded form to actually open/load, or null
  * when [url] is not a valid https link. */
 internal fun httpsUrlForOpening(url: String): String? =
@@ -3366,18 +3428,33 @@ object AnnouncementParser {
         // Round 16 Area C (P3-5): first NON-BLANK / first VALID
         // alias wins — a blank or invalid primary field used
         // to shadow the real alias beside it.
-        val title = firstNonBlankString(
-            data["title"], data["heading"],
-            data["headline"], data["name"],
-            data["subject"]
-        )
-            .orEmpty()
-            .truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
-        val body = firstNonBlankString(
-            data["body"], data["message"],
-            data["description"], data["text"],
-            data["content"], data["details"]
-        ).orEmpty()
+        // Round 52 Area A (P4): title/body/button
+        // were the cloud display strings still
+        // bypassing the format/bidi strip — an RLO
+        // in a cloud announcement spoofed the
+        // dialog/notification title and TalkBack.
+        // Same ONE strip as config/update text;
+        // title/button are single-line labels, body
+        // keeps its legit newlines (strip is Cf).
+        // A controls-only title/body now reads
+        // empty and the both-empty reject below
+        // still fires.
+        val title = singleLineDisplayText(
+            stripUrlFormatControls(
+                firstNonBlankString(
+                    data["title"], data["heading"],
+                    data["headline"], data["name"],
+                    data["subject"]
+                ).orEmpty()
+            )
+        ).truncateSurrogateSafe(MAX_ANNOUNCEMENT_TITLE_LENGTH)
+        val body = stripUrlFormatControls(
+            firstNonBlankString(
+                data["body"], data["message"],
+                data["description"], data["text"],
+                data["content"], data["details"]
+            ).orEmpty()
+        ).trim()
             .truncateSurrogateSafe(MAX_ANNOUNCEMENT_BODY_LENGTH)
         if (title.isEmpty() && body.isEmpty()) return null
 
@@ -3405,7 +3482,10 @@ object AnnouncementParser {
             data["buttonLabel"], data["button_label"],
             data["ctaText"], data["cta_text"],
             data["label"]
-        )?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
+        )?.let {
+            singleLineDisplayText(stripUrlFormatControls(it))
+        }?.takeIf { it.isNotEmpty() }
+            ?.truncateSurrogateSafe(MAX_ANNOUNCEMENT_BUTTON_LENGTH)
 
         // Round 41 Area C (NEW7): first recognised
         // alias wins; explicit "none" is recognised.

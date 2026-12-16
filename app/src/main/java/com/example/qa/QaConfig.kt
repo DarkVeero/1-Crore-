@@ -439,19 +439,65 @@ internal fun boundedConfigSpanOrNull(
 // text — Urdu/Arabic script, a trailing period —
 // is preserved exactly.
 internal fun boundedWebsiteButtonText(raw: String?): String {
-    val cleaned = boundedConfigString(
-        raw, DEFAULT_WEBSITE_BUTTON_TEXT,
-        MAX_WEBSITE_BUTTON_TEXT_LENGTH
-    ).trim()
+    // Round 52 Area A (P4): boundedConfigString
+    // strips only the Cf/format class — ISO
+    // controls and line separators (\n, \t, BEL,
+    // NEL, U+2028) survived into this one-line
+    // pill: visually truncated at maxLines=1,
+    // spoken whole by TalkBack. Single-line
+    // labels go through singleLineDisplayText
+    // (control -> space, runs collapsed, trimmed);
+    // multiline config text (emptyState,
+    // instructions) is untouched.
+    val cleaned = com.example.announcements
+        .singleLineDisplayText(
+            boundedConfigString(
+                raw, DEFAULT_WEBSITE_BUTTON_TEXT,
+                MAX_WEBSITE_BUTTON_TEXT_LENGTH
+            )
+        )
+    return if (containsSpeakableLetterOrDigit(cleaned)) {
+        cleaned
+    } else {
+        DEFAULT_WEBSITE_BUTTON_TEXT
+    }
+}
+
+// Round 52 Area A (P4): shareLabel is the same
+// one-line pill class as websiteButtonText and
+// took the same ISO-control/newline bypass
+// ("Share\nNow" truncated on screen, spoken
+// whole), with no speakable fallback at all — a
+// controls/punctuation-only value left the Share
+// pill with an empty spoken name. Same route as
+// the website pill: bounded + Cf strip,
+// single-line, default when nothing speakable
+// (a letter or digit, any script) remains.
+internal fun boundedShareLabel(raw: String?): String {
+    val cleaned = com.example.announcements
+        .singleLineDisplayText(
+            boundedConfigString(
+                raw, DEFAULT_SHARE_LABEL,
+                MAX_CONFIG_LABEL_LENGTH
+            )
+        )
+    return if (containsSpeakableLetterOrDigit(cleaned)) {
+        cleaned
+    } else {
+        DEFAULT_SHARE_LABEL
+    }
+}
+
+internal fun containsSpeakableLetterOrDigit(
+    text: String
+): Boolean {
     var i = 0
-    while (i < cleaned.length) {
-        val cp = Character.codePointAt(cleaned, i)
-        if (Character.isLetterOrDigit(cp)) {
-            return cleaned
-        }
+    while (i < text.length) {
+        val cp = Character.codePointAt(text, i)
+        if (Character.isLetterOrDigit(cp)) return true
         i += Character.charCount(cp)
     }
-    return DEFAULT_WEBSITE_BUTTON_TEXT
+    return false
 }
 
 // Round 13 Area C (P3-2): every cloud string is bounded — a
@@ -581,9 +627,8 @@ object QaConfigStore {
                             data["emptyStateText"] as? String,
                             DEFAULT_EMPTY_STATE_TEXT, MAX_CONFIG_DISPLAY_LENGTH
                         ),
-                        shareLabel = boundedConfigString(
-                            data["shareLabel"] as? String,
-                            DEFAULT_SHARE_LABEL, MAX_CONFIG_LABEL_LENGTH
+                        shareLabel = boundedShareLabel(
+                            data["shareLabel"] as? String
                         ),
                         languages = parseConfigLanguages(data),
                         websiteButtonText = boundedWebsiteButtonText(
