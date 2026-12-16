@@ -385,6 +385,15 @@ object GeminiBookSuggest {
     private fun hasRealGeminiText(
         raw: String
     ): Boolean {
+        // Round 57 Area C (F13): Mn/Me
+        // marks, NBSP, Braille blank and
+        // punctuation-only values are no
+        // more real than Co/Cc/Cn — only
+        // a letter or digit (any script)
+        // is real search text. A sole
+        // such reply still reads as
+        // before; it just never shadows
+        // a real array/object behind it.
         val clean = com.example.announcements
             .stripUrlFormatControls(
                 raw.truncateSurrogateSafe(512)
@@ -392,17 +401,57 @@ object GeminiBookSuggest {
         var i = 0
         while (i < clean.length) {
             val cp = Character.codePointAt(clean, i)
-            val type = Character.getType(cp)
-            if (type !=
-                Character.PRIVATE_USE.toInt() &&
-                type != Character.CONTROL.toInt() &&
-                !Character.isWhitespace(cp)
-            ) {
+            if (Character.isLetterOrDigit(cp)) {
                 return true
             }
             i += Character.charCount(cp)
         }
         return false
+    }
+
+    // Round 57 Area C (F13): string
+    // terms/ids split on commas like
+    // the array twin ("wuzu,namaz" /
+    // "item_1,item_2"), and the key
+    // aliases term/keywords/searchTerms
+    // and id/itemIds read like terms/
+    // ids. The first alias carrying
+    // real terms / known ids wins; a
+    // shell alias never shadows a real
+    // one behind it in the same object.
+    private fun geminiValuesFor(
+        obj: JSONObject,
+        keys: List<String>,
+        prefer: (String) -> Boolean
+    ): List<String> {
+        var firstPresent: List<String>? = null
+        for (key in keys) {
+            if (!obj.has(key) || obj.isNull(key)) {
+                continue
+            }
+            val single = obj.opt(key) as? String
+            val values = if (single != null) {
+                single.split(Regex("[,\u060C]"))
+            } else {
+                val array = obj.optJSONArray(key)
+                    ?: continue
+                (0 until minOf(
+                    array.length(), 100
+                )).filter { !array.isNull(it) }
+                    .map { array.optString(it) }
+            }
+            if (firstPresent == null) {
+                firstPresent = values
+            }
+            val cleaned = values.map {
+                com.example.announcements
+                    .stripUrlFormatControls(
+                        it.truncateSurrogateSafe(256)
+                    ).trim()
+            }
+            if (cleaned.any(prefer)) return values
+        }
+        return firstPresent ?: emptyList()
     }
 
     // Pulls the {"terms": [...], "ids": [...]} object out of Gemini's
@@ -433,47 +482,32 @@ object GeminiBookSuggest {
                 // alone does not win over a
                 // later object carrying real
                 // terms / known ids.
-                fun cleanValues(
-                    key: String
-                ): List<String> {
-                    // Round 56 Area C (F13):
-                    // a bare string terms/ids
-                    // ({"terms": "wuzu"}) reads
-                    // like its one-element
-                    // array twin.
-                    val single = obj.opt(key)
-                        as? String
-                    if (single != null) {
-                        return listOf(
-                            com.example.announcements
-                                .stripUrlFormatControls(
-                                    single
-                                        .truncateSurrogateSafe(
-                                            256
-                                        )
-                                ).trim()
+                geminiValuesFor(
+                    obj,
+                    listOf(
+                        "terms", "term",
+                        "keywords", "keyword",
+                        "searchTerms",
+                        "search_terms"
+                    )
+                ) { hasRealGeminiText(it) }
+                    .any { hasRealGeminiText(it) } ||
+                    geminiValuesFor(
+                        obj,
+                        listOf(
+                            "ids", "id",
+                            "itemIds", "item_ids",
+                            "itemId"
                         )
-                    }
-                    val array =
-                        obj.optJSONArray(key)
-                            ?: return emptyList()
-                    return (0 until array.length())
-                        .filter { !array.isNull(it) }
-                        .map {
+                    ) { it in knownIds }
+                        .any {
                             com.example.announcements
                                 .stripUrlFormatControls(
-                                    array.optString(it)
-                                        .truncateSurrogateSafe(
-                                            256
-                                        )
-                                ).trim()
+                                    it.truncateSurrogateSafe(
+                                        256
+                                    )
+                                ).trim() in knownIds
                         }
-                }
-                cleanValues("terms").any {
-                    hasRealGeminiText(it)
-                } || cleanValues("ids").any {
-                    it in knownIds
-                }
             } catch (e: Exception) {
                 false
             }
@@ -486,20 +520,19 @@ object GeminiBookSuggest {
             // Round 56 Area C (F13): string
             // terms/ids read like the array.
             fun stringValues(
-                key: String
-            ): List<String> {
-                val single = obj.opt(key) as? String
-                if (single != null) {
-                    return listOf(single)
-                }
-                val array = obj.optJSONArray(key)
-                    ?: return emptyList()
-                return (0 until minOf(
-                    array.length(), 100
-                )).filter { !array.isNull(it) }
-                    .map { array.optString(it) }
-            }
-            val terms = stringValues("terms").let { values ->
+                keys: List<String>,
+                prefer: (String) -> Boolean
+            ): List<String> = geminiValuesFor(
+                obj, keys, prefer
+            )
+            val terms = stringValues(
+                listOf(
+                    "terms", "term", "keywords",
+                    "keyword", "searchTerms",
+                    "search_terms"
+                )
+            ) { hasRealGeminiText(it) }
+                .let { values ->
                 values.mapNotNull {
                     com.example.announcements
                         .stripUrlFormatControls(
@@ -508,7 +541,12 @@ object GeminiBookSuggest {
                         .takeIf { t -> t.isNotEmpty() }
                 }
             }
-            val ids = stringValues("ids").mapNotNull {
+            val ids = stringValues(
+                listOf(
+                    "ids", "id", "itemIds",
+                    "item_ids", "itemId"
+                )
+            ) { it in knownIds }.mapNotNull {
                 com.example.announcements
                     .stripUrlFormatControls(
                         it.truncateSurrogateSafe(256)
@@ -675,8 +713,8 @@ object GeminiBookSuggest {
             val quotedElement = Regex(
                 "(?:^|[\\[,;]\\s*" +
                     "(?:/\\*[\\s\\S]*?\\*/\\s*|" +
-                    "//[^\\n]*\\n\\s*|" +
-                    "#[^\\n]*\\n\\s*)*)[\"']"
+                    "//[^\\n\\r]*[\\n\\r]\\s*|" +
+                    "#[^\\n\\r]*[\\n\\r]\\s*)*)[\"']"
             ).containsMatchIn(candidate)
             if (!quotedElement) {
                 false

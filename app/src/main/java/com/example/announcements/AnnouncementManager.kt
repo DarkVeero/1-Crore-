@@ -1310,6 +1310,37 @@ internal object OrderedIdListStore {
                                             null
                                         var arrayMalformed =
                                             false
+                                        // Round 57 Area C
+                                        // (F2): element /
+                                        // separator state
+                                        // at depth 1, like
+                                        // org.json — a
+                                        // delimiter (: = \
+                                        // /) between
+                                        // elements, a
+                                        // second element
+                                        // with no , or ;
+                                        // ([now now],
+                                        // [now //;\n now]
+                                        // where the ;
+                                        // hides in a line
+                                        // comment), a
+                                        // leading/double
+                                        // separator (the
+                                        // line/nested-
+                                        // comment forms
+                                        // [//x\n;now],
+                                        // [/* /* */;now]
+                                        // included), or a
+                                        // mismatched }
+                                        // is malformed and
+                                        // ranks 0. A
+                                        // trailing , or ;
+                                        // before ] stays
+                                        // the org.json
+                                        // separator it is.
+                                        var arrayExpectElement =
+                                            true
                                         while (k < limit &&
                                             arrayDepth > 0
                                         ) {
@@ -1328,122 +1359,27 @@ internal object OrderedIdListStore {
                                                             '*')) ->
                                                     k =
                                                         skipWsFrom(k)
-                                                // Round 55
-                                                // Area C
-                                                // (F2): a
-                                                // delimiter
-                                                // where an
-                                                // element
-                                                // belongs
-                                                // ([;<now>]
-                                                // / [/<now>]
-                                                // / [=<now>])
-                                                // is
-                                                // malformed
-                                                // — the
-                                                // real parse
-                                                // throws and
-                                                // ranks 0,
-                                                // while the
-                                                // skip here
-                                                // ranked the
-                                                // stamp
-                                                // fresh.
-                                                // Between
-                                                // elements
-                                                // ';' stays
-                                                // the org
-                                                // .json
-                                                // separator
-                                                // it is.
                                                 arrayDepth ==
                                                     1 &&
                                                     raw[k] in
-                                                    // Round 56
-                                                    // Area C
-                                                    // (F2):
-                                                    // ':' and
-                                                    // '\\'
-                                                    // where an
-                                                    // element
-                                                    // belongs
-                                                    // ([:<now>]
-                                                    // / [\\<now>]
-                                                    // / [<now>,
-                                                    // :<now>])
-                                                    // are
-                                                    // malformed
-                                                    // too, and
-                                                    // a comment
-                                                    // before
-                                                    // the
-                                                    // delimiter
-                                                    // ([/*x*/;
-                                                    // <now>])
-                                                    // does not
-                                                    // hide the
-                                                    // '[' behind
-                                                    // it — the
-                                                    // backward
-                                                    // scan
-                                                    // skips
-                                                    // comment
-                                                    // spans.
-                                                    ";=/:" +
-                                                    "\\" &&
-                                                    run {
-                                                        var b =
-                                                            k - 1
-                                                        var prev:
-                                                            Char? =
-                                                            null
-                                                        while (b >
-                                                            j
-                                                        ) {
-                                                            val bc =
-                                                                raw[b]
-                                                            when {
-                                                                bc <=
-                                                                    ' ' ->
-                                                                    b--
-                                                                bc ==
-                                                                    '/' &&
-                                                                    b >
-                                                                    j +
-                                                                    1 &&
-                                                                    raw[b - 1] ==
-                                                                    '*' -> {
-                                                                    val open =
-                                                                        raw.lastIndexOf(
-                                                                            "/*",
-                                                                            b - 2
-                                                                        )
-                                                                    if (open <
-                                                                        j
-                                                                    ) {
-                                                                        prev =
-                                                                            bc
-                                                                        break
-                                                                    }
-                                                                    b = open -
-                                                                        1
-                                                                }
-                                                                else -> {
-                                                                    prev =
-                                                                        bc
-                                                                    break
-                                                                }
-                                                            }
+                                                    ",;:=" +
+                                                    "/\\" -> {
+                                                    if (raw[k] ==
+                                                        ',' ||
+                                                        raw[k] ==
+                                                        ';'
+                                                    ) {
+                                                        if (arrayExpectElement) {
+                                                            arrayMalformed =
+                                                                true
+                                                        } else {
+                                                            arrayExpectElement =
+                                                                true
                                                         }
-                                                        prev ==
-                                                            null ||
-                                                            prev ==
-                                                            '[' ||
-                                                            prev ==
-                                                            ','
-                                                    } -> {
-                                                    arrayMalformed =
-                                                        true
+                                                    } else {
+                                                        arrayMalformed =
+                                                            true
+                                                    }
                                                     k++
                                                 }
                                                 raw[k] == '"' ||
@@ -1455,6 +1391,12 @@ internal object OrderedIdListStore {
                                                     if (arrayDepth ==
                                                         1
                                                     ) {
+                                                        if (!arrayExpectElement) {
+                                                            arrayMalformed =
+                                                                true
+                                                        }
+                                                        arrayExpectElement =
+                                                            false
                                                         (v?.let {
                                                             parseAsciiStamp(
                                                                 it
@@ -1481,12 +1423,30 @@ internal object OrderedIdListStore {
                                                 raw[k] == '[' ||
                                                     raw[k] ==
                                                     '{' -> {
+                                                    if (arrayDepth ==
+                                                        1
+                                                    ) {
+                                                        if (!arrayExpectElement) {
+                                                            arrayMalformed =
+                                                                true
+                                                        }
+                                                        arrayExpectElement =
+                                                            false
+                                                    }
                                                     arrayDepth++
                                                     k++
                                                 }
                                                 raw[k] == ']' ||
                                                     raw[k] ==
                                                     '}' -> {
+                                                    if (arrayDepth ==
+                                                        1 &&
+                                                        raw[k] ==
+                                                        '}'
+                                                    ) {
+                                                        arrayMalformed =
+                                                            true
+                                                    }
                                                     arrayDepth--
                                                     k++
                                                 }
@@ -1534,6 +1494,12 @@ internal object OrderedIdListStore {
                                                     !isLiteralDelimiter(
                                                         raw[k]
                                                     ) -> {
+                                                    if (!arrayExpectElement) {
+                                                        arrayMalformed =
+                                                            true
+                                                    }
+                                                    arrayExpectElement =
+                                                        false
                                                     val e =
                                                         numericTokenEnd(k)
                                                     parseStampSpan(
@@ -1551,6 +1517,25 @@ internal object OrderedIdListStore {
                                                 }
                                                 else -> k++
                                             }
+                                        }
+                                        if (arrayDepth > 0 &&
+                                            limit >= raw.length
+                                        ) {
+                                            // Unterminated
+                                            // at the real
+                                            // end (a line
+                                            // comment ate
+                                            // the closer):
+                                            // malformed,
+                                            // never fresh.
+                                            // A scan
+                                            // truncated by
+                                            // maxScanChars
+                                            // keeps its
+                                            // best, as
+                                            // before.
+                                            arrayMalformed =
+                                                true
                                         }
                                         record(
                                             token,
@@ -2242,7 +2227,17 @@ internal fun containsUrlBidiControl(url: String): Boolean {
             // (U+2987), ⸢ (U+2E22) and ⸨
             // (U+2E28) reject the same way.
             cp == 0x2987 || cp == 0x2E22 ||
-            cp == 0x2E28
+            cp == 0x2E28 ||
+            // Round 57 Area C (F9): the
+            // closers ⦘⸣⸩ and ⟦⟧⟨⟩⦃⦄⁅⁆
+            // reject the same way (linkify
+            // stops before them too).
+            cp == 0x2988 || cp == 0x2E23 ||
+            cp == 0x2E29 || cp == 0x27E6 ||
+            cp == 0x27E7 || cp == 0x27E8 ||
+            cp == 0x27E9 || cp == 0x2983 ||
+            cp == 0x2984 || cp == 0x2045 ||
+            cp == 0x2046
         ) {
             return true
         }
@@ -4201,7 +4196,15 @@ object AnnouncementParser {
                 // showsPerDay name the same cap.
                 data["dailyLimit"],
                 data["maxDailyShows"],
-                data["showsPerDay"]
+                data["showsPerDay"],
+                // Round 57 Area C (F12):
+                // snake_case twins of every
+                // daily cap alias.
+                data["daily_cap"],
+                data["max_per_day"],
+                data["daily_limit"],
+                data["max_daily_shows"],
+                data["shows_per_day"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_DAY_LIMIT,
@@ -4221,7 +4224,14 @@ object AnnouncementParser {
                 // weekly twins.
                 data["weeklyLimit"],
                 data["maxWeeklyShows"],
-                data["showsPerWeek"]
+                data["showsPerWeek"],
+                // Round 57 Area C (F12):
+                // snake_case weekly twins.
+                data["weekly_cap"],
+                data["max_per_week"],
+                data["weekly_limit"],
+                data["max_weekly_shows"],
+                data["shows_per_week"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_WEEK_LIMIT,
@@ -4833,7 +4843,37 @@ object AnnouncementParser {
         ) {
             return null
         }
-        val clean = raw.trim()
+        // Round 57 Area C (F12): No/Nl
+        // numerals fold like the volume
+        // judge (² / ① / Ⅻ read 2 / 1 /
+        // 12) — expanded before the
+        // streaming judge, whose peek is
+        // one digit wide. Fractions
+        // (numeric -2) stay whole and
+        // reject, never truncate.
+        val clean = buildString(raw.length) {
+            var idx = 0
+            val trimmed = raw.trim()
+            while (idx < trimmed.length) {
+                val cp = Character.codePointAt(
+                    trimmed, idx
+                )
+                idx += Character.charCount(cp)
+                val type = Character.getType(cp)
+                val numeric =
+                    Character.getNumericValue(cp)
+                if ((type ==
+                        Character.OTHER_NUMBER.toInt() ||
+                        type ==
+                        Character.LETTER_NUMBER
+                            .toInt()) && numeric >= 0
+                ) {
+                    append(numeric.toString())
+                } else {
+                    appendCodePoint(cp)
+                }
+            }
+        }
         // Round 54 Area C (F12): the cap
         // string folds like the stamp judge
         // — every Nd digit (supplementary
@@ -4863,13 +4903,42 @@ object AnnouncementParser {
                 // halfwidth ｡ (U+FF61) as dot
                 // fold like their twins.
                 cp == 0xFF0B || cp == 0xFE62 ||
-                    cp == 0x207A -> '+'
+                    cp == 0x207A ||
+                    // Round 57 Area C (F12):
+                    // subscript plus beside
+                    // superscript plus.
+                    cp == 0x208A -> '+'
+                // Round 57 Area C (F12): the
+                // WHOLE volume minus family
+                // signs here too (2010/11/12/
+                // 15, FE58, 2043, and the new
+                // 2E3A/2E3B/2E40/2796/00AD).
                 cp == 0xFF0D || cp == 0x2212 ||
                     cp == 0x207B || cp == 0x208B ||
                     cp == 0xFE63 || cp == 0x2013 ||
-                    cp == 0x2014 -> '-'
+                    cp == 0x2014 || cp == 0x2010 ||
+                    cp == 0x2011 || cp == 0x2012 ||
+                    cp == 0x2015 || cp == 0xFE58 ||
+                    cp == 0x2043 || cp == 0x2E3A ||
+                    cp == 0x2E3B || cp == 0x2E40 ||
+                    cp == 0x2796 || cp == 0x00AD ->
+                    '-'
+                // Round 57 Area C (F12): the
+                // WHOLE volume dot family is
+                // a decimal dot here too
+                // (2024/3002/00B7/30FB/2027/
+                // FF65/2E31/22C5/2219/2E33,
+                // and the new 2022/0387/
+                // 2E30/2E32).
                 cp == 0xFF0E || cp == 0x066B ||
-                    cp == 0xFE52 || cp == 0xFF61 ->
+                    cp == 0xFE52 || cp == 0xFF61 ||
+                    cp == 0x2024 || cp == 0x3002 ||
+                    cp == 0x00B7 || cp == 0x30FB ||
+                    cp == 0x2027 || cp == 0xFF65 ||
+                    cp == 0x2E31 || cp == 0x22C5 ||
+                    cp == 0x2219 || cp == 0x2E33 ||
+                    cp == 0x2022 || cp == 0x0387 ||
+                    cp == 0x2E30 || cp == 0x2E32 ->
                     '.'
                 cp == 0xFF45 -> 'e'
                 cp == 0xFF25 -> 'E'

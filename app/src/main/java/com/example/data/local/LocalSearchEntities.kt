@@ -273,7 +273,29 @@ internal val SHARED_BRACKET_PAIRS:
         // wrap like the rest.
         '\u2987' to '\u2988',
         '\u2E22' to '\u2E23',
-        '\u2E28' to '\u2E29'
+        '\u2E28' to '\u2E29',
+        // Round 57 Area C (F7): the
+        // remaining bracket pairs wrap
+        // like the rest — ⦉⦊⦋⦌⦍⦎⦏⦐
+        // (2989-2990), ⦑⦒⦓⦔⦕⦖⧙⧚,
+        // ⁅⁆, ⌈⌉⌊⌋, ⸂⸃⸄⸅⸉⸊⸌⸍⸜⸝⸠⸡.
+        '\u2989' to '\u298A',
+        '\u298B' to '\u298C',
+        '\u298D' to '\u298E',
+        '\u298F' to '\u2990',
+        '\u2991' to '\u2992',
+        '\u2993' to '\u2994',
+        '\u2995' to '\u2996',
+        '\u2999' to '\u299A',
+        '\u2045' to '\u2046',
+        '\u2308' to '\u2309',
+        '\u230A' to '\u230B',
+        '\u2E02' to '\u2E03',
+        '\u2E04' to '\u2E05',
+        '\u2E09' to '\u2E0A',
+        '\u2E0C' to '\u2E0D',
+        '\u2E1C' to '\u2E1D',
+        '\u2E20' to '\u2E21'
     )
 
 // Round 50 Area C (F4): every separator char
@@ -334,7 +356,11 @@ internal const val SHARED_LABEL_SEPARATOR_CHARS =
         // Round 56 Area C (F7): $ < > (and
         // fullwidth twins) separate like
         // their small-form kin above.
-        "$<>\uFF04\uFF1C\uFF1E"
+        "$<>\uFF04\uFF1C\uFF1E" +
+        // Round 57 Area C (F7): quotes,
+        // backtick, ÷, × and … separate
+        // like the colon family.
+        "\"'`\u00F7\u00D7\u2026"
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -1287,7 +1313,15 @@ internal fun ordinalPairBookVolumeNumbers(
                                     it == '\uFF5E' ||
                                     it == '\u301C' ||
                                     it == '\u2053' ||
-                                    it == '\u223C'
+                                    it == '\u223C' ||
+                                    // Round 57
+                                    // Area C (F3):
+                                    // ⸺⸻⹀➖ range
+                                    // like '-'.
+                                    it == '\u2E3A' ||
+                                    it == '\u2E3B' ||
+                                    it == '\u2E40' ||
+                                    it == '\u2796'
                             }
                     if ((rangePending || hyphenRange) &&
                         values.isNotEmpty()
@@ -1399,7 +1433,10 @@ internal fun ordinalPairBookVolumeNumbers(
                     "lekr", "لیکے",
                     // Round 56 Area C (F1):
                     // laykr / لےکے glued forms.
-                    "laykr", "لےکے"
+                    "laykr", "لےکے",
+                    // Round 57 Area C (F1):
+                    // laykar / layke glued.
+                    "laykar", "layke"
                 ) &&
                     values.isNotEmpty() -> {
                     rangePending = true
@@ -1571,7 +1608,17 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // volume word is no volume,
                     // exactly like -2.
                     codePoint == 0x207B ||
-                    codePoint == 0x208B ->
+                    codePoint == 0x208B ||
+                    // Round 57 Area C (F3):
+                    // ⸺ (2E3A) / ⸻ (2E3B) /
+                    // ⹀ (2E40) / ➖ (2796) /
+                    // soft hyphen (00AD) sign
+                    // and range like '-'.
+                    codePoint == 0x2E3A ||
+                    codePoint == 0x2E3B ||
+                    codePoint == 0x2E40 ||
+                    codePoint == 0x2796 ||
+                    codePoint == 0x00AD ->
                     append('-')
                 // Round 53 Area C (F9): decimal
                 // dot variants fold to '.' in
@@ -1605,7 +1652,15 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // normalizeUrduDigits).
                     codePoint == 0x22C5 ||
                     codePoint == 0x2219 ||
-                    codePoint == 0x2E33 ->
+                    codePoint == 0x2E33 ||
+                    // Round 57 Area C (F3):
+                    // • (2022) / · (0387) /
+                    // ⸰ (2E30) / ⸲ (2E32) are
+                    // decimal dots too.
+                    codePoint == 0x2022 ||
+                    codePoint == 0x0387 ||
+                    codePoint == 0x2E30 ||
+                    codePoint == 0x2E32 ->
                     append('.')
                 codePoint > 0xFFFF ->
                     appendCodePoint(codePoint)
@@ -1735,6 +1790,16 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         "le\\s*kar|leke|le\\s+kr|le\\s+ke|" +
         "le-kar|le-ke|lay-kr|laykr|" +
         "lay\\s+kar|lay\\s+ke|lekar|lekr|" +
+        // Round 57 Area C (F1): laykar /
+        // layke / se laykar / se layke /
+        // se-lay-ke / se-le-ke / se-le-kr /
+        // se-lay-kar / bare lay-kar /
+        // lay-ke / le-kr range like
+        // se le kar (digit must follow).
+        "se\\s+laykar|se\\s+layke|" +
+        "se-lay-ke|se-le-ke|se-le-kr|" +
+        "se-lay-kar|lay-kar|lay-ke|" +
+        "le-kr|laykar|layke|" +
         "to|ta|se|till|until|through|thru|" +
         "tak|up\\s+to|upto)"
 internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =

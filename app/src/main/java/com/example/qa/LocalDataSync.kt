@@ -1657,6 +1657,10 @@ object LocalDataSync {
                 "حوالہ"
             } else {
                 listOf(
+                    // Round 57 Area C (F7):
+                    // ماخذات before its prefix
+                    // ماخذ below.
+                    "ماخذات",
                     // Round 55 Area C (F11):
                     // bare مرجع: beside المرجع:.
                     "المرجع", "مرجع", "reference",
@@ -1666,7 +1670,17 @@ object LocalDataSync {
                     // labels strip like the rest
                     // (separator required, bare
                     // content keeps whole).
-                    "citation", "ماخذ", "مصدر"
+                    "citation", "ماخذ", "مصدر",
+                    // Round 57 Area C (F7):
+                    // المراجع / مصادر /
+                    // ماخذات / حوالے /
+                    // Bibliography / کتابیات
+                    // labels strip like the
+                    // rest (ماخذات before
+                    // ماخذ, its prefix).
+                    "المراجع",
+                    "مصادر", "حوالے",
+                    "bibliography", "کتابیات"
                 ).firstOrNull { label ->
                     matchWord(i, label) >= 0
                 }
@@ -1705,12 +1719,19 @@ object LocalDataSync {
                     "المرجع", "مرجع",
                     // Round 56 Area C (F7):
                     // ماخذ نمبر / مصدر رقم too.
-                    "ماخذ", "مصدر" -> listOf(
+                    // Round 57 Area C (F7):
+                    // المراجع / مصادر /
+                    // ماخذات / حوالے / کتابیات
+                    // رقم/نمبر too.
+                    "ماخذ", "مصدر", "المراجع",
+                    "مصادر", "ماخذات", "حوالے",
+                    "کتابیات" -> listOf(
                         listOf("رقم"),
                         listOf("نمبر")
                     )
                     "reference", "ref", "hawala",
-                    "source", "citation" ->
+                    "source", "citation",
+                    "bibliography" ->
                         listOf(
                             listOf("number"),
                             listOf("no")
@@ -1731,7 +1752,7 @@ object LocalDataSync {
                     labelWord in setOf(
                         "reference", "ref",
                         "source", "hawala",
-                        "citation"
+                        "citation", "bibliography"
                     )
                 ) {
                     at = skipMarks(at + 1)
@@ -2159,9 +2180,37 @@ object LocalDataSync {
                                     '0' + Character
                                         .digit(cp, 10)
                                 )
+                            // Round 57 Area C
+                            // (F15): No/Nl fold
+                            // like the caps /
+                            // volume judges, and
+                            // the WHOLE volume
+                            // minus/dot family
+                            // plus subscript plus
+                            // fold like their
+                            // ASCII twins.
+                            (Character.getType(cp) ==
+                                Character
+                                    .OTHER_NUMBER
+                                    .toInt() ||
+                                Character.getType(cp) ==
+                                Character
+                                    .LETTER_NUMBER
+                                    .toInt()) &&
+                                Character
+                                    .getNumericValue(
+                                        cp
+                                    ) >= 0 ->
+                                append(
+                                    Character
+                                        .getNumericValue(
+                                            cp
+                                        ).toString()
+                                )
                             cp == 0xFF0B ||
                                 cp == 0xFE62 ||
-                                cp == 0x207A ->
+                                cp == 0x207A ||
+                                cp == 0x208A ->
                                 append('+')
                             cp == 0xFF0D ||
                                 cp == 0x2212 ||
@@ -2169,12 +2218,37 @@ object LocalDataSync {
                                 cp == 0x208B ||
                                 cp == 0xFE63 ||
                                 cp == 0x2013 ||
-                                cp == 0x2014 ->
+                                cp == 0x2014 ||
+                                cp == 0x2010 ||
+                                cp == 0x2011 ||
+                                cp == 0x2012 ||
+                                cp == 0x2015 ||
+                                cp == 0xFE58 ||
+                                cp == 0x2043 ||
+                                cp == 0x2E3A ||
+                                cp == 0x2E3B ||
+                                cp == 0x2E40 ||
+                                cp == 0x2796 ||
+                                cp == 0x00AD ->
                                 append('-')
                             cp == 0xFF0E ||
                                 cp == 0x066B ||
                                 cp == 0xFE52 ||
-                                cp == 0xFF61 ->
+                                cp == 0xFF61 ||
+                                cp == 0x2024 ||
+                                cp == 0x3002 ||
+                                cp == 0x00B7 ||
+                                cp == 0x30FB ||
+                                cp == 0x2027 ||
+                                cp == 0xFF65 ||
+                                cp == 0x2E31 ||
+                                cp == 0x22C5 ||
+                                cp == 0x2219 ||
+                                cp == 0x2E33 ||
+                                cp == 0x2022 ||
+                                cp == 0x0387 ||
+                                cp == 0x2E30 ||
+                                cp == 0x2E32 ->
                                 append('.')
                             cp == 0xFF45 ->
                                 append('e')
@@ -3040,7 +3114,37 @@ object LocalDataSync {
                     }
                 }
                 is String -> {
-                    val clean = raw.trim()
+                    // Round 57 Area C (F4):
+                    // an Nd-digit string
+                    // (۱۷۶۷… / १७६७…) folds
+                    // like its ASCII twin.
+                    val clean = buildString(
+                        raw.length
+                    ) {
+                        var idx = 0
+                        val trimmed = raw.trim()
+                        while (idx < trimmed.length) {
+                            val cp = Character
+                                .codePointAt(
+                                    trimmed, idx
+                                )
+                            idx += Character
+                                .charCount(cp)
+                            if (Character.getType(
+                                    cp
+                                ) == Character
+                                    .DECIMAL_DIGIT_NUMBER
+                                    .toInt()
+                            ) {
+                                append(
+                                    '0' + Character
+                                        .digit(cp, 10)
+                                )
+                            } else {
+                                appendCodePoint(cp)
+                            }
+                        }
+                    }
                     if (clean.length > 64 ||
                         clean.startsWith("+") ||
                         clean.startsWith("\uFF0B")
@@ -3115,11 +3219,21 @@ object LocalDataSync {
                             it.opt("integerValue")
                         ) ?: numericValue(
                             it.opt("doubleValue")
+                        ) ?: numericValue(
+                            // Round 57 Area C
+                            // (F4): mapValue
+                            // fields seconds as
+                            // {stringValue: "..."}
+                            // reads too.
+                            it.opt("stringValue")
                         )
                     }
                 val nanos = listOf(
                     "nanoseconds", "_nanoseconds",
-                    "nanos"
+                    "nanos",
+                    // Round 57 Area C (F4):
+                    // {sec, nsec} nested form.
+                    "nsec"
                 ).firstNotNullOfOrNull { key ->
                     wrappedNumeric(raw.opt(key))
                         ?.takeIf {
@@ -3127,13 +3241,40 @@ object LocalDataSync {
                         }
                 }
                 for (key in listOf(
-                    "seconds", "_seconds"
+                    "seconds", "_seconds",
+                    // Round 57 Area C (F4).
+                    "sec"
                 )) {
                     val parsed = secondsMillis(
                         wrappedNumeric(raw.opt(key)),
                         nanos
                     )
                     if (parsed > 0L) return parsed
+                }
+                // Round 57 Area C (F4): a
+                // nested {millis: ...} /
+                // {epochMillis: ...} is
+                // millis by name, like the
+                // top-level aliases.
+                if (depth < 2) {
+                    for (key in listOf(
+                        "millis", "epochMillis",
+                        "epoch_millis",
+                        "createdMillis",
+                        "createdAtMillis"
+                    )) {
+                        if (raw.has(key) &&
+                            !raw.isNull(key)
+                        ) {
+                            val parsed = valueMillis(
+                                raw.opt(key), true,
+                                depth + 1
+                            )
+                            if (parsed > 0L) {
+                                return parsed
+                            }
+                        }
+                    }
                 }
                 // Round 56 Area C (F4): the
                 // Firestore REST mapValue
@@ -3228,7 +3369,22 @@ object LocalDataSync {
             // magnitude like createdAt.
             "created_at_millis" to true,
             "epochMillis" to true,
+            // Round 57 Area C (F4):
+            // epoch_millis / createdMillis
+            // millis by name; creation_time
+            // / created_time / dateCreated /
+            // insertedAt / addedAt judge by
+            // magnitude like createdAt.
+            "epoch_millis" to true,
+            "createdMillis" to true,
             "createdAt" to false,
+            "creation_time" to false,
+            "created_time" to false,
+            "dateCreated" to false,
+            "insertedAt" to false,
+            "inserted_at" to false,
+            "addedAt" to false,
+            "added_at" to false,
             // Round 55 Area C (F4): the
             // snake_case top-level alias.
             "created_at" to false,

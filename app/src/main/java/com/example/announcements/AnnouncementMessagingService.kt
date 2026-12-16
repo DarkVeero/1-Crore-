@@ -77,6 +77,15 @@ internal fun normalizeFcmTypeForm(
     // ("announcement|deleted").
     .replace('|', '_').replace('#', '_')
     .replace(';', '_')
+    // Round 57 Area C (F14): backslash,
+    // plus, equals, at, comma, tilde and
+    // parentheses are the same separator
+    // ("announcement\\deleted",
+    // "announcement+deleted", ...).
+    .replace('\\', '_').replace('+', '_')
+    .replace('=', '_').replace('@', '_')
+    .replace(',', '_').replace('~', '_')
+    .replace('(', '_').replace(')', '_')
     .replace(Regex("_+"), "_")
     .trim('_')
 
@@ -121,7 +130,29 @@ internal fun fcmRetractKind(
                 "recall", "recalled",
                 "announcement_recalled",
                 "announcement_recall",
-                "recall_announcement"
+                "recall_announcement",
+                // Round 57 Area C (F14):
+                // archive / revoke / expire /
+                // void forms delete.
+                // deactivate deliberately
+                // NOT added — owner decision
+                // pending.
+                "archive", "archived",
+                "announcement_archived",
+                "announcement_archive",
+                "archive_announcement",
+                "revoke", "revoked",
+                "announcement_revoked",
+                "announcement_revoke",
+                "revoke_announcement",
+                "expire", "expired",
+                "announcement_expired",
+                "announcement_expire",
+                "expire_announcement",
+                "void", "voided",
+                "announcement_voided",
+                "announcement_void",
+                "void_announcement"
             )
         } -> "deleted"
         forms.any {
@@ -140,7 +171,23 @@ internal fun fcmRetractKind(
                 "suspend", "suspended",
                 "announcement_suspended",
                 "announcement_suspend",
-                "suspend_announcement"
+                "suspend_announcement",
+                // Round 57 Area C (F14):
+                // disable / freeze / on_hold
+                // forms pause, like hide /
+                // suspend.
+                "disable", "disabled",
+                "announcement_disabled",
+                "announcement_disable",
+                "disable_announcement",
+                "freeze", "frozen",
+                "announcement_frozen",
+                "announcement_freeze",
+                "freeze_announcement",
+                "on_hold", "announcement_on_hold",
+                "on_hold_announcement",
+                "hold", "announcement_hold",
+                "hold_announcement"
             )
         } -> "paused"
         else -> null
@@ -174,7 +221,16 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                 // already normalises to
                 // sync_request above).
                 "trigger_sync", "resync",
-                "start_sync"
+                "start_sync",
+                // Round 57 Area C (F14):
+                // refresh / reload / fetch /
+                // update / sync_data /
+                // data_sync / force_refresh
+                // wake a sync like sync_now.
+                "refresh", "reload", "fetch",
+                "update", "sync_data",
+                "data_sync", "force_refresh",
+                "refresh_data", "data_refresh"
             )
         } ||
     listOf(
@@ -187,7 +243,13 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         // keys beside the type forms.
         "syncRequest", "trigger_sync",
         "triggerSync", "resync",
-        "start_sync", "startSync"
+        "start_sync", "startSync",
+        // Round 57 Area C (F14): the flag
+        // keys beside the type forms.
+        "refresh", "reload", "fetch",
+        "update", "sync_data", "syncData",
+        "data_sync", "dataSync",
+        "force_refresh", "forceRefresh"
     )
         .any { key ->
             data[key]?.trim()?.lowercase() in
@@ -196,7 +258,12 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                 // true/1/yes/on.
                 setOf(
                     "true", "1", "yes", "on",
-                    "enabled", "y"
+                    "enabled", "y",
+                    // Round 57 Area C (F14):
+                    // enable / active / ok /
+                    // run flag values.
+                    "enable", "active", "ok",
+                    "run"
                 )
         }
 

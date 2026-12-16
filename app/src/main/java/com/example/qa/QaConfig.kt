@@ -276,7 +276,11 @@ internal fun canonicalLanguageCode(raw: String): String? {
                 tokens[4] == "urdu")) &&
             tokens[0] == "language" &&
             tokens[1] == "of" &&
-            tokens[2] == "instruction" ->
+            // Round 57 Area C (F6):
+            // language of teaching drops
+            // like language of instruction.
+            (tokens[2] == "instruction" ||
+                tokens[2] == "teaching") ->
             tokens.drop(3)
         (tokens.size == 3 ||
             (tokens.size == 4 &&
@@ -319,8 +323,14 @@ internal fun canonicalLanguageCode(raw: String): String? {
                 (tokens[0] == "instructional" &&
                     (tokens[1] == "language" ||
                         tokens[1] == "medium")) ||
+                // Round 57 Area C (F6):
+                // educational medium, and
+                // zariya taaleem spelling.
+                (tokens[0] == "educational" &&
+                    tokens[1] == "medium") ||
                 (tokens[0] == "zariya" &&
-                    tokens[1] == "taleem")) ->
+                    (tokens[1] == "taleem" ||
+                        tokens[1] == "taaleem"))) ->
             tokens.drop(2)
         // Round 56 Area C (F6):
         // zariya-e-taleem <language> — the
@@ -332,7 +342,10 @@ internal fun canonicalLanguageCode(raw: String): String? {
                 tokens[4] == "urdu")) &&
             tokens[0] == "zariya" &&
             tokens[1] == "e" &&
-            tokens[2] == "taleem" ->
+            // Round 57 Area C (F6):
+            // zariya-e-taaleem spelling.
+            (tokens[2] == "taleem" ||
+                tokens[2] == "taaleem") ->
             tokens.drop(3)
         // Round 55 Area C (F6): the
         // Urdu/Arabic prefix before رومن
@@ -366,7 +379,21 @@ internal fun canonicalLanguageCode(raw: String): String? {
                 (tokens[0] ==
                     "\u0644\u063a\u06c1" &&
                     tokens[1] ==
-                    "\u0627\u0644\u062a\u0639\u0644\u06cc\u0645")) ->
+                    "\u0627\u0644\u062a\u0639\u0644\u06cc\u0645") ||
+                // Round 57 Area C (F6):
+                // وسيلة التعليم (folded
+                // وسیلہ التعلیم) and
+                // لغة الدراسة (folded
+                // لغہ الدراسہ) name the
+                // language the same way.
+                (tokens[0] ==
+                    "\u0648\u0633\u06cc\u0644\u06c1" &&
+                    tokens[1] ==
+                    "\u0627\u0644\u062a\u0639\u0644\u06cc\u0645") ||
+                (tokens[0] ==
+                    "\u0644\u063a\u06c1" &&
+                    tokens[1] ==
+                    "\u0627\u0644\u062f\u0631\u0627\u0633\u06c1")) ->
             tokens.drop(2)
         // Round 51 Area C (F3): zuban-e-urdu
         // — the izafat e drops with zuban
@@ -425,6 +452,8 @@ internal fun canonicalLanguageCode(raw: String): String? {
     }
     return when (base) {
         "ur", "urd", "urdu", "romanurdu",
+        // Round 57 Area C (F6): urdhu.
+        "urdhu",
         "\u0627\u0631\u062f\u0648",
         // Round 51 Area C (F3): Arabic names
         // — اللغة الأردية (folded الاردیہ),
@@ -440,6 +469,8 @@ internal fun canonicalLanguageCode(raw: String): String? {
         "\u0627\u0644\u0627\u0631\u062f\u06cc",
         "\u0627\u0631\u062f\u06cc" -> "ur"
         "en", "eng", "english",
+        // Round 57 Area C (F6): inglish.
+        "inglish",
         // Round 49 Area C: angrezi spelling.
         "angrezi", "angreezi",
         "\u0627\u0646\u06af\u0631\u06cc\u0632\u06cc",
@@ -454,6 +485,9 @@ internal fun canonicalLanguageCode(raw: String): String? {
         "\u0627\u0644\u0627\u0646\u062c\u0644\u06cc\u0632\u06cc",
         "\u0627\u0646\u062c\u0644\u06cc\u0632\u06cc" -> "en"
         "ar", "ara", "arabic",
+        // Round 57 Area C (F6): arbi /
+        // arabiya.
+        "arbi", "arabiya",
         "\u0639\u0631\u0628\u06cc",
         // Round 49 Area C: العربية (folded
         // العربیہ), with or without a region
