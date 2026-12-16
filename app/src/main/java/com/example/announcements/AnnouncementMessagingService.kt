@@ -103,6 +103,13 @@ internal fun normalizeFcmTypeForm(
     // ("announcement\"deleted").
     .replace('"', '_').replace('\'', '_')
     .replace('`', '_')
+    // Round 60 Area C (F3): NBSP,
+    // fullwidth underscore (FF3F) and
+    // ・ (30FB) are the same separator
+    // ("announcement\u00A0deleted").
+    .replace('\u00A0', '_')
+    .replace('\uFF3F', '_')
+    .replace('\u30FB', '_')
     .replace(Regex("_+"), "_")
     .trim('_')
 
@@ -124,7 +131,18 @@ internal fun fcmRetractKind(
         "event_type", "eventType",
         "message_type", "messageType",
         "action_type", "actionType",
-        "intent"
+        "intent",
+        // Round 60 Area C (F3):
+        // eventName / messageName /
+        // notification_type / push_type /
+        // msg_type / request_type carry
+        // the form too (camel twins).
+        "eventName", "event_name",
+        "messageName", "message_name",
+        "notification_type",
+        "notificationType", "push_type",
+        "pushType", "msg_type", "msgType",
+        "request_type", "requestType"
     )
         .mapNotNull { data[it] }
         .map { normalizeFcmTypeForm(it) }
@@ -251,7 +269,33 @@ internal fun fcmRetractKind(
                 "announcement_scrub", "scrub_announcement",
                 "flush", "flushed",
                 "announcement_flushed", "announcement_flush",
-                "flush_announcement"
+                "flush_announcement",
+                // Round 60 Area C (F3):
+                // obliterate / shred / dispose /
+                // eliminate / expunge /
+                // rescind / retire / sunset /
+                // unlist / delist / ban forms
+                // delete, announcement twins
+                // included. deactivate stays
+                // OUT — owner decision.
+                "obliterate", "obliterated", "announcement_obliterated",
+                "announcement_obliterate", "obliterate_announcement", "shred",
+                "shredded", "announcement_shredded", "announcement_shred",
+                "shred_announcement", "dispose", "disposed",
+                "announcement_disposed", "announcement_dispose", "dispose_announcement",
+                "eliminate", "eliminated", "announcement_eliminated",
+                "announcement_eliminate", "eliminate_announcement", "expunge",
+                "expunged", "announcement_expunged", "announcement_expunge",
+                "expunge_announcement", "rescind", "rescinded",
+                "announcement_rescinded", "announcement_rescind", "rescind_announcement",
+                "retire", "retired", "announcement_retired",
+                "announcement_retire", "retire_announcement", "sunset",
+                "announcement_sunset", "sunset_announcement", "unlist",
+                "unlisted", "announcement_unlisted", "announcement_unlist",
+                "unlist_announcement", "delist", "delisted",
+                "announcement_delisted", "announcement_delist", "delist_announcement",
+                "ban", "banned", "announcement_banned",
+                "announcement_ban", "ban_announcement"
             )
         } -> "deleted"
         forms.any {
@@ -328,7 +372,18 @@ internal fun fcmRetractKind(
                 "announcement_delayed", "announcement_delay",
                 "delay_announcement",
                 "standby", "announcement_standby",
-                "standby_announcement"
+                "standby_announcement",
+                // Round 60 Area C (F3): stop /
+                // suppress / park / tabled /
+                // dormant forms pause,
+                // announcement twins too.
+                "stop", "stopped", "announcement_stopped",
+                "announcement_stop", "stop_announcement", "suppress",
+                "suppressed", "announcement_suppressed", "announcement_suppress",
+                "suppress_announcement", "park", "parked",
+                "announcement_parked", "announcement_park", "park_announcement",
+                "tabled", "announcement_tabled", "tabled_announcement",
+                "dormant", "announcement_dormant", "dormant_announcement"
             )
         } -> "paused"
         else -> null
@@ -358,7 +413,18 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         "event_type", "eventType",
         "message_type", "messageType",
         "action_type", "actionType",
-        "intent"
+        "intent",
+        // Round 60 Area C (F3):
+        // eventName / messageName /
+        // notification_type / push_type /
+        // msg_type / request_type carry
+        // the form too (camel twins).
+        "eventName", "event_name",
+        "messageName", "message_name",
+        "notification_type",
+        "notificationType", "push_type",
+        "pushType", "msg_type", "msgType",
+        "request_type", "requestType"
     )
         .mapNotNull { data[it] }
         .any {
@@ -401,7 +467,18 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                 "fetch_all", "refresh_all",
                 "update_all", "check_updates",
                 "reload_data", "force_update",
-                "hard_sync"
+                "hard_sync",
+                // Round 60 Area C (F3):
+                // sync_everything / pull_all /
+                // download_all / fetch_updates /
+                // refresh_now / update_now /
+                // force_fetch / full_refresh /
+                // deep_sync wake a sync.
+                "sync_everything", "pull_all",
+                "download_all", "fetch_updates",
+                "refresh_now", "update_now",
+                "force_fetch", "full_refresh",
+                "deep_sync"
             )
         } ||
     listOf(
@@ -435,7 +512,18 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         "check_updates", "checkUpdates",
         "reload_data", "reloadData",
         "force_update", "forceUpdate",
-        "hard_sync", "hardSync"
+        "hard_sync", "hardSync",
+        // Round 60 Area C (F3): the flag
+        // keys beside the type forms.
+        "sync_everything", "syncEverything",
+        "pull_all", "pullAll",
+        "download_all", "downloadAll",
+        "fetch_updates", "fetchUpdates",
+        "refresh_now", "refreshNow",
+        "update_now", "updateNow",
+        "force_fetch", "forceFetch",
+        "full_refresh", "fullRefresh",
+        "deep_sync", "deepSync"
     )
         .any { key ->
             data[key]?.trim()?.lowercase() in

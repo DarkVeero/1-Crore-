@@ -313,6 +313,90 @@ object GeminiBookSuggest {
                 // one shadowed the real
                 // reply, a closer inside
                 // ended the span early.
+                // Round 60 Area C (F8):
+                // /+ +/ (D), {# #} (Django),
+                // {/* */} (JSX), <%-- --%>
+                // (JSP) and --[[ ]] (Lua)
+                // block comments blank like
+                // /* */ — a shell inside one
+                // shadowed the real reply.
+                c == '/' && i + 1 < reply.length &&
+                    reply[i + 1] == '+' -> {
+                    val closeAt = reply.indexOf(
+                        "+/", i + 2
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
+                c == '{' && i + 1 < reply.length &&
+                    reply[i + 1] == '#' -> {
+                    val closeAt = reply.indexOf(
+                        "#}", i + 2
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
+                c == '{' &&
+                    reply.startsWith("{/*", i) -> {
+                    val closeAt = reply.indexOf(
+                        "*/}", i + 3
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 3
+                    }
+                }
+                c == '<' &&
+                    reply.startsWith("<%--", i) -> {
+                    val closeAt = reply.indexOf(
+                        "--%>", i + 4
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 4
+                    }
+                }
+                c == '-' &&
+                    reply.startsWith("--[[", i) -> {
+                    val closeAt = reply.indexOf(
+                        "]]", i + 4
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
+                // Round 60 Area C (F8):
+                // =begin ... =cut (Pod) blanks
+                // whole, line-anchored.
+                c == '=' &&
+                    reply.startsWith("=begin", i) &&
+                    (i == 0 ||
+                        reply[i - 1] == '\n' ||
+                        reply[i - 1] == '\r') -> {
+                    val cutAt = reply.indexOf(
+                        "\n=cut", i + 6
+                    )
+                    if (cutAt < 0) {
+                        reply.length
+                    } else {
+                        var j = cutAt + 5
+                        while (j < reply.length &&
+                            reply[j] != '\n' &&
+                            reply[j] != '\r'
+                        ) j++
+                        j
+                    }
+                }
                 c == '{' && i + 1 < reply.length &&
                     reply[i + 1] == '-' -> {
                     val closeAt = reply.indexOf(
@@ -375,6 +459,16 @@ object GeminiBookSuggest {
                             reply[i - 1] in
                             "{[(,:=;>\"']")) ||
                     (c == '%' &&
+                        (i == 0 ||
+                            reply[i - 1] <= ' ' ||
+                            reply[i - 1] in
+                            "{[(,:=;>\"']")) ||
+                    // Round 60 Area C (F8):
+                    // Fortran ! and APL ⍝ line
+                    // comments, same start
+                    // guard (a ! glued to a
+                    // word is content).
+                    ((c == '!' || c == '\u235D') &&
                         (i == 0 ||
                             reply[i - 1] <= ' ' ||
                             reply[i - 1] in
@@ -587,7 +681,17 @@ object GeminiBookSuggest {
         "keyword", "searchTerms",
         "search_terms", "queries", "query",
         "searchQuery", "search_query",
-        "search", "phrases", "suggestions"
+        "search", "phrases", "suggestions",
+        // Round 60 Area C (F8): topics /
+        // subjects / categories / labels /
+        // names / searchKeywords /
+        // queryTerms name the terms
+        // (snake twins too).
+        "topics", "subjects",
+        "categories", "labels", "names",
+        "searchKeywords",
+        "search_keywords", "queryTerms",
+        "query_terms"
     )
     private val GEMINI_ID_KEYS = listOf(
         "ids", "id", "itemIds", "item_ids",
@@ -606,7 +710,23 @@ object GeminiBookSuggest {
         "suggestedTitles",
         "suggested_titles",
         "selectedIds", "selected_ids",
-        "resultIds", "result_ids"
+        "resultIds", "result_ids",
+        // Round 60 Area C (F8):
+        // selectedTitles / chosenIds /
+        // rankedIds / orderedIds /
+        // recommendations / items /
+        // entries / suggestedBooks /
+        // matchedIds name the ids
+        // (snake twins too).
+        "selectedTitles",
+        "selected_titles", "chosenIds",
+        "chosen_ids", "rankedIds",
+        "ranked_ids", "orderedIds",
+        "ordered_ids",
+        "recommendations", "items",
+        "entries", "suggestedBooks",
+        "suggested_books", "matchedIds",
+        "matched_ids"
     )
 
     private fun geminiValuesFor(
@@ -633,7 +753,14 @@ object GeminiBookSuggest {
                     Regex(
                         "[,\u060C;|/\n\r\t" +
                             "\u2022\u00B7" +
-                            "\uFF1B\uFF0B]+"
+                            "\uFF1B\uFF0B" +
+                            // Round 60 Area C
+                            // (F8): + & * : ~ ^ \\
+                            // and fullwidth
+                            // ，：｜／ separate too.
+                            "+&*:~^\\\\" +
+                            "\uFF0C\uFF1A" +
+                            "\uFF5C\uFF0F]+"
                     )
                 )
             } else {
