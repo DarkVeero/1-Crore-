@@ -864,11 +864,36 @@ object GroupLogic {
         """(?:c|%63|%43)(?:o|%6f|%4f)""" +
             """(?:d|%64|%44)(?:e|%65|%45)"""
 
+    // Round 51 Area B F1: a dot segment also
+    // rides percent-encoded — WHATWG URL
+    // parsing treats %2e, .%2e, %2e. and
+    // %2e%2e (any case) as the single/double-
+    // dot segments "." / "..", so
+    // "evil.com/join/%2e/FAKE12" tapped in
+    // WhatsApp lands on evil.com/join/FAKE12
+    // while the literal-only segment let it
+    // (and the query / onecrore forms) ride
+    // the share name whole. One shared dot
+    // segment: one or two dots, each literal
+    // or %2e, wherever a literal dot segment
+    // rides the route (before join, between
+    // join and code, before the ?code= mark).
+    // Three dots ("...", "%2e%2e%2e") are an
+    // ordinary segment browsers do NOT
+    // normalize away, so the URL route does
+    // not take them as a dot segment — the
+    // segment must end at a slash or the
+    // query mark.
+    private val INVITE_DOT_SEGMENT =
+        """(?:\.|%2e){1,2}"""
+
     private val INVITE_SLASH_DOT =
-        """/+(?:\.\.?/+)*"""
+        """/+(?:""" + INVITE_DOT_SEGMENT + """/+)*"""
 
     private val INVITE_QUERY_SLASH =
-        """(?:/+(?:\.\.?/+)*\.*)?"""
+        """(?:/+(?:""" + INVITE_DOT_SEGMENT +
+            """/+)*(?:""" + INVITE_DOT_SEGMENT +
+            """|\.*)?)?"""
 
     private val INVITE_JOIN_LABEL_PREFIX =
         """(?:(?<![a-z0-9])join""" +
@@ -981,6 +1006,43 @@ object GroupLogic {
     // [A-Z0-9]{6} token ("Invite FAKE12",
     // "Join: FAKE12") — legit "Join Durood
     // Group" is no code shape and stays.
+    // Round 51 Area B F2: the label table was
+    // English only, so an Urdu label rode the
+    // share name whole ("کوڈ: FAKE12",
+    // "دعوت کوڈ FAKE12") above the real code
+    // line. Urdu labels (کوڈ, دعوت کوڈ and
+    // the natural انوائٹ/جوائن کوڈ, دعوت کا
+    // کوڈ, دعوتِ کوڈ forms) now take the
+    // SAME guard as the English bare code:
+    // a punctuation delimiter or tight "="
+    // (param-guarded) + label token, a
+    // ہے / یہ ہے / is / نمبر bridge + label
+    // token, or space-only + exactly
+    // [A-Z0-9]{6}. A label with no code
+    // token ("کوڈ سرکل", "دعوت کوڈ سرکل"),
+    // a space-only lowercase token, a glued
+    // longer word ("کوڈنگ", "بارکوڈ") and a
+    // "?کوڈ=" param all stay, exactly as
+    // their English twins do. The Arabic
+    // كود (and کود / كوڈ spellings, دعوة
+    // كود, كود الدعوة) is included under
+    // that same guard — label + exact code
+    // token only, so no legit Arabic name
+    // with كود but no code token is touched.
+    // Delimiters exclude letters/digits in
+    // ANY script (\p{L}/\p{N}), never the
+    // English [^a-z0-9] run, which would
+    // swallow the Urdu words after the label.
+    private val INVITE_URDU_CODE_LABEL =
+        """(?:(?:دعوت|انوائٹ|جوائن)""" +
+            """[^\p{L}\p{N}]*""" +
+            """(?:کوڈ|کود|كوڈ|كود)""" +
+            """|دعوت[^\p{L}\p{N}]+کا""" +
+            """[^\p{L}\p{N}]+(?:کوڈ|کود)""" +
+            """|دعوة[^\p{L}\p{N}]*كود""" +
+            """|كود[^\p{L}\p{N}]+الدعوة""" +
+            """|کوڈ|کود|كوڈ|كود)"""
+
     private val INVITE_CODE_LABEL_IN_NAME = Regex(
         """(?i)(?<![a-z0-9])(?:invite|join)""" +
             """[^a-z0-9]*codes?""" +
@@ -999,6 +1061,30 @@ object GroupLogic {
             """|\s+=[^a-z0-9]*)""" +
             INVITE_LABEL_CODE_TOKEN +
             """|(?<![a-z0-9])codes?\s+""" +
+            INVITE_UPPER_CODE_TOKEN +
+            """|(?<![\p{L}\p{N}])""" +
+            INVITE_URDU_CODE_LABEL +
+            """(?![\p{L}\p{N}])[^\p{L}\p{N}]*""" +
+            """(?:(?:یہ[^\p{L}\p{N}]+)?ہے""" +
+            """|is(?![a-z0-9])""" +
+            """|نمبر(?:[^\p{L}\p{N}]*""" +
+            """(?:ہے|is(?![a-z0-9])))?)""" +
+            """(?![\p{L}\p{N}])[^\p{L}\p{N}]*""" +
+            INVITE_LABEL_CODE_TOKEN +
+            """|(?<![\p{L}\p{N}?&#;/])""" +
+            INVITE_URDU_CODE_LABEL +
+            """(?![\p{L}\p{N}])=[^\p{L}\p{N}]*""" +
+            INVITE_LABEL_CODE_TOKEN +
+            """|(?<![\p{L}\p{N}])""" +
+            INVITE_URDU_CODE_LABEL +
+            """(?![\p{L}\p{N}])""" +
+            """(?:\s*[^\s\p{L}\p{N}=]""" +
+            """[^\p{L}\p{N}]*""" +
+            """|\s+=[^\p{L}\p{N}]*)""" +
+            INVITE_LABEL_CODE_TOKEN +
+            """|(?<![\p{L}\p{N}])""" +
+            INVITE_URDU_CODE_LABEL +
+            """(?![\p{L}\p{N}])\s+""" +
             INVITE_UPPER_CODE_TOKEN
     )
 
