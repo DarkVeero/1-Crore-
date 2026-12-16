@@ -224,14 +224,17 @@ class AreaARound56Test {
             assertNull(boundedCleanedNameOrNull(only))
         }
         // Embedded Mn invisibles strip.
+        // Round 62 Area A F8: between letters
+        // they are a word boundary, never a
+        // join.
         assertEquals(
-            "Rza", boundedCleanedNameOrNull("R\u034Fza")
+            "R za", boundedCleanedNameOrNull("R\u034Fza")
         )
         assertEquals(
             "Rza", boundedCleanedNameOrNull("Rza\uFE0F")
         )
         assertEquals(
-            "Rza", boundedCleanedNameOrNull("R\u180Bza")
+            "R za", boundedCleanedNameOrNull("R\u180Bza")
         )
         assertEquals(
             "Rza", boundedCleanedNameOrNull("Rza\u0610")

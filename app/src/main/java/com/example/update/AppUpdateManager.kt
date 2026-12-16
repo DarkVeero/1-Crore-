@@ -479,7 +479,10 @@ class DriveVersionJsonUpdateSource(
                 // canonical no longer shadows a
                 // good snake twin beside it.
                 val versionCode = listOf(
-                    "versionCode", "version_code"
+                    "versionCode", "version_code",
+                    // Round 62 Area A F10: kebab
+                    // twin, same first-valid judge.
+                    "version-code"
                 ).firstNotNullOfOrNull { key ->
                     BackupCodec.boundedInt(
                         obj, key, 1..Int.MAX_VALUE
@@ -501,23 +504,28 @@ class DriveVersionJsonUpdateSource(
                 // also collapse to spaces; the
                 // changelog keeps its legit newlines
                 // (the strip removes only Cf/format).
-                val versionName = capUpdateText(
-                    singleLineDisplayText(
-                        stripUrlFormatControls(
-                            // Round 61 Area A F9: the
-                            // snake version_name twin
-                            // of a snake_case doc.
-                            obj.optString("versionName", "")
-                                .ifBlank {
-                                    obj.optString(
-                                        "version_name", ""
-                                    )
-                                }
-                                .trim()
-                        )
-                    ),
-                    MAX_VERSION_NAME_CHARS
-                )
+                // Round 62 Area A F10: first
+                // VALID versionName wins — a
+                // canonical carrying only format
+                // controls ("\u202E") is non-blank
+                // raw, strips to empty and
+                // shadowed a good version_name /
+                // version-name twin, rejecting
+                // the whole update.
+                val versionName = listOf(
+                    "versionName", "version_name",
+                    "version-name"
+                ).firstNotNullOfOrNull { key ->
+                    capUpdateText(
+                        singleLineDisplayText(
+                            stripUrlFormatControls(
+                                obj.optString(key, "")
+                                    .trim()
+                            )
+                        ),
+                        MAX_VERSION_NAME_CHARS
+                    ).takeIf { it.isNotEmpty() }
+                }.orEmpty()
                 // Round 53 Area A (F3): first VALID
                 // alias wins — a present-but-broken
                 // apkUrl (space/RLO/hostless) no
@@ -533,22 +541,46 @@ class DriveVersionJsonUpdateSource(
                     // download_url twins, same
                     // first-valid judge.
                     "apk_url", "download_url",
-                    "apk_download_url"
+                    "apk_download_url",
+                    // Round 62 Area A F10: kebab
+                    // twins, same first-valid judge.
+                    "apk-url", "download-url",
+                    "apk-download-url"
                 ).firstNotNullOfOrNull { key ->
                     boundedTrimmedDownloadUrl(
                         obj.optString(key, "")
                     )
                 }.orEmpty()
-                val changelog = capUpdateText(
-                    stripUrlFormatControls(
-                        obj.optString("changelog", "").trim()
-                    ).trim(),
-                    MAX_CHANGELOG_CHARS
-                )
+                // Round 62 Area A F10:
+                // releaseNotes / release_notes /
+                // release-notes name the changelog
+                // (first non-blank wins); a
+                // control-only canonical does not
+                // shadow a good twin.
+                val changelog = listOf(
+                    "changelog", "releaseNotes",
+                    "release_notes", "release-notes"
+                ).firstNotNullOfOrNull { key ->
+                    capUpdateText(
+                        stripUrlFormatControls(
+                            obj.optString(key, "").trim()
+                        ).trim(),
+                        MAX_CHANGELOG_CHARS
+                    ).takeIf { it.isNotEmpty() }
+                }.orEmpty()
                 val isForced = obj.optBoolean("isForced", false) ||
                     obj.optBoolean("forced", false) ||
                     obj.optBoolean("critical", false) ||
-                    obj.optBoolean("isDataSafetyOrCritical", false)
+                    obj.optBoolean("isDataSafetyOrCritical", false) ||
+                    // Round 62 Area A F10: snake /
+                    // kebab forced twins — a forced
+                    // update written is_forced /
+                    // forced_update read optional.
+                    obj.optBoolean("is_forced", false) ||
+                    obj.optBoolean("is-forced", false) ||
+                    obj.optBoolean("forcedUpdate", false) ||
+                    obj.optBoolean("forced_update", false) ||
+                    obj.optBoolean("forced-update", false)
                 // Round 1 U-P2-3: expected release fingerprint. A malformed
                 // value is ignored (null) instead of failing the whole check,
                 // so an older or hand-written version.json still works.
@@ -563,9 +595,21 @@ class DriveVersionJsonUpdateSource(
                     // snake_case sha_256 /
                     // apk_sha256 twins, same
                     // first-valid judge.
-                    "sha_256", "apk_sha256"
+                    "sha_256", "apk_sha256",
+                    // Round 62 Area A F10: kebab
+                    // sha-256 twin.
+                    "sha-256", "apk-sha256"
                 ).firstNotNullOfOrNull { key ->
-                    obj.optString(key, "").trim()
+                    // Round 62 Area A F10: format
+                    // controls (an RLO riding the
+                    // fingerprint) strip before the
+                    // judge — the raw candidate
+                    // failed every shape and
+                    // fingerprint validation
+                    // dropped whole.
+                    stripUrlFormatControls(
+                        obj.optString(key, "")
+                    ).trim()
                         .lowercase(Locale.US)
                         .let { candidate ->
                             // Round 61 Area A F9:
@@ -592,6 +636,27 @@ class DriveVersionJsonUpdateSource(
                                     )
                                 ) -> candidate
                                     .replace(":", "")
+                                // Round 62 Area A F10:
+                                // space- / dash-separated
+                                // 32-pair forms (the
+                                // other keytool prints)
+                                // read as the plain hex;
+                                // any other shape still
+                                // drops to null.
+                                candidate.matches(
+                                    Regex(
+                                        "[0-9a-f]{2}" +
+                                            "( [0-9a-f]{2}){31}"
+                                    )
+                                ) -> candidate
+                                    .replace(" ", "")
+                                candidate.matches(
+                                    Regex(
+                                        "[0-9a-f]{2}" +
+                                            "(-[0-9a-f]{2}){31}"
+                                    )
+                                ) -> candidate
+                                    .replace("-", "")
                                 else -> null
                             }
                         }
@@ -622,7 +687,12 @@ class DriveVersionJsonUpdateSource(
                 // alias still drops to null exactly
                 // as before.
                 val sizeBytes = listOf(
-                    "sizeBytes", "apkSizeBytes"
+                    "sizeBytes", "apkSizeBytes",
+                    // Round 62 Area A F10: snake /
+                    // kebab size twins, same
+                    // first-valid judge.
+                    "size_bytes", "apk_size_bytes",
+                    "size-bytes", "apk-size-bytes"
                 ).firstNotNullOfOrNull { key ->
                     BackupCodec.boundedLong(
                         obj, key,

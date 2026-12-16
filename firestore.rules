@@ -311,6 +311,7 @@ service cloud.firestore {
                        (!('createdAt' in existing()) ||
                         !(existing().createdAt is timestamp) ||
                         existing().createdAt > request.time ||
+                        existing().createdAt < timestamp.date(2000, 1, 1) ||
                         incoming().createdAt == existing().createdAt) &&
                        affectedKeysKnownOrDropped([
                          'userId', 'createdAt',
@@ -367,6 +368,7 @@ service cloud.firestore {
                          (!('createdAt' in existing()) ||
                           !(existing().createdAt is timestamp) ||
                           existing().createdAt > request.time ||
+                          existing().createdAt < timestamp.date(2000, 1, 1) ||
                           incoming().createdAt == existing().createdAt) &&
                          affectedKeysKnownOrDropped([
                            'userId', 'dateKey', 'createdAt',
@@ -414,6 +416,7 @@ service cloud.firestore {
                          (!('createdAt' in existing()) ||
                           !(existing().createdAt is timestamp) ||
                           existing().createdAt > request.time ||
+                          existing().createdAt < timestamp.date(2000, 1, 1) ||
                           incoming().createdAt == existing().createdAt) &&
                          affectedKeysKnownOrDropped([
                            'userId', 'createdAt',

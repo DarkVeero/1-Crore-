@@ -223,6 +223,37 @@ internal fun isInvisibleNameCodePoint(cp: Int): Boolean {
         cp in 0xE0000..0xE0FFF
 }
 
+/** Round 62 Area A F8: the Mn/filler invisible
+ *  class (grapheme joiner U+034F, variation
+ *  selectors U+FE0F kin, Mongolian FVS U+180B,
+ *  Arabic honorifics U+0610, tag selectors
+ *  U+E0100, Hangul filler U+115F, object
+ *  replacement U+FFFC, lone surrogates). These
+ *  strip like the rest of the invisible class,
+ *  but BETWEEN two letters/digits they are a
+ *  word boundary — stripping joined the words
+ *  ("Ali\u034FRza" read "AliRza"), the Round 61
+ *  Cf class twin. At an edge or beside a space
+ *  they strip plain, so an honorific after a
+ *  name and a variation selector on an emoji
+ *  leave no padding. Airaab is NOT in this
+ *  class and rides its base; ZWNJ/ZWJ stay
+ *  preserved internal (the guard). Pure. */
+internal fun isBoundaryInvisibleNameCodePoint(
+    cp: Int
+): Boolean =
+    Character.getType(cp) ==
+        Character.SURROGATE.toInt() ||
+        cp == 0x034F || cp == 0x115F ||
+        cp == 0x1160 || cp == 0x3164 ||
+        cp == 0xFFA0 ||
+        cp in 0x180B..0x180D || cp == 0x180F ||
+        cp in 0x17B4..0x17B5 ||
+        cp in 0x0610..0x0615 ||
+        cp in 0xFE00..0xFE0F ||
+        cp in 0xFFF0..0xFFFC ||
+        cp in 0xE0100..0xE01EF
+
 /** A code point that makes a name speakable: not
  *  whitespace, not invisible, not a joiner, and
  *  not a combining mark standing alone (a mark-only
@@ -324,7 +355,19 @@ internal fun stripInvisibleNameChars(text: String): String {
         // (airaab, variation selectors,
         // honorifics — Mn, not in this class)
         // still strip/ride exactly as before.
-        if (cp == 0x2028 || cp == 0x2029 ||
+        if (isBoundaryInvisibleNameCodePoint(cp) &&
+            out.isNotEmpty() &&
+            out[out.length - 1].isLetterOrDigit() &&
+            i + len < text.length &&
+            Character.isLetterOrDigit(
+                Character.codePointAt(text, i + len)
+            )
+        ) {
+            // Round 62 Area A F8: boundary
+            // space-convert (see the predicate).
+            converted += out.length
+            out.append(' ')
+        } else if (cp == 0x2028 || cp == 0x2029 ||
             Character.getType(cp) ==
                 Character.CONTROL.toInt() ||
             (cp != 0x200C && cp != 0x200D &&

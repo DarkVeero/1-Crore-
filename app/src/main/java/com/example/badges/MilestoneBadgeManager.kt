@@ -248,8 +248,34 @@ object MilestoneBadgeManager {
                 .replace('\uFF5C', ';')
                 .replace('\n', ';')
                 .replace('\r', ';')
+                // Round 62 Area A F7: bullet /
+                // middot entry separators and
+                // the ratio / small-colon
+                // tier:millis twins parse like
+                // ';' / ':' — a stored
+                // "1\u2236...\u20222\uFE55..."
+                // rejected whole and sync
+                // overwrote the real stamps.
+                .replace('\u2022', ';')
+                .replace('\u00B7', ';')
+                .replace('\u2023', ';')
+                .replace('\u2236', ':')
+                .replace('\uFE55', ':')
+                .replace('\u02F8', ':')
+                // Fullwidth / Arabic comma and
+                // space separate entries only
+                // when a tier label follows
+                // (the ASCII-comma rule): inside
+                // the millis they are grouping
+                // and the grouped judge
+                // preserves the stamp, while a
+                // decimal-comma millis still
+                // rejects there.
                 .replace(
-                    Regex(",(?=\\s*[0-9]{1,3}\\s*:)"),
+                    Regex(
+                        "[,\\uFF0C\\u060C ]" +
+                            "(?=\\s*[0-9]{1,3}\\s*:)"
+                    ),
                     ";"
                 )
         normalized.split(';').forEach { entry ->

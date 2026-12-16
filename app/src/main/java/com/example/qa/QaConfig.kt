@@ -232,7 +232,22 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
         "allow-gemini", "aiFlag",
         "ai_flag", "ai-flag",
         "geminiFlag", "gemini_flag",
-        "gemini-flag"
+        "gemini-flag",
+        // Round 62 Area A F9: useAI /
+        // isAiEnabled / aiToggle / AI /
+        // Gemini / allowAI / gemini_switch /
+        // ai_allowed name the same switch
+        // (snake/kebab twins too) — an
+        // explicit OFF under any of them
+        // was ignored and AI failed OPEN.
+        "useAI", "isAiEnabled",
+        "is_ai_enabled", "is-ai-enabled",
+        "aiToggle", "ai_toggle",
+        "ai-toggle", "AI", "Gemini",
+        "allowAI", "gemini_switch",
+        "geminiSwitch", "gemini-switch",
+        "ai_allowed", "aiAllowed",
+        "ai-allowed"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             return data[key] as? Boolean ?: false
@@ -851,7 +866,23 @@ internal fun parseConfigLanguages(
         "permitted-languages",
         "enabledLocales",
         "enabled_locales",
-        "enabled-locales"
+        "enabled-locales",
+        // Round 62 Area A F9:
+        // visibleLanguages /
+        // pickerLanguages / uiLanguages
+        // read too (twins too, first
+        // present wins, unrecognised
+        // fails closed). Bare "visible" /
+        // "ui" stay OUT, like bare
+        // "allowed" / "active" above.
+        "visibleLanguages",
+        "visible_languages",
+        "visible-languages",
+        "pickerLanguages",
+        "picker_languages",
+        "picker-languages",
+        "uiLanguages", "ui_languages",
+        "ui-languages"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             raw = data[key]
@@ -907,7 +938,21 @@ internal fun parseConfigLanguages(
             "\\uFF06\\uFF0E\\uFF3F\\uFF1D" +
             "\\uFF5E\\uFF03\\uFF20\\uFF0A" +
             "\\u30FB\\uFF65" +
-            "\\u061F\\u06D4\\u066A\\u066D]+"
+            "\\u061F\\u06D4\\u066A\\u066D" +
+            // Round 62 Area A F9: arrows,
+            // multiply, guillemets, the
+            // hyphenation point U+2027 and
+            // fullwidth brackets separate
+            // too — "ur\u2192en" / "ur\u00D7en" /
+            // "ur\u00ABen\u00BB" / "ur\u2027en" /
+            // "\uFF3Bur\uFF3D\uFF3Ben\uFF3D" read as
+            // one entry and dropped en.
+            "\\u2190-\\u2194\\u21D2" +
+            "\\u00D7\\u2715\\u2716" +
+            "\\u00AB\\u00BB\\u2039\\u203A" +
+            "\\u2027" +
+            "\\uFF08\\uFF09\\uFF3B\\uFF3D" +
+            "\\uFF5B\\uFF5D\\uFF1C\\uFF1E]+"
     )
     val entries: List<*> = when (raw) {
         is List<*> -> raw

@@ -2598,6 +2598,50 @@ internal fun normalizeYearsInputOrNull(
             codePoint == 0xFF0F ||
             codePoint == 0x2044 ||
             codePoint == 0x2215 ||
+            // Round 62 Area A F5: operator /
+            // punctuation pastes refuse whole
+            // like the sign/slash class — each
+            // dropped silently and invented a
+            // plan ("1:30" -> 130, "50%" -> 50,
+            // "1;5" -> 15, "1\\2" -> 12,
+            // "1\u00F72" -> 12, "2\u00D73" -> 23,
+            // "1'5" -> 15, a vulgar fraction /
+            // superscript digit vanished).
+            // Colon, percent, semicolon,
+            // backslash, divide, multiply,
+            // apostrophe (fullwidth twins
+            // included), vulgar fractions and
+            // superscript digits.
+            codePoint == ':'.code ||
+            codePoint == 0xFF1A ||
+            codePoint == 0x02F8 ||
+            codePoint == 0x2236 ||
+            codePoint == 0xFE55 ||
+            codePoint == '%'.code ||
+            codePoint == 0xFF05 ||
+            codePoint == 0x066A ||
+            codePoint == ';'.code ||
+            codePoint == 0xFF1B ||
+            codePoint == 0x061B ||
+            codePoint == '\\'.code ||
+            codePoint == 0xFF3C ||
+            codePoint == 0x00F7 ||
+            codePoint == 0x00D7 ||
+            codePoint == '*'.code ||
+            codePoint == 0xFF0A ||
+            codePoint == 0x2715 ||
+            codePoint == 0x2716 ||
+            codePoint == '\''.code ||
+            codePoint == 0x2019 ||
+            codePoint == 0x02BC ||
+            codePoint == 0xFF07 ||
+            codePoint in 0x00BC..0x00BE ||
+            codePoint in 0x2150..0x215E ||
+            codePoint == 0x2189 ||
+            codePoint == 0x00B2 ||
+            codePoint == 0x00B3 ||
+            codePoint == 0x00B9 ||
+            codePoint in 0x2070..0x2079 ||
             Character.isLetter(codePoint)
         ) {
             return null

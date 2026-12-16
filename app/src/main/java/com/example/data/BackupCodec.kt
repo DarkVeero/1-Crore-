@@ -326,7 +326,23 @@ object BackupCodec {
                     ch == '\u00A0' || ch == '\u202F' ||
                     ch == '_' || ch == '\uFF0C' ||
                     ch == '\t' || ch == '\u2009' ||
-                    ch == '\u066C' -> {
+                    ch == '\u066C' ||
+                    // Round 62 Area A F6: em/en/
+                    // ogham/ideographic and the
+                    // remaining Unicode spaces,
+                    // the fullwidth apostrophe
+                    // and the Arabic comma group
+                    // like their ASCII twins —
+                    // "1\u2003000" / "1\u1680000" /
+                    // "1\uFF07000" / "1\u060C000"
+                    // rejected whole. Group-size
+                    // validation above still
+                    // refuses a decimal comma.
+                    ch == '\uFF07' || ch == '\u060C' ||
+                    ch == '\u1680' ||
+                    ch in '\u2000'..'\u200A' ||
+                    ch == '\u205F' ||
+                    ch == '\u3000' -> {
                     // Singly between digits only:
                     // a leading / trailing / doubled
                     // separator, or one right after

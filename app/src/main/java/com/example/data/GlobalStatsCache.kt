@@ -413,6 +413,51 @@ object GlobalStatsCache {
                     }
                 }
             }
+            // Round 62 Area A F3: lakh-grouped
+            // number (first group 1-2, middle
+            // groups exactly 2, last exactly 3)
+            // — "1,00,000" / "10,00,000" fell
+            // through to the plain-list judge
+            // and read as [1] / [10], dropping
+            // the real milestone. Counts as a
+            // grouped number in the DP, so a
+            // western multi list
+            // ("50,000,100,000") and a lakh
+            // multi list both partition whole.
+            if (segment.length in 1..2 &&
+                segment[0] != '0'
+            ) {
+                var digits = segment
+                var groups = 0
+                // Middle 2-digit groups, then
+                // the closing 3-digit group.
+                while (i + groups + 1 < n &&
+                    digitSegments[i + groups + 1]
+                        .length == 2 &&
+                    digits.length + 5 <= 13
+                ) {
+                    groups++
+                    digits += digitSegments[i + groups]
+                    if (i + groups + 1 < n &&
+                        digitSegments[i + groups + 1]
+                            .length == 3
+                    ) {
+                        val value = (digits +
+                            digitSegments[i + groups + 1])
+                            .toLongOrNull()
+                        if (value != null && value in
+                            1L..MAX_GLOBAL_TOTAL_COUNT
+                        ) {
+                            consider(
+                                1, value,
+                                i + groups + 2
+                            )
+                        }
+                    }
+                }
+                // No middle group: "1,000" shape
+                // is already the western arm.
+            }
             bestThousands[i] = chosenThousands
             bestTotal[i] = maxOf(chosenTotal, 0)
             bestValue[i] = chosenValue
@@ -504,7 +549,25 @@ object GlobalStatsCache {
                     // and read as SENT. A grouped
                     // number's single spaces ride
                     // through the collapse intact.
-                    .replace(Regex("\\s+"), " ")
+                    // Round 62 Area A F4: Unicode
+                    // spaces (NBSP, em/en/ogham/
+                    // ideographic and kin — Java
+                    // \\s misses them) collapse
+                    // like ASCII whitespace, and
+                    // doubled snake/kebab joins
+                    // ("never__sent") fold to the
+                    // single form in the set.
+                    .replace(
+                        Regex(
+                            "[\\s\\u00A0\\u1680" +
+                                "\\u2000-\\u200A\\u202F" +
+                                "\\u205F\\u3000]+"
+                        ),
+                        " "
+                    )
+                    .replace(Regex("_{2,}"), "_")
+                    .replace(Regex("-{2,}"), "-")
+                    .trim()
                     .trim { ch ->
                         ch in "()[]{}<>.,;:!?\"'\u00AB\u00BB"
                     }
@@ -581,6 +644,14 @@ object GlobalStatsCache {
                     "retired", "deprecated",
                     "obsolete", "shelved",
                     "parked", "locked", "banned",
+                    // Round 62 Area A F4: the
+                    // remaining not-sent words.
+                    "aborted", "discarded",
+                    "erased", "purged",
+                    "unpublished", "not posted",
+                    "not_posted", "not-posted",
+                    "awaiting", "undelivered",
+                    "bounced",
                     "inf", "+inf", "-inf",
                     "infinity", "+infinity",
                     "-infinity"
@@ -629,7 +700,11 @@ object GlobalStatsCache {
         data: Map<String, Any?>
     ): List<Long> {
         for (key in listOf(
-            "sentMilestones", "milestonesSent", "milestones"
+            "sentMilestones", "milestonesSent", "milestones",
+            // Round 62 Area A F2: snake/kebab
+            // twins of the canonical key.
+            "sent_milestones", "sent-milestones",
+            "milestones_sent", "milestones-sent"
         )) {
             val raw = data[key] ?: continue
             // Round 56 Area A F7: a string/number
@@ -733,12 +808,27 @@ object GlobalStatsCache {
         fetchedAtMillis: Long
     ): GlobalCounterStats? {
         if (!exists || data == null) return null
-        val totalCount = parseNonNegativeLong(
-            data["totalCount"], MAX_GLOBAL_TOTAL_COUNT
-        ) ?: return null
-        val userCount = parseNonNegativeLong(
-            data["userCount"], MAX_GLOBAL_USER_COUNT
-        ) ?: return null
+        // Round 62 Area A F2: snake/kebab
+        // twins read too, first VALID wins —
+        // a snake_case stats doc rejected
+        // whole, and a malformed canonical
+        // shadowed a good twin beside it.
+        val totalCount = listOf(
+            "totalCount", "total_count",
+            "total-count"
+        ).firstNotNullOfOrNull { key ->
+            parseNonNegativeLong(
+                data[key], MAX_GLOBAL_TOTAL_COUNT
+            )
+        } ?: return null
+        val userCount = listOf(
+            "userCount", "user_count",
+            "user-count"
+        ).firstNotNullOfOrNull { key ->
+            parseNonNegativeLong(
+                data[key], MAX_GLOBAL_USER_COUNT
+            )
+        } ?: return null
         val sentMilestones = parseMilestoneAliases(data)
         // Fix 160 (Round 10 L3-P2-4): the aggregate writes updatedAtMillis
         // on every hourly run; the app reads it so Home can show how old
@@ -750,7 +840,13 @@ object GlobalStatsCache {
         val plausibleFetchedAt = fetchedAtMillis
             .takeIf { isPlausibleFetchedAt(it) } ?: 0L
         val serverUpdatedAtMillis = boundedServerUpdatedAtMillis(
-            parseNonNegativeLong(data["updatedAtMillis"]) ?: 0L,
+            listOf(
+                "updatedAtMillis",
+                "updated_at_millis",
+                "updated-at-millis"
+            ).firstNotNullOfOrNull { key ->
+                parseNonNegativeLong(data[key])
+            } ?: 0L,
             if (plausibleFetchedAt > 0L) {
                 plausibleFetchedAt
             } else {

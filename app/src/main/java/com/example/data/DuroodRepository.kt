@@ -9853,6 +9853,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         ): Boolean {
             val millis = (raw as? Timestamp)
                 ?.toDate()?.time ?: return true
+            // Round 62 Area A F1: ancient floor —
+            // a pre-2000 createdAt/updatedAt (epoch
+            // 0 included) read as a real creation
+            // stamp forever; every sibling judge
+            // floors at 2000. It repairs to the
+            // server stamp like a future one (the
+            // rules heal arms carry the same floor
+            // so the pin may move).
             // Round 61 Area A F1: cap the repair
             // bound at the 2100 ceiling like every
             // sibling judge — a wall near Long.MAX
@@ -9860,7 +9868,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // a Long.MAX createdAt/updatedAt read
             // as needing no repair and the rules-
             // invalid doc stayed poisoned forever.
-            return millis > minOf(
+            return millis < 946_684_800_000L ||
+                millis > minOf(
                 saturatingAddLong(
                     nowMillis,
                     CLOUD_TIMESTAMP_FUTURE_ALLOWANCE_MILLIS
@@ -9890,7 +9899,16 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             // wall passed as valid and never
             // repaired; it now heals to the
             // bounded ceiling value.
+            // Round 62 Area A F1: ancient floor
+            // twin — a stamp in 1..pre-2000 passed
+            // as valid while boundedCloudMillis
+            // read it unknown (0), so the stored
+            // poison never healed. 0 itself stays
+            // legit (absent/unrecorded, no repair)
+            // and an absent key is never written
+            // by the containsKey-guarded callers.
             return if (value < 0L ||
+                value in 1L until 946_684_800_000L ||
                 value > BackupCodec
                     .maxAllowedMillis(nowMillis)
             ) {
