@@ -1741,6 +1741,16 @@ internal object OrderedIdListStore {
                 else -> i++
             }
         }
+        // Round 63 Area C (F1): the parent
+        // is judged whole for EVERY stamp
+        // field, scalar too — the poison
+        // pass ran only when an array field
+        // was named and zeroed only it, so
+        // a scalar stamp in a garbage
+        // parent (trailing token, missing
+        // comma, malformed duplicate)
+        // ranked fresh while org.json
+        // rejects the raw whole.
         // Round 59 Area C (F1): the PARENT
         // object is judged whole for an
         // array stamp — {"timestamps":
@@ -1763,7 +1773,7 @@ internal object OrderedIdListStore {
         // itself, and a scan truncated by
         // maxScanChars never poisons on
         // the unclosed tail.
-        if (arrayStampFields.isNotEmpty()) {
+        if (fields.isNotEmpty()) {
             val frames =
                 mutableListOf<Triple<Char, Int, Int>>()
             val poisoned = mutableSetOf<Int>()
@@ -2047,7 +2057,7 @@ internal object OrderedIdListStore {
                     poisoned.addAll(openParents)
                 }
             }
-            for (field in arrayStampFields) {
+            for (field in fields) {
                 val byParent =
                     lastByParent[field] ?: continue
                 if (leadingGarbage ||
@@ -2778,7 +2788,14 @@ internal fun containsUrlBidiControl(url: String): Boolean {
             // \u275B-\u2760 ornament
             // quotes reject like the
             // rest.
-            cp in 0x275B..0x2760
+            // Round 63 Area C (F2):
+            // \u2761-\u2767 ornament /
+            // heart dingbats reject
+            // like the rest (linkify
+            // stops there too; they
+            // are no bracket pair, so
+            // no hawala wrap).
+            cp in 0x275B..0x2767
         ) {
             return true
         }
@@ -4150,7 +4167,33 @@ data class AnnouncementItem(
             "idle_threshold", "absent_threshold", "inactive-after-days",
             "days-since-visit", "last-active-days", "days-away",
             "away-days", "dormant-days", "days-dormant",
-            "inactivity-threshold", "idle-threshold", "absent-threshold"
+            "inactivity-threshold", "idle-threshold", "absent-threshold",
+            // Round 63 Area C (F4): every
+            // new cap / once / urgent /
+            // targeting alias likewise.
+            "dailyImpressions", "daily_impressions", "daily-impressions",
+            "dailyViews", "daily_views", "daily-views",
+            "dailyShows", "daily_shows", "daily-shows",
+            "limitDaily", "limit_daily", "limit-daily",
+            "capDaily", "cap_daily", "cap-daily",
+            "weeklyImpressions", "weekly_impressions", "weekly-impressions",
+            "weeklyViews", "weekly_views", "weekly-views",
+            "weeklyShows", "weekly_shows", "weekly-shows",
+            "limitWeekly", "limit_weekly", "limit-weekly",
+            "capWeekly", "cap_weekly", "cap-weekly",
+            "showOnlyOnce", "show_only_once", "show-only-once",
+            "oneShow", "one_show", "one-show",
+            "onlyOneShow", "only_one_show", "only-one-show",
+            "displayOneTime", "display_one_time", "display-one-time",
+            "oneTimeDisplay", "one_time_display", "one-time-display",
+            "urgentPriority", "urgent_priority", "urgent-priority",
+            "priorityCritical", "priority_critical", "priority-critical",
+            "emergencyFlag", "emergency_flag", "emergency-flag",
+            "criticalFlag", "critical_flag", "critical-flag",
+            "daysAbsent", "days_absent", "days-absent",
+            "offlineDays", "offline_days", "offline-days",
+            "daysOffline", "days_offline", "days-offline",
+            "idleForDays", "idle_for_days", "idle-for-days"
         )
         if (stampUpdatedAt) aliasFields += "updated_at"
         aliasFields.forEach { alias ->
@@ -4559,7 +4602,33 @@ data class AnnouncementItem(
                 "idle_threshold", "absent_threshold", "inactive-after-days",
                 "days-since-visit", "last-active-days", "days-away",
                 "away-days", "dormant-days", "days-dormant",
-                "inactivity-threshold", "idle-threshold", "absent-threshold"
+                "inactivity-threshold", "idle-threshold", "absent-threshold",
+                // Round 63 Area C (F4): every
+                // new cap / once / urgent /
+                // targeting alias likewise.
+                "dailyImpressions", "daily_impressions", "daily-impressions",
+                "dailyViews", "daily_views", "daily-views",
+                "dailyShows", "daily_shows", "daily-shows",
+                "limitDaily", "limit_daily", "limit-daily",
+                "capDaily", "cap_daily", "cap-daily",
+                "weeklyImpressions", "weekly_impressions", "weekly-impressions",
+                "weeklyViews", "weekly_views", "weekly-views",
+                "weeklyShows", "weekly_shows", "weekly-shows",
+                "limitWeekly", "limit_weekly", "limit-weekly",
+                "capWeekly", "cap_weekly", "cap-weekly",
+                "showOnlyOnce", "show_only_once", "show-only-once",
+                "oneShow", "one_show", "one-show",
+                "onlyOneShow", "only_one_show", "only-one-show",
+                "displayOneTime", "display_one_time", "display-one-time",
+                "oneTimeDisplay", "one_time_display", "one-time-display",
+                "urgentPriority", "urgent_priority", "urgent-priority",
+                "priorityCritical", "priority_critical", "priority-critical",
+                "emergencyFlag", "emergency_flag", "emergency-flag",
+                "criticalFlag", "critical_flag", "critical-flag",
+                "daysAbsent", "days_absent", "days-absent",
+                "offlineDays", "offline_days", "offline-days",
+                "daysOffline", "days_offline", "days-offline",
+                "idleForDays", "idle_for_days", "idle-for-days"
             )) {
                 if (obj.has(key)) {
                     dataMap[key] = obj.opt(key)
@@ -5071,7 +5140,16 @@ object AnnouncementParser {
                 // dailyFrequency and twins.
                 data["displaysDaily"], data["frequencyDaily"], data["dailyFrequency"],
                 data["displays_daily"], data["frequency_daily"], data["daily_frequency"],
-                data["displays-daily"], data["frequency-daily"], data["daily-frequency"]
+                data["displays-daily"], data["frequency-daily"], data["daily-frequency"],
+                // Round 63 Area C (F4):
+                // dailyImpressions /
+                // dailyViews / dailyShows /
+                // limitDaily / capDaily.
+                data["dailyImpressions"], data["daily_impressions"], data["daily-impressions"],
+                data["dailyViews"], data["daily_views"], data["daily-views"],
+                data["dailyShows"], data["daily_shows"], data["daily-shows"],
+                data["limitDaily"], data["limit_daily"], data["limit-daily"],
+                data["capDaily"], data["cap_daily"], data["cap-daily"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_DAY_LIMIT,
@@ -5139,7 +5217,14 @@ object AnnouncementParser {
                 // weekly twins.
                 data["displaysWeekly"], data["frequencyWeekly"], data["weeklyFrequency"],
                 data["displays_weekly"], data["frequency_weekly"], data["weekly_frequency"],
-                data["displays-weekly"], data["frequency-weekly"], data["weekly-frequency"]
+                data["displays-weekly"], data["frequency-weekly"], data["weekly-frequency"],
+                // Round 63 Area C (F4): the
+                // weekly twins.
+                data["weeklyImpressions"], data["weekly_impressions"], data["weekly-impressions"],
+                data["weeklyViews"], data["weekly_views"], data["weekly-views"],
+                data["weeklyShows"], data["weekly_shows"], data["weekly-shows"],
+                data["limitWeekly"], data["limit_weekly"], data["limit-weekly"],
+                data["capWeekly"], data["cap_weekly"], data["cap-weekly"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_WEEK_LIMIT,
@@ -5221,7 +5306,14 @@ object AnnouncementParser {
                     targetMap["idle_threshold"], targetMap["absent_threshold"], targetMap["inactive-after-days"],
                     targetMap["days-since-visit"], targetMap["last-active-days"], targetMap["days-away"],
                     targetMap["away-days"], targetMap["dormant-days"], targetMap["days-dormant"],
-                    targetMap["inactivity-threshold"], targetMap["idle-threshold"], targetMap["absent-threshold"]
+                    targetMap["inactivity-threshold"], targetMap["idle-threshold"], targetMap["absent-threshold"],
+                    // Round 63 Area C (F4):
+                    // daysAbsent / offlineDays /
+                    // daysOffline / idleForDays.
+                    targetMap["daysAbsent"], targetMap["days_absent"], targetMap["days-absent"],
+                    targetMap["offlineDays"], targetMap["offline_days"], targetMap["offline-days"],
+                    targetMap["daysOffline"], targetMap["days_offline"], targetMap["days-offline"],
+                    targetMap["idleForDays"], targetMap["idle_for_days"], targetMap["idle-for-days"]
                 )
             } + listOf(
                 data["inactiveDays"], data["inactive_days"],
@@ -5250,7 +5342,12 @@ object AnnouncementParser {
                 data["idle_threshold"], data["absent_threshold"], data["inactive-after-days"],
                 data["days-since-visit"], data["last-active-days"], data["days-away"],
                 data["away-days"], data["dormant-days"], data["days-dormant"],
-                data["inactivity-threshold"], data["idle-threshold"], data["absent-threshold"]
+                data["inactivity-threshold"], data["idle-threshold"], data["absent-threshold"],
+                // Round 63 Area C (F4).
+                data["daysAbsent"], data["days_absent"], data["days-absent"],
+                data["offlineDays"], data["offline_days"], data["offline-days"],
+                data["daysOffline"], data["days_offline"], data["days-offline"],
+                data["idleForDays"], data["idle_for_days"], data["idle-for-days"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_INACTIVE_DAYS_THRESHOLD,
@@ -5285,7 +5382,16 @@ object AnnouncementParser {
                 data["urgent_flag"], data["priority_urgent"], data["highest_priority"],
                 data["max_priority"], data["critical_priority"], data["is_emergency"],
                 data["urgent-flag"], data["priority-urgent"], data["highest-priority"],
-                data["max-priority"], data["critical-priority"], data["is-emergency"]
+                data["max-priority"], data["critical-priority"], data["is-emergency"],
+                // Round 63 Area C (F4):
+                // urgentPriority /
+                // priorityCritical /
+                // emergencyFlag /
+                // criticalFlag name urgent.
+                data["urgentPriority"], data["urgent_priority"], data["urgent-priority"],
+                data["priorityCritical"], data["priority_critical"], data["priority-critical"],
+                data["emergencyFlag"], data["emergency_flag"], data["emergency-flag"],
+                data["criticalFlag"], data["critical_flag"], data["critical-flag"]
             ),
             defaultVal = false
         )
@@ -5330,7 +5436,17 @@ object AnnouncementParser {
                 data["displayOnceOnly"], data["oneDisplay"], data["onlyOneDisplay"],
                 data["onceEver"], data["display_once_only"], data["one_display"],
                 data["only_one_display"], data["once_ever"], data["display-once-only"],
-                data["one-display"], data["only-one-display"], data["once-ever"]
+                data["one-display"], data["only-one-display"], data["once-ever"],
+                // Round 63 Area C (F4):
+                // showOnlyOnce / oneShow /
+                // onlyOneShow /
+                // displayOneTime /
+                // oneTimeDisplay.
+                data["showOnlyOnce"], data["show_only_once"], data["show-only-once"],
+                data["oneShow"], data["one_show"], data["one-show"],
+                data["onlyOneShow"], data["only_one_show"], data["only-one-show"],
+                data["displayOneTime"], data["display_one_time"], data["display-one-time"],
+                data["oneTimeDisplay"], data["one_time_display"], data["one-time-display"]
             ),
             defaultVal = false
         )

@@ -1753,6 +1753,22 @@ object LocalDataSync {
                     "المآخذ", "المنابع",
                     "فہرست مراجع",
                     "قائمة المراجع",
+                    // Round 63 Area C (F12):
+                    // Suggested / Recommended
+                    // references, Additional /
+                    // Selected reading, Cited
+                    // references, List of
+                    // sources, Sources cited,
+                    // Bibliography list strip
+                    // like the rest.
+                    "suggested references",
+                    "recommended references",
+                    "additional reading",
+                    "selected reading",
+                    "cited references",
+                    "list of sources",
+                    "sources cited",
+                    "bibliography list",
                     "refs", "cited", "see",
                     "vide", "foot-note",
                     "end-note", "source list",
@@ -1878,7 +1894,16 @@ object LocalDataSync {
                     "recommended reading",
                     "selected references",
                     "additional references",
-                    "cited works" ->
+                    "cited works",
+                    // Round 63 Area C (F12).
+                    "suggested references",
+                    "recommended references",
+                    "additional reading",
+                    "selected reading",
+                    "cited references",
+                    "list of sources",
+                    "sources cited",
+                    "bibliography list" ->
                         listOf(
                             listOf("number"),
                             listOf("no")
@@ -1928,7 +1953,16 @@ object LocalDataSync {
                         "recommended reading",
                         "selected references",
                         "additional references",
-                        "cited works"
+                        "cited works",
+                        // Round 63 Area C (F12).
+                        "suggested references",
+                        "recommended references",
+                        "additional reading",
+                        "selected reading",
+                        "cited references",
+                        "list of sources",
+                        "sources cited",
+                        "bibliography list"
                     )
                 ) {
                     at = skipMarks(at + 1)
@@ -2678,7 +2712,18 @@ object LocalDataSync {
                     // packageUrl and twins.
                     "contentUrl", "bundleUrl", "packageUrl",
                     "content_url", "bundle_url", "package_url",
-                    "content-url", "bundle-url", "package-url"
+                    "content-url", "bundle-url", "package-url",
+                    // Round 63 Area C (F6):
+                    // dataUrl / contentLink /
+                    // bundleLink /
+                    // packageLink and twins,
+                    // plus the kebab
+                    // file-url / source-url.
+                    "dataUrl", "data_url", "data-url",
+                    "contentLink", "content_link", "content-link",
+                    "bundleLink", "bundle_link", "bundle-link",
+                    "packageLink", "package_link", "package-link",
+                    "file-url", "source-url"
                 )
             ).trim()
             // The bundled manifest has no URL (the file is an asset);
@@ -2716,7 +2761,23 @@ object LocalDataSync {
                 "totals", "recordCounts",
                 "record_counts",
                 "record-counts", "itemCounts",
-                "item_counts", "item-counts"
+                "item_counts", "item-counts",
+                // Round 63 Area C (F6):
+                // entry_counts /
+                // entry-counts /
+                // entry_count /
+                // recordTotals /
+                // itemTotals name the
+                // counts object too.
+                "entry_counts",
+                "entry-counts",
+                "entry_count",
+                "recordTotals",
+                "record_totals",
+                "record-totals",
+                "itemTotals",
+                "item_totals",
+                "item-totals"
             ).firstNotNullOfOrNull { alias ->
                 if (obj.has(alias)) {
                     // First present wins, even
@@ -2767,7 +2828,17 @@ object LocalDataSync {
                     // downloadSize and twins.
                     "payloadBytes", "byteLength", "downloadSize",
                     "payload_bytes", "byte_length", "download_size",
-                    "payload-bytes", "byte-length", "download-size"
+                    "payload-bytes", "byte-length", "download-size",
+                    // Round 63 Area C (F6):
+                    // contentBytes /
+                    // dataBytes /
+                    // downloadBytes and
+                    // twins, plus kebab
+                    // content-length.
+                    "contentBytes", "content_bytes", "content-bytes",
+                    "dataBytes", "data_bytes", "data-bytes",
+                    "downloadBytes", "download_bytes", "download-bytes",
+                    "content-length"
                 ),
                 0
             ) ?: return reject()
@@ -2800,7 +2871,15 @@ object LocalDataSync {
                     "fileHash", "checksumSha256", "hashSha256",
                     "digestSha256", "file_hash", "checksum_sha256",
                     "hash_sha256", "digest_sha256", "file-hash",
-                    "checksum-sha256", "hash-sha256", "digest-sha256"
+                    "checksum-sha256", "hash-sha256", "digest-sha256",
+                    // Round 63 Area C (F6):
+                    // sha256Digest /
+                    // fileSha256 /
+                    // contentSha256 and
+                    // twins.
+                    "sha256Digest", "sha256_digest", "sha256-digest",
+                    "fileSha256", "file_sha256", "file-sha256",
+                    "contentSha256", "content_sha256", "content-sha256"
                 )
             )
             if (declaredBytes !in 1..MAX_DATA_FILE_BYTES) return reject()
@@ -4170,6 +4249,34 @@ object LocalDataSync {
             // created_time already read).
             "createdTime" to false,
             "created-time" to false,
+            // Round 63 Area C (F7): the
+            // kebab twins of the created
+            // aliases (published-at and
+            // kin) judge by magnitude
+            // like their camel/snake
+            // forms.
+            "inserted-at" to false,
+            "added-at" to false,
+            "creation-time" to false,
+            "uploaded-at" to false,
+            "imported-at" to false,
+            "created-on" to false,
+            "date-created" to false,
+            "unix-time" to false,
+            "epoch-time" to false,
+            "posted-at" to false,
+            "released-at" to false,
+            "issued-at" to false,
+            "authored-at" to false,
+            "written-at" to false,
+            "generated-at" to false,
+            "saved-at" to false,
+            "recorded-at" to false,
+            "first-seen-at" to false,
+            "submitted-at" to false,
+            "originated-at" to false,
+            "time-created" to false,
+            "published-at" to false,
             "timestamp" to false,
             "date" to false,
             "time" to false
@@ -4200,7 +4307,15 @@ object LocalDataSync {
                 is Boolean -> raw
                 is Number -> raw.toDouble() == 1.0
                 is String -> when (
+                    // Round 63 Area C (F7):
+                    // dash/space forms
+                    // normalise like the
+                    // status judge
+                    // (in-operation /
+                    // on air read true).
                     raw.trim().lowercase(Locale.ROOT)
+                        .replace('-', '_')
+                        .replace(' ', '_')
                 ) {
                     "true", "1", "yes", "on",
                     "active", "enabled",
@@ -4238,7 +4353,13 @@ object LocalDataSync {
                     // in_operation / on_air /
                     // functioning read true.
                     "in_operation", "on_air",
-                    "functioning" -> true
+                    "functioning",
+                    // Round 63 Area C (F7):
+                    // published / approved
+                    // flag values read true
+                    // like the status kin.
+                    "published",
+                    "approved" -> true
                     "false", "0", "no", "off",
                     "inactive", "disabled",
                     "paused",
@@ -4262,7 +4383,15 @@ object LocalDataSync {
                     "deprecated", "obsolete",
                     "stopped", "halted",
                     "terminated",
-                    "trashed" -> false
+                    "trashed",
+                    // Round 63 Area C (F7):
+                    // removed / draft /
+                    // offline / archived
+                    // flag values read
+                    // false.
+                    "removed", "draft",
+                    "offline",
+                    "archived" -> false
                     else -> false
                 }
                 else -> false
@@ -4316,7 +4445,13 @@ object LocalDataSync {
             "isRemoved", "is_removed",
             "isBanned", "is_banned",
             "isOffline", "is_offline",
-            "isDraft", "is_draft"
+            "isDraft", "is_draft",
+            // Round 63 Area C (F7): the
+            // bare inverse keys removed /
+            // draft / offline / archived
+            // invert like their is- kin.
+            "removed", "draft",
+            "offline", "archived"
         )) {
             if (!obj.has(key) || obj.isNull(key)) {
                 continue
@@ -4450,7 +4585,20 @@ object LocalDataSync {
             "availableFlag",
             "available_flag",
             "currentlyActive",
-            "currently_active"
+            "currently_active",
+            // Round 63 Area C (F7):
+            // activeFlag / isActiveFlag
+            // read like active (twins
+            // too, and the kebab twins
+            // of the Round 62 keys).
+            "activeFlag", "active_flag",
+            "active-flag",
+            "isActiveFlag",
+            "is_active_flag",
+            "is-active-flag",
+            "enabled-flag", "live-flag",
+            "available-flag",
+            "currently-active"
         )) {
             flagValue(key)?.let { return it }
         }

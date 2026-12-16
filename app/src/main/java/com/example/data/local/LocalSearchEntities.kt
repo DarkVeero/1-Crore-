@@ -470,7 +470,13 @@ internal const val SHARED_LABEL_SEPARATOR_CHARS =
         // along.
         "\u2034\u2057\u060D" +
         "\u0703\u0704\u0705\u0706" +
-        "\u0707\u0708\u0709\u2A29"
+        "\u0707\u0708\u0709\u2A29" +
+        // Round 63 Area C (F12):
+        // \u2035-\u2037 \u070A-\u070D
+        // separate like the colon
+        // family.
+        "\u2035\u2036\u2037" +
+        "\u070A\u070B\u070C\u070D"
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -1623,7 +1629,11 @@ internal fun ordinalPairBookVolumeNumbers(
                     "leker", "leyke", "leykar",
                     // Round 60 Area C (F13):
                     // layker / leykr glued.
-                    "layker", "leykr"
+                    "layker", "leykr",
+                    // Round 63 Area C (F13):
+                    // laikar / laike / laikr
+                    // glued range too.
+                    "laikar", "laike", "laikr"
                 ) &&
                     values.isNotEmpty() -> {
                     rangePending = true
@@ -1780,7 +1790,19 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // Round 62 Area C (F5):
                     // \u2A23-\u2A28 sign/list
                     // like '+'.
-                    codePoint in 0x2A23..0x2A28 ->
+                    codePoint in 0x2A23..0x2A28 ||
+                    // Round 63 Area C (F5):
+                    // superscript/subscript/
+                    // small/fullwidth plus
+                    // (207A/208A/FE62/FF0B)
+                    // sign/list like '+' —
+                    // caps/manifest already
+                    // read them, volume did
+                    // not.
+                    codePoint == 0x207A ||
+                    codePoint == 0x208A ||
+                    codePoint == 0xFE62 ||
+                    codePoint == 0xFF0B ->
                     append('+')
                 codePoint == 0xFF0D ||
                     codePoint == 0x2212 ||
@@ -1941,8 +1963,22 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // 2ₑ1 was no volume 20).
                     // \u24E0 (circled q) and
                     // \u1D4A (schwa) are NOT
-                    // e and stay whole.
-                    codePoint == 0x2091 ->
+                    // e and stay whole
+                    // (owner decision).
+                    codePoint == 0x2091 ||
+                    // Round 63 Area C (F5):
+                    // \u1D49 / \u212F /
+                    // \u2147 / \uFF45 /
+                    // \uFF25 exponent parity
+                    // — caps/manifest read
+                    // them as e, volume did
+                    // not (جلد 2\u1D491 was
+                    // no volume 20).
+                    codePoint == 0x1D49 ||
+                    codePoint == 0x212F ||
+                    codePoint == 0x2147 ||
+                    codePoint == 0xFF45 ||
+                    codePoint == 0xFF25 ->
                     append('e')
                 codePoint > 0xFFFF ->
                     appendCodePoint(codePoint)
@@ -2134,6 +2170,17 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         "se\\s+lay\\s+kr|lay\\s+kr|" +
         "lai-kar|ley-kr|" +
         "se\\s+lai-kar|se\\s+ley-kr|" +
+        // Round 63 Area C (F13):
+        // lai-kr / se-lai-kr / lai ke /
+        // se lai ke / laikar / laike /
+        // laikr / lai-ker range like
+        // se le kar (digit must still
+        // follow).
+        "se-lai-kr|lai-kr|lai-ker|" +
+        "se\\s+lai\\s+ke|lai\\s+ke|" +
+        "se\\s+laikar|se\\s+laike|" +
+        "se\\s+laikr|laikar|laike|" +
+        "laikr|" +
         "to|ta|se|till|until|through|thru|" +
         "tak|up\\s+to|upto)"
 internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =
@@ -2156,6 +2203,18 @@ internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =
         // the ASCII comma stays
         // unsafe, as before.
         "<|>|`|" +
+        // Round 63 Area C (F13):
+        // fullwidth ＜＞｀ (FF1C/FF1E/
+        // FF40), small ﹤﹥ (FE64/FE65),
+        // fullwidth ！？＄％ and ‡
+        // (2021) list exactly their
+        // numbers. ~ stays a RANGE
+        // and the ASCII comma stays
+        // unsafe, as before.
+        "\\uFF1C|\\uFF1E|\\uFF40|" +
+        "\\uFE64|\\uFE65|\\uFF01|" +
+        "\\uFF1F|\\uFF04|\\uFF05|" +
+        "\\u2021|" +
         // Round 58 Area C (F13): | and :
         // list exactly their numbers
         // (jild 3 | 4 / jild 3: 4), and

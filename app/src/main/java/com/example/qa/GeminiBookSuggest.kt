@@ -474,7 +474,13 @@ object GeminiBookSuggest {
                     }
                 }
                 c == '<' &&
-                    reply.startsWith("<#", i) -> {
+                    reply.startsWith("<#", i) &&
+                    // Round 63 Area C (F8):
+                    // Freemarker <#-- --> below
+                    // keeps its opener.
+                    !reply.startsWith(
+                        "<#--", i
+                    ) -> {
                     val closeAt = reply.indexOf(
                         "#>", i + 2
                     )
@@ -512,7 +518,18 @@ object GeminiBookSuggest {
                 // =begin ... =cut (Pod) blanks
                 // whole, line-anchored.
                 c == '=' &&
-                    reply.startsWith("=begin", i) &&
+                    (reply.startsWith(
+                        "=begin", i
+                    ) ||
+                        // Round 63 Area C
+                        // (F8): Perl pod
+                        // =pod ... =cut
+                        // blanks whole,
+                        // line-anchored
+                        // like =begin.
+                        reply.startsWith(
+                            "=pod", i
+                        )) &&
                     (i == 0 ||
                         reply[i - 1] == '\n' ||
                         reply[i - 1] == '\r') -> {
@@ -549,10 +566,25 @@ object GeminiBookSuggest {
                 c == '(' && i + 1 < reply.length &&
                     reply[i + 1] == '*' ->
                     nestedBlockEnd("(*", "*)", i)
-                c == '/' && i + 1 < reply.length &&
-                    reply[i + 1] == '*' -> {
+                // Round 63 Area C (F8):
+                // ERB/EJS <%# %>, Razor
+                // @* *@, Velocity #* *#,
+                // Freemarker <#-- -->,
+                // Mustache {{! }} block
+                // comments blank like
+                // /* */ — a shell inside
+                // one shadowed the real
+                // reply. Before the #
+                // line form / {{!-- form
+                // would eat their openers
+                // ({{!-- above still wins
+                // its own start).
+                c == '<' &&
+                    reply.startsWith(
+                        "<%#", i
+                    ) -> {
                     val closeAt = reply.indexOf(
-                        "*/", i + 2
+                        "%>", i + 3
                     )
                     if (closeAt < 0) {
                         reply.length
@@ -560,6 +592,71 @@ object GeminiBookSuggest {
                         closeAt + 2
                     }
                 }
+                c == '<' &&
+                    reply.startsWith(
+                        "<#--", i
+                    ) -> {
+                    val closeAt = reply.indexOf(
+                        "-->", i + 4
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 3
+                    }
+                }
+                c == '@' &&
+                    reply.startsWith(
+                        "@*", i
+                    ) -> {
+                    val closeAt = reply.indexOf(
+                        "*@", i + 2
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
+                c == '#' &&
+                    reply.startsWith(
+                        "#*", i
+                    ) -> {
+                    val closeAt = reply.indexOf(
+                        "*#", i + 2
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
+                c == '{' &&
+                    reply.startsWith(
+                        "{{!", i
+                    ) -> {
+                    val closeAt = reply.indexOf(
+                        "}}", i + 3
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
+                // Round 63 Area C (F8):
+                // nested /* /* */ */ blanks
+                // whole like the other
+                // nested blocks — the
+                // first closer alone ended
+                // the mask early and the
+                // shell behind it
+                // shadowed the real reply.
+                c == '/' && i + 1 < reply.length &&
+                    reply[i + 1] == '*' ->
+                    nestedBlockEnd(
+                        "/*", "*/", i
+                    )
                 c == '<' &&
                     reply.startsWith("<!--", i) -> {
                     val closeAt = reply.indexOf(
@@ -833,7 +930,27 @@ object GeminiBookSuggest {
         // (snake twins too).
         "searchPhrases",
         "search_phrases", "keyTerms",
-        "key_terms", "themes"
+        "key_terms", "themes",
+        // Round 63 Area C (F8):
+        // keyPhrases / searchWords /
+        // relevantTerms name the
+        // terms (snake/kebab twins
+        // too, and the kebab twins
+        // of the earlier term keys).
+        "keyPhrases", "key_phrases",
+        "key-phrases", "searchWords",
+        "search_words",
+        "search-words",
+        "relevantTerms",
+        "relevant_terms",
+        "relevant-terms",
+        "search-terms",
+        "search-query",
+        "search-keywords",
+        "query-terms",
+        "query-keywords",
+        "search-phrases",
+        "key-terms"
     )
     private val GEMINI_ID_KEYS = listOf(
         "ids", "id", "itemIds", "item_ids",
@@ -898,7 +1015,42 @@ object GeminiBookSuggest {
         "relevant_titles",
         "matchingIds", "matching_ids",
         "finalIds", "final_ids",
-        "outputIds", "output_ids"
+        "outputIds", "output_ids",
+        // Round 63 Area C (F8):
+        // recommendedTitles /
+        // bestIds / bestTitles /
+        // foundIds / pickedIds name
+        // the ids (snake/kebab twins
+        // too, and the kebab twins
+        // of the earlier id keys).
+        "recommendedTitles",
+        "recommended_titles",
+        "recommended-titles",
+        "bestIds", "best_ids",
+        "best-ids", "bestTitles",
+        "best_titles",
+        "best-titles", "foundIds",
+        "found_ids", "found-ids",
+        "pickedIds", "picked_ids",
+        "picked-ids",
+        "item-ids", "book-ids",
+        "book-titles",
+        "suggested-titles",
+        "selected-ids", "result-ids",
+        "selected-titles",
+        "chosen-ids", "ranked-ids",
+        "ordered-ids",
+        "suggested-books",
+        "matched-ids", "title-ids",
+        "chosen-titles", "hit-ids",
+        "suggested-ids",
+        "recommended-ids",
+        "ranked-titles",
+        "ordered-titles", "top-ids",
+        "relevant-ids",
+        "relevant-titles",
+        "matching-ids", "final-ids",
+        "output-ids"
     )
 
     private fun geminiValuesFor(
@@ -952,7 +1104,19 @@ object GeminiBookSuggest {
                             "\uFF04\uFF05" +
                             "\uFF20\uFF03" +
                             "\uFF1D\u3001" +
-                            "\u3002]+"
+                            "\u3002" +
+                            // Round 63 Area C
+                            // (F8): fullwidth
+                            // ＆＊～＾＼, < >
+                            // backtick, ‣ ・ …
+                            // separate too.
+                            // The ASCII dot
+                            // stays OUT.
+                            "\uFF06\uFF0A" +
+                            "\uFF5E\uFF3E" +
+                            "\uFF3C<>`" +
+                            "\u2023\u30FB" +
+                            "\u2026]+"
                     )
                 )
             } else {

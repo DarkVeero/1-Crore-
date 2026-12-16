@@ -158,6 +158,27 @@ internal fun normalizeFcmTypeForm(
     .replace('\u2024', '_')
     .replace('\uFF0E', '_')
     .replace('\u3002', '_')
+    // Round 63 Area C (F3): ogham /
+    // line+paragraph separators,
+    // ideographic comma and the
+    // fullwidth ! ? : ; , | \\ twins,
+    // bullet / ellipsis and the Urdu
+    // ؟ ، are the same separator.
+    .replace('\u1680', '_')
+    .replace('\u2028', '_')
+    .replace('\u2029', '_')
+    .replace('\u3001', '_')
+    .replace('\uFF01', '_')
+    .replace('\uFF1F', '_')
+    .replace('\uFF1A', '_')
+    .replace('\uFF1B', '_')
+    .replace('\uFF0C', '_')
+    .replace('\uFF5C', '_')
+    .replace('\uFF3C', '_')
+    .replace('\u2022', '_')
+    .replace('\u2026', '_')
+    .replace('\u061F', '_')
+    .replace('\u060C', '_')
     .replace(Regex("_+"), "_")
     .trim('_')
 
@@ -388,7 +409,23 @@ internal fun fcmRetractKind(
                 "scrap", "scrapped", "announcement_scrapped",
                 "announcement_scrap", "scrap_announcement", "nuke",
                 "nuked", "announcement_nuked", "announcement_nuke",
-                "nuke_announcement"
+                "nuke_announcement",
+                // Round 63 Area C (F3):
+                // vaporise / incinerate /
+                // disintegrate / pulverize /
+                // atomize forms delete,
+                // announcement twins too.
+                // deactivate stays OUT —
+                // owner decision.
+                "vaporise", "vaporised", "announcement_vaporised",
+                "announcement_vaporise", "vaporise_announcement", "incinerate",
+                "incinerated", "announcement_incinerated", "announcement_incinerate",
+                "incinerate_announcement", "disintegrate", "disintegrated",
+                "announcement_disintegrated", "announcement_disintegrate", "disintegrate_announcement",
+                "pulverize", "pulverized", "announcement_pulverized",
+                "announcement_pulverize", "pulverize_announcement", "atomize",
+                "atomized", "announcement_atomized", "announcement_atomize",
+                "atomize_announcement"
             )
         } -> "deleted"
         forms.any {
@@ -617,7 +654,15 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                 "sync_latest", "pull_latest",
                 "refresh_latest",
                 "fetch_latest",
-                "check_for_updates"
+                "check_for_updates",
+                // Round 63 Area C (F3):
+                // pull_data / update_data /
+                // fetch_data /
+                // download_data wake a
+                // sync.
+                "pull_data", "update_data",
+                "fetch_data",
+                "download_data"
             )
         } ||
     listOf(
@@ -676,7 +721,13 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         "refresh_latest", "refreshLatest",
         "fetch_latest", "fetchLatest",
         "check_for_updates",
-        "checkForUpdates"
+        "checkForUpdates",
+        // Round 63 Area C (F3): the flag
+        // keys beside the type forms.
+        "pull_data", "pullData",
+        "update_data", "updateData",
+        "fetch_data", "fetchData",
+        "download_data", "downloadData"
     )
         .any { key ->
             data[key]?.trim()?.lowercase() in
@@ -702,7 +753,12 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                     // asap / immediate /
                     // run_now flag values.
                     "asap", "immediate",
-                    "run_now", "run now"
+                    "run_now", "run now",
+                    // Round 63 Area C (F3):
+                    // immediately / urgent /
+                    // force flag values.
+                    "immediately", "urgent",
+                    "force"
                 )
         }
 

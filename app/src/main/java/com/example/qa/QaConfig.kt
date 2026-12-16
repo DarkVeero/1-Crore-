@@ -267,6 +267,36 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
             return data[key] as? Boolean ?: false
         }
     }
+    // Round 63 Area C (F11): inverse
+    // switches — aiDisabled /
+    // geminiDisabled / aiOff /
+    // geminiOff (snake/kebab twins
+    // too) name the same switch
+    // inverted: true is OFF, false
+    // is ON, a malformed value
+    // fails closed. A canonical
+    // positive key above still wins
+    // (first present, canonical
+    // first — geminiToggle /
+    // isGeminiEnabled included).
+    for (key in listOf(
+        "aiDisabled", "ai_disabled",
+        "ai-disabled",
+        "geminiDisabled",
+        "gemini_disabled",
+        "gemini-disabled", "aiOff",
+        "ai_off", "ai-off",
+        "geminiOff", "gemini_off",
+        "gemini-off"
+    )) {
+        if (data.containsKey(key) &&
+            data[key] != null
+        ) {
+            val value = data[key] as? Boolean
+                ?: return false
+            return !value
+        }
+    }
     return true
 }
 
@@ -776,6 +806,10 @@ internal fun canonicalLanguageCode(raw: String): String? {
         // Round 62 Area C (F11):
         // pukhtoo.
         "pukhtoo",
+        // Round 63 Area C (F11):
+        // pukhtu / pakhtu / pushtoo.
+        "pukhtu", "pakhtu",
+        "pushtoo",
         // Round 50 Area C (F5): pakhto/pukhto
         // spellings and پختو beside پشتو
         // (Urdu spelling) / پښتو (own script).
@@ -957,7 +991,19 @@ internal fun parseConfigLanguages(
         "language-codes", "supported-langs",
         "available-languages",
         "enabled-languages", "language-list",
-        "available-langs"
+        "available-langs",
+        // Round 63 Area C (F11):
+        // activeLocales /
+        // localeOptions read too
+        // (twins too, first present
+        // wins, unrecognised fails
+        // closed).
+        "activeLocales",
+        "active_locales",
+        "active-locales",
+        "localeOptions",
+        "locale_options",
+        "locale-options"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             raw = data[key]
