@@ -697,8 +697,11 @@ class AreaCRound52Test {
                 "\u22125"
             )
         )
-        assertEquals(
-            5L,
+        // Round 53 Area C (F4): a leading
+        // plus (fullwidth twin included) is
+        // no stamp on any path — supersedes
+        // the Round 52 plus-parity reading.
+        assertNull(
             OrderedIdListStore.parseBoundedStampText(
                 "\uFF0B5"
             )

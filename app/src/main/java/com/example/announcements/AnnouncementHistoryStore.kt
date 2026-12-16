@@ -268,6 +268,25 @@ object AnnouncementHistoryStore {
             }
         }
 
+    // Round 53 Area C (F4): the recordedAt
+    // value judged by the ONE stamp judge,
+    // never raw optLong — a bare/quoted
+    // +<now> String coerced fresh through
+    // optLong while the cheap scan (now)
+    // reads it 0, so the two disagreed on
+    // the same slot. A Number keeps its
+    // org.json reading (octal/hex already
+    // Longs, 1e400/33-digit Doubles
+    // saturate to Long.MAX like the cast
+    // optLong makes, NaN is 0); a String
+    // judges by parseBoundedStampText;
+    // anything else is 0.
+    internal fun recordedAtMillisValue(
+        obj: org.json.JSONObject
+    ): Long = OrderedIdListStore.stampValueOrZero(
+        obj.opt("recordedAtMillis")
+    )
+
     // Round 45 Area C: a history slot's recency,
     // structurally — the old substring scan for
     // "\"recordedAtMillis\"" ranked a stale slot
@@ -352,15 +371,24 @@ object AnnouncementHistoryStore {
                     // there — isWhitespace skipped
                     // both and ranked such a slot
                     // fresh while JSONArray threw.
+                    // Round 53 Area C (F5): FF
+                    // skips like org.json
+                    // nextClean, and a // or #
+                    // comment ends at CR too —
+                    // both ranked a genuine slot
+                    // malformed/0 while JSONArray
+                    // parsed it whole.
                     c == ' ' || c == '\t' ||
-                        c == '\n' || c == '\r' ->
+                        c == '\n' || c == '\r' ||
+                        c == '\u000C' ->
                         index++
                     c == '#' ||
                         (c == '/' &&
                             index + 1 < limit &&
                             raw[index + 1] == '/') -> {
                         while (index < limit &&
-                            raw[index] != '\n'
+                            raw[index] != '\n' &&
+                            raw[index] != '\r'
                         ) {
                             index++
                         }
@@ -1214,9 +1242,8 @@ object AnnouncementHistoryStore {
                                 ) ?: continue
                             val stamp =
                                 boundedRecordedAtMillis(
-                                    obj.optLong(
-                                        "recordedAtMillis",
-                                        0L
+                                    recordedAtMillisValue(
+                                        obj
                                     ),
                                     nowMillis
                                 )
@@ -1571,7 +1598,7 @@ object AnnouncementHistoryStore {
                     .cheapCandidateAnnouncementId(annObj)
                     ?: continue
                 val stamp = boundedRecordedAtMillis(
-                    obj.optLong("recordedAtMillis", 0L),
+                    recordedAtMillisValue(obj),
                     nowMillis
                 )
                 copiesById.getOrPut(id) { mutableListOf() }

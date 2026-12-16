@@ -208,6 +208,19 @@ internal fun canonicalLanguageCode(raw: String): String? {
             raw.trim().lowercase(Locale.ROOT)
         ).split(Regex("[^\\p{L}\\p{N}]+"))
         .filter { it.isNotEmpty() }
+        // Round 53 Area C (F3): romanised /
+        // romanized urdu is roman urdu —
+        // the pair judge below only knew
+        // the short form.
+        .map {
+            if (it == "romanised" ||
+                it == "romanized"
+            ) {
+                "roman"
+            } else {
+                it
+            }
+        }
     // Round 50 Area C (F5): a language-word
     // prefix names the language after it —
     // اللغة العربية (folded اللغہ العربیہ)
@@ -246,6 +259,28 @@ internal fun canonicalLanguageCode(raw: String): String? {
             tokens[1] == "of" &&
             tokens[2] == "instruction" ->
             tokens.drop(3)
+        // Round 53 Area C (F3): "language of
+        // instruction urdu" drops its exact
+        // three-word prefix like the medium
+        // form; "medium language urdu" its
+        // two-word prefix. Exact shapes only
+        // — content after the language still
+        // reads null.
+        (tokens.size == 4 ||
+            (tokens.size == 5 &&
+                tokens[3] == "roman" &&
+                tokens[4] == "urdu")) &&
+            tokens[0] == "language" &&
+            tokens[1] == "of" &&
+            tokens[2] == "instruction" ->
+            tokens.drop(3)
+        (tokens.size == 3 ||
+            (tokens.size == 4 &&
+                tokens[2] == "roman" &&
+                tokens[3] == "urdu")) &&
+            tokens[0] == "medium" &&
+            tokens[1] == "language" ->
+            tokens.drop(2)
         // Round 51 Area C (F3): zuban-e-urdu
         // — the izafat e drops with zuban
         // (judged before the bare prefix).
@@ -336,7 +371,11 @@ internal fun canonicalLanguageCode(raw: String): String? {
         // Round 49 Area C: العربية (folded
         // العربیہ), with or without a region
         // tail ("العربية (Arabic)").
-        "\u0627\u0644\u0639\u0631\u0628\u06cc\u06c1" -> "ar"
+        // Round 53 Area C (F3): bare عربية
+        // (folded عربیہ) beside it, like
+        // bare أردية / إنجليزية already did.
+        "\u0627\u0644\u0639\u0631\u0628\u06cc\u06c1",
+        "\u0639\u0631\u0628\u06cc\u06c1" -> "ar"
         // Round 51 Area C (F3): pashtu
         // spelling beside pashto/pushto.
         "ps", "pashto", "pushto", "pashtu",

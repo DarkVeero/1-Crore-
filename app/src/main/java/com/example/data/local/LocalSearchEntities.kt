@@ -243,7 +243,19 @@ internal val SHARED_BRACKET_PAIRS:
         '\u201C' to '\u201D',
         '\u2018' to '\u2019',
         '\u207D' to '\u207E',
-        '\u208D' to '\u208E'
+        '\u208D' to '\u208E',
+        // Round 53 Area C (F8): the small-form
+        // brackets U+FE59-U+FE5E and the
+        // ⦅⦆ (U+2985/6), ❨❩ (U+2768/9) and
+        // ⟬⟭ (U+27EC/D) pairs wrap like the
+        // rest — ﹙حوالہ: کتاب﹚ / ⦅حوالہ: کتاب⦆
+        // kept the label whole.
+        '\uFE59' to '\uFE5A',
+        '\uFE5B' to '\uFE5C',
+        '\uFE5D' to '\uFE5E',
+        '\u2985' to '\u2986',
+        '\u2768' to '\u2769',
+        '\u27EC' to '\u27ED'
     )
 
 // Round 50 Area C (F4): every separator char
@@ -284,7 +296,12 @@ internal const val SHARED_LABEL_SEPARATOR_CHARS =
         // ordinal strip loses nothing.
         "\uFF0D\u2212\u2010\u2011\u2012\u2015" +
         "\uFE63\u2043\u301C\u2053\u223C" +
-        "\uFF0E\uFF61\uFE52"
+        "\uFF0E\uFF61\uFE52" +
+        // Round 53 Area C (F8): the small-form
+        // separators ﹐ (U+FE50), ﹔ (U+FE54),
+        // ﹖ (U+FE56) and ﹗ (U+FE57) separate
+        // like their full-size twins.
+        "\uFE50\uFE54\uFE56\uFE57"
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -954,8 +971,17 @@ internal const val BOOK_VOLUME_REVERSED_WORD_PATTERN =
 // separator or digit). Callers add the optional
 // opening paren for single numbers; the combined
 // extractor keeps the paren inside its capture.
+// Round 53 Area C (F9): a SPACED minus
+// before the digits is a sign, never a
+// separator — جلد -2 / جلد ⁻2 (folded
+// to '-') is no volume, while the glued
+// جلد-2 / "jild-2" separator form stays
+// volume 2. The old [\\s\\-:_]* gap ate
+// the sign whole and captured 2.
 internal const val BOOK_VOLUME_WORD_NUMBER_GAP =
-    "[\\s\\-:_]*(?:(?:نمبر|number|no)\\.?[\\s\\-:_]*)?"
+    "(?:-\\s*|\\s*[:_]\\s*|\\s+-\\s+|\\s+)?" +
+        "(?:(?:نمبر|number|no)\\.?" +
+        "(?:-\\s*|\\s*[:_]\\s*|\\s+-\\s+|\\s+)?)?"
 
 // Round 39 Area C (F6): the reversed single-volume
 // phrase — number before the word, colon-joined
@@ -982,7 +1008,10 @@ private val BOOK_VOLUME_PREFIX =
 // mentioning a number and a volume word in prose
 // never mints a volume.
 private val BOOK_VOLUME_REVERSED_FIELD = Regex(
-    "(?i)^[\\s\\-:_]*\\(?\\s*(-?\\d+(?:\\.\\d+)?)\\s*\\)?" +
+    // Round 53 Area C (F9): the leading run
+    // no longer eats a minus sign —
+    // "⁻2 جلد" is no volume like "-2 جلد".
+    "(?i)^[\\s:_]*\\(?\\s*(-?\\d+(?:\\.\\d+)?)\\s*\\)?" +
         "[\\s\\-_:]*" +
         "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
         "(?![a-z\\u0600-\\u06FF])[\\s\\-:_]*$"
@@ -1261,6 +1290,51 @@ internal fun ordinalPairBookVolumeNumbers(
                 (word == "تک" || word == "tak") &&
                     step < 0 && values.isEmpty() ->
                     i += step
+                // Round 53 Area C (F1): the
+                // "se le kar" range phrase —
+                // hissa awwal se le kar soum tak
+                // ranged {1} alone (se set the
+                // range, le broke the collect),
+                // while its digit twin ranges
+                // whole. The three-token phrase
+                // (and le kar / lekar alone)
+                // ranges like se; reversed, the
+                // collect meets kar first and
+                // jumps the whole phrase.
+                (word == "kar" || word == "کر") &&
+                    step < 0 && values.isNotEmpty() &&
+                    words.getOrNull(i - 1) in
+                    setOf("le", "لے") -> {
+                    rangePending = true
+                    i -= if (words.getOrNull(i - 2) in
+                        setOf("se", "سے")
+                    ) {
+                        3
+                    } else {
+                        2
+                    }
+                }
+                word in setOf("se", "سے") &&
+                    step > 0 && values.isNotEmpty() &&
+                    words.getOrNull(i + 1) in
+                    setOf("le", "لے") &&
+                    words.getOrNull(i + 2) in
+                    setOf("kar", "کر") -> {
+                    rangePending = true
+                    i += 3
+                }
+                word in setOf("le", "لے") &&
+                    step > 0 && values.isNotEmpty() &&
+                    words.getOrNull(i + 1) in
+                    setOf("kar", "کر") -> {
+                    rangePending = true
+                    i += 2
+                }
+                word in setOf("lekar", "لیکر") &&
+                    values.isNotEmpty() -> {
+                    rangePending = true
+                    i += step
+                }
                 word in setOf(
                     "و", "wa", "and", "اور", "aur"
                 ) && values.isNotEmpty() ->
@@ -1385,11 +1459,34 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     Character.OTHER_NUMBER.toInt() ||
                     type ==
                     Character.LETTER_NUMBER.toInt()) &&
-                    numeric in 0..999 ->
+                    // Round 53 Area C (F9): the
+                    // cap is the volume cap —
+                    // ↀ (U+2180, Nl 1000) is
+                    // volume 1000 like its digit
+                    // twin, not no volume.
+                    numeric in 0..MAX_BOOK_VOLUME ->
                     append(numeric.toString())
                 codePoint == 0xFF0D ||
-                    codePoint == 0x2212 ->
+                    codePoint == 0x2212 ||
+                    // Round 53 Area C (F9): the
+                    // superscript/subscript minus
+                    // signs like '-' in every
+                    // position — ⁻2 beside a
+                    // volume word is no volume,
+                    // exactly like -2.
+                    codePoint == 0x207B ||
+                    codePoint == 0x208B ->
                     append('-')
+                // Round 53 Area C (F9): decimal
+                // dot variants fold to '.' in
+                // volume context — جلد 2․5 /
+                // 2。5 / 2·5 truncated to
+                // volume 2 while جلد 2.5 is no
+                // volume. Judged whole now.
+                codePoint == 0x2024 ||
+                    codePoint == 0x3002 ||
+                    codePoint == 0x00B7 ->
+                    append('.')
                 codePoint > 0xFFFF ->
                     appendCodePoint(codePoint)
                 else -> append(codePoint.toChar())
@@ -1472,7 +1569,17 @@ private fun bareOrdinalVolumeField(clean: String): Int? {
 internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
     "-|–|—|~|\\uFF5E|\\u301C|\\u2053|\\u223C|" +
         "\\u2212|\\u2010|\\u2011|\\u2012|\\u2015|" +
-        "\\uFE63|\\uFF0D|\\u2043|تا|سے|تک|" +
+        // Round 53 Area C (F1): the "se le
+        // kar" range phrase, longest first
+        // before bare سے/se — جلد 3 سے لے کر
+        // 5 تک / "jild 3 se le kar 5 tak"
+        // collapsed to volume 3 and import
+        // canonicalised the range away, while
+        // جلد 3 سے 5 تک ranged whole. A digit
+        // must still follow the separator.
+        "\\uFE63|\\uFF0D|\\u2043|" +
+        "سے\\s+لے\\s*کر|سے\\s+لي\\s*كر|" +
+        "لے\\s*کر|لیکر|تا|سے|تک|" +
         // Round 52 Area C (F1): Arabic إلى/حتى
         // (raw + folded الى/حتی spellings) and
         // Roman tak / up to / upto range like
@@ -1483,7 +1590,8 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         // takleef 5": tak is followed by leef,
         // never a digit, so no range forms).
         "إلى|الى|حتى|حتی|" +
-        "(?i:to|ta|se|till|until|through|thru|" +
+        "(?i:se\\s+le\\s*kar|le\\s*kar|lekar|" +
+        "to|ta|se|till|until|through|thru|" +
         "tak|up\\s+to|upto)"
 internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =
     "/|&|\\+|\\uFF06|\\uFF0B|;|\\u061B|\\uFF1B|" +
@@ -1675,12 +1783,16 @@ internal fun unsafeCombinedBookVolumeKey(raw: String?): String? {
     // family keys as hyphen (3~5/7 == 3-5/7).
     val body = combinedVolumeBody(
         normalizeVolumeDigits(clean)
-    ).replace(Regex("\\s+"), "")
-        .replace('،', ',')
+    ).replace('،', ',')
         // Round 50 Area C (F1): list separators
         // (and/&/+) key as slash, word ranges
         // (to/ta/se/سے) as hyphen, like their
         // punctuation twins.
+        // Round 53 Area C (F1): separators
+        // replace BEFORE the space strip —
+        // "3 se le kar 5/7" lost its spaces
+        // first and keyed "3se-5/7", never
+        // meeting its "3-5/7" twin.
         .replace(
             Regex(BOOK_VOLUME_LIST_SEPARATOR_PATTERN),
             "/"
@@ -1689,6 +1801,7 @@ internal fun unsafeCombinedBookVolumeKey(raw: String?): String? {
             Regex(BOOK_VOLUME_RANGE_SEPARATOR_PATTERN),
             "-"
         )
+        .replace(Regex("\\s+"), "")
     return Regex("-?\\d+(?:\\.\\d+)?")
         .replace(body) { match ->
             val text = match.value

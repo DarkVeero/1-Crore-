@@ -279,7 +279,16 @@ internal object OrderedIdListStore {
         var hexOverflow = false
         var intDigits = 0
         val intSignificant = StringBuilder()
-        var intOverflow = false
+        // Round 53 Area C (F7): significant
+        // integer digits past the 32 cap are
+        // counted, not rejected — a 33-digit
+        // stamp is a Double in org.json and
+        // optLong saturates it to Long.MAX
+        // (bounded to now, fresh), while this
+        // judge read null/0, a cliff at 32
+        // digits. The dropped count rides
+        // the exponent below, bounded.
+        var intDroppedDigits = 0
         var fracDigits = 0
         val frac = StringBuilder()
         // Round 48 Area C: fraction leading
@@ -326,7 +335,7 @@ internal object OrderedIdListStore {
             if (intSignificant.length < 32) {
                 intSignificant.append(c)
             } else {
-                intOverflow = true
+                intDroppedDigits++
             }
         }
         fun expDigit(c: Char) {
@@ -408,10 +417,28 @@ internal object OrderedIdListStore {
             when (state) {
                 0 -> when {
                     c.isWhitespace() -> Unit
-                    c == '+' -> {
-                        plusSign = true
-                        state = 1
-                    }
+                    // Round 53 Area C (F4): a
+                    // leading '+' is no stamp on
+                    // ANY path. A bare +<now>
+                    // literal is a String in
+                    // org.json (stringToValue
+                    // never starts a number at
+                    // '+'), yet the cheap scan
+                    // ranked it fresh while the
+                    // real parse read it through
+                    // optLong's String coercion —
+                    // cheap and parser disagreed
+                    // on the same slot. The ONE
+                    // judge rejects the plus
+                    // (quoted "+<now>" and the
+                    // fullwidth twin alike; an
+                    // exponent plus, 1e+5, is a
+                    // real number and stays), and
+                    // every parser path routes
+                    // through this judge, so a
+                    // plus stamp is 0/default
+                    // everywhere, never fresh.
+                    c == '+' -> return null
                     c == '-' -> {
                         negative = true
                         state = 1
@@ -585,7 +612,18 @@ internal object OrderedIdListStore {
             octalValid && fracDigits == 0 &&
             expDigits == 0 && state in setOf(2, 7)
         ) {
-            if (octalOverflow) return null
+            // Round 53 Area C (F7): an octal
+            // literal past Long magnitude falls
+            // back to a Double in org.json and
+            // optLong saturates — MAX/MIN here,
+            // never the 0 cliff.
+            if (octalOverflow) {
+                return if (negative) {
+                    Long.MIN_VALUE
+                } else {
+                    Long.MAX_VALUE
+                }
+            }
             val significant =
                 octalSignificant.toString()
             if (significant.length > 21) {
@@ -606,9 +644,28 @@ internal object OrderedIdListStore {
                 magnitude
             }
         }
+        // Round 53 Area C (F7): an exponent
+        // past the significant cap saturates
+        // like the Double optLong reads —
+        // 1e400 is Long.MAX (bounded to now),
+        // 1e-400 is 0, never null/0-fresh
+        // disagreement. A zero mantissa
+        // stays 0 either way.
+        if (expOverflow &&
+            intDigits + fracDigits > 0
+        ) {
+            val mantissaZero =
+                intSignificant.isEmpty() &&
+                    frac.isEmpty()
+            return when {
+                mantissaZero -> 0L
+                expNegative -> 0L
+                negative -> Long.MIN_VALUE
+                else -> Long.MAX_VALUE
+            }
+        }
         if (state !in setOf(2, 3, 6, 7) ||
-            intDigits + fracDigits == 0 ||
-            intOverflow || expOverflow
+            intDigits + fracDigits == 0
         ) {
             return null
         }
@@ -624,17 +681,22 @@ internal object OrderedIdListStore {
                 append(fracTrimmed)
             }
             if (expDigits > 0 ||
+                intDroppedDigits > 0 ||
                 (fracLeadingZeros > 0 &&
                     fracTrimmed.isNotEmpty())
             ) {
                 // Each skipped fraction leading
                 // zero scaled the value by 10;
-                // the exponent shifts back.
+                // the exponent shifts back. Each
+                // dropped integer digit scaled
+                // it down by 10; the exponent
+                // shifts forward (F7).
                 val expValue =
                     (expSignificant.toString()
                         .toLongOrNull() ?: 0L) *
                         (if (expNegative) -1L else 1L)
-                val effectiveExp = expValue -
+                val effectiveExp = expValue +
+                    intDroppedDigits.toLong() -
                     if (fracTrimmed.isNotEmpty()) {
                         fracLeadingZeros.toLong()
                     } else {
@@ -646,7 +708,17 @@ internal object OrderedIdListStore {
         }
         return normalized.toLongOrNull()
             ?: normalized.toDoubleOrNull()
-                ?.takeIf { it.isFinite() }
+                // Round 53 Area C (F7): 1e400
+                // is +Infinity as a Double and
+                // optLong saturates it to
+                // Long.MAX — the isFinite guard
+                // read null/0 here, so cheap
+                // ranked stale what the parser
+                // bounded to now. Saturate
+                // like the cast below; NaN
+                // cannot arise from this
+                // normalized form.
+                ?.takeIf { !it.isNaN() }
                 ?.let { value ->
                     when {
                         value >=
@@ -847,6 +919,36 @@ internal object OrderedIdListStore {
         }
     }
 
+    // Round 53 Area C (F4): a parsed JSON
+    // stamp value judged by the ONE stamp
+    // judge, never raw optLong — a bare or
+    // quoted +<now> String coerced fresh
+    // through optLong while every cheap
+    // scan reads it 0. A Number keeps its
+    // org.json reading (octal/hex already
+    // Longs; a 1e400 / 33-digit Double
+    // saturates to Long.MAX like the cast
+    // optLong makes; NaN is 0); a String
+    // judges by parseBoundedStampText;
+    // anything else is 0.
+    internal fun stampValueOrZero(raw: Any?): Long =
+        when (raw) {
+            is Number -> {
+                val d = raw.toDouble()
+                when {
+                    d.isNaN() -> 0L
+                    d >= Long.MAX_VALUE.toDouble() ->
+                        Long.MAX_VALUE
+                    d <= Long.MIN_VALUE.toDouble() ->
+                        Long.MIN_VALUE
+                    else -> raw.toLong()
+                }
+            }
+            is String ->
+                parseBoundedStampText(raw) ?: 0L
+            else -> 0L
+        }
+
     // Round 45 Area C: structural bounded stamp scan
     // of a JSON raw — field-name tokens at exactly
     // [fieldDepth] only, string contents consumed
@@ -914,35 +1016,21 @@ internal object OrderedIdListStore {
                     allowBareLiteral
                 )
             }
-        // Round 51 Area C (F4): a bare numeric
-        // token's end — a 0x<hex> / -0x<hex>
-        // literal (org.json Long) consumes its
-        // hex digits, anything else the old
-        // decimal charset.
+        // Round 53 Area C (F6): a bare numeric
+        // token is the WHOLE org.json literal
+        // (readLiteral ends only at
+        // {}[]/\\:,=;# space tab FF LF CR) —
+        // <now>abc / 0x10g / 010a / 1e5x are
+        // Strings there and optLong reads 0,
+        // while the old decimal-charset end
+        // stopped at the letters and judged
+        // the digit prefix fresh. The shared
+        // stamp judge rejects the trailing
+        // letters whole.
         fun numericTokenEnd(start: Int): Int {
             var e = start
-            val hexStart = when {
-                e + 1 < limit && raw[e] == '0' &&
-                    (raw[e + 1] == 'x' ||
-                        raw[e + 1] == 'X') -> e + 2
-                e + 2 < limit && raw[e] == '-' &&
-                    raw[e + 1] == '0' &&
-                    (raw[e + 2] == 'x' ||
-                        raw[e + 2] == 'X') -> e + 3
-                else -> -1
-            }
-            if (hexStart >= 0) {
-                e = hexStart
-                while (e < limit &&
-                    (raw[e] in '0'..'9' ||
-                        raw[e] in 'a'..'f' ||
-                        raw[e] in 'A'..'F')
-                ) e++
-                return e
-            }
             while (e < limit &&
-                (raw[e] in '0'..'9' ||
-                    raw[e] in "+-.eE")
+                raw[e] !in "{}[]/\\:,=;# \t\u000C\n\r"
             ) e++
             return e
         }
@@ -1055,13 +1143,24 @@ internal object OrderedIdListStore {
             while (j < limit) {
                 val c = raw[j]
                 when {
+                    // Round 53 Area C (F5): FF is
+                    // whitespace in org.json
+                    // nextClean, and a // or #
+                    // comment ends at CR as well
+                    // as LF — a FF between tokens
+                    // or a CR-terminated comment
+                    // ranked a genuine slot
+                    // malformed/stale here while
+                    // JSONArray parsed it whole.
                     c == ' ' || c == '\t' ||
-                        c == '\n' || c == '\r' -> j++
+                        c == '\n' || c == '\r' ||
+                        c == '\u000C' -> j++
                     c == '#' ||
                         (c == '/' && j + 1 < limit &&
                             raw[j + 1] == '/') -> {
                         while (j < limit &&
-                            raw[j] != '\n'
+                            raw[j] != '\n' &&
+                            raw[j] != '\r'
                         ) j++
                     }
                     c == '/' && j + 1 < limit &&
@@ -1260,6 +1359,25 @@ internal object OrderedIdListStore {
                                                     arrayDepth--
                                                     k++
                                                 }
+                                                // Round 53
+                                                // Area C
+                                                // (F4): a
+                                                // +literal
+                                                // element
+                                                // is no
+                                                // stamp —
+                                                // consume
+                                                // it whole
+                                                // so its
+                                                // digits
+                                                // never
+                                                // parse.
+                                                raw[k] ==
+                                                    '+' &&
+                                                    arrayDepth ==
+                                                    1 ->
+                                                    k =
+                                                        numericTokenEnd(k)
                                                 (raw[k] in
                                                     '0'..'9' ||
                                                     raw[k] ==
@@ -1855,6 +1973,17 @@ internal fun percentEncodeNonAsciiUrlSuffix(
 internal fun isInvisibleFormatCodePoint(
     cp: Int
 ): Boolean =
+    // Round 53 Area C (F10): a lone
+    // surrogate (Cs) is invisible in the
+    // display and percent-encodes to a
+    // replacement in the destination —
+    // displayed != destination. The
+    // validator rejects it, labels strip
+    // it, linkify stops before it. A
+    // valid pair judges as its code
+    // point, never Cs.
+    Character.getType(cp) ==
+        Character.SURROGATE.toInt() ||
     Character.getType(cp) ==
         Character.FORMAT.toInt() ||
         cp == 0x034F || cp == 0x115F ||
@@ -4326,11 +4455,27 @@ object AnnouncementParser {
                 }
                 val trimmed = raw.trim()
                 if (trimmed.isEmpty()) return defaultMillis
-                val numericText = trimmed.removePrefix("+")
-                val numeric = numericText.toLongOrNull()
-                    ?: numericText.toDoubleOrNull()
-                        ?.takeIf { it.isFinite() }
-                        ?.toLong()
+                // Round 53 Area C (F4): a leading
+                // '+' is no stamp on any path
+                // (see the stamp judge) — the
+                // old removePrefix read a
+                // "+<now>" string fresh while
+                // the cheap scans read it 0.
+                // It falls through to the ISO
+                // parse, which refuses it, and
+                // takes the default.
+                val numericText = trimmed
+                val numeric = if (
+                    trimmed.startsWith("+") ||
+                    trimmed.startsWith("\uFF0B")
+                ) {
+                    null
+                } else {
+                    numericText.toLongOrNull()
+                        ?: numericText.toDoubleOrNull()
+                            ?.takeIf { it.isFinite() }
+                            ?.toLong()
+                }
                     // Round 50 Area C (F6): a bare
                     // Urdu/Arabic-Indic digit stamp
                     // judges by the shared stamp
@@ -4415,30 +4560,174 @@ object AnnouncementParser {
     // for caps (a 0/negative cap still shows once, as the
     // old parsePositiveInt defaulting effectively allowed)
     // — except priority, whose range includes negatives.
-    private fun parseBoundedLongOrNull(raw: Any?): Long? = when (raw) {
-        is Number -> {
-            val d = raw.toDouble()
-            if (d.isFinite()) d.toLong() else null
+    // Round 53 Area C (F13): caps judge
+    // EXACT-integral, like the manifest
+    // numbers — 2.9 / "2.9" floored to a
+    // 2/day cap the doc never stated; a
+    // fractional cap is malformed and
+    // takes the default (or the next
+    // alias), never its floor. Integral
+    // forms (2, 2.0, "2.0", "2e0") read
+    // as before. A string judges streaming
+    // with the stamp judge's leading-zero
+    // rule — "+000...02" past the old
+    // 32-char cap read null/default while
+    // its short twin read 2; significant
+    // digits stay bounded, a mega integer
+    // saturates to MAX/MIN and clamps.
+    private fun parseBoundedLongOrNull(raw: Any?): Long? =
+        when (raw) {
+            is Byte, is Short, is Int, is Long ->
+                (raw as Number).toLong()
+            is Number -> {
+                val d = raw.toDouble()
+                if (d.isFinite() && d % 1.0 == 0.0) {
+                    d.toLong()
+                } else {
+                    null
+                }
+            }
+            is String -> exactIntegralLongOrNull(raw)
+            else -> null
         }
-        is String -> {
-            if (raw.length > 32) {
-                null
+
+    private fun exactIntegralLongOrNull(
+        raw: String
+    ): Long? {
+        if (raw.length >
+            OrderedIdListStore.MAX_STAMP_TEXT_CHARS
+        ) {
+            return null
+        }
+        val clean = raw.trim()
+        var i = 0
+        var negative = false
+        if (i < clean.length &&
+            (clean[i] == '+' || clean[i] == '-')
+        ) {
+            negative = clean[i] == '-'
+            i++
+        }
+        // Mantissa digits (integer + fraction)
+        // stream: significant count, trailing
+        // zeros, first 19 significant digits.
+        var sigCount = 0L
+        var trailingZeros = 0L
+        val head = StringBuilder()
+        var headDigits = 0
+        var intDigits = 0
+        var fracDigits = 0L
+        fun mantissaDigit(c: Char) {
+            if (sigCount == 0L && c == '0') return
+            sigCount++
+            if (c == '0') {
+                trailingZeros++
             } else {
-                val clean = raw.trim().removePrefix("+")
-                clean.toLongOrNull()
-                    ?: clean.toDoubleOrNull()
-                        ?.takeIf { it.isFinite() }
-                        ?.toLong()
-                    ?: when {
-                        clean.matches(Regex("-?\\d+")) ->
-                            if (clean.startsWith("-")) {
-                                Long.MIN_VALUE
-                            } else Long.MAX_VALUE
-                        else -> null
-                    }
+                trailingZeros = 0L
+            }
+            if (headDigits < 19) {
+                head.append(c)
+                headDigits++
             }
         }
-        else -> null
+        while (i < clean.length &&
+            clean[i] in '0'..'9'
+        ) {
+            mantissaDigit(clean[i])
+            intDigits++
+            i++
+        }
+        if (i < clean.length && clean[i] == '.') {
+            i++
+            while (i < clean.length &&
+                clean[i] in '0'..'9'
+            ) {
+                mantissaDigit(clean[i])
+                fracDigits++
+                i++
+            }
+        }
+        if (intDigits == 0 && fracDigits == 0L) {
+            return null
+        }
+        var expValue = 0L
+        if (i < clean.length &&
+            (clean[i] == 'e' || clean[i] == 'E')
+        ) {
+            i++
+            var expNegative = false
+            if (i < clean.length &&
+                (clean[i] == '+' || clean[i] == '-')
+            ) {
+                expNegative = clean[i] == '-'
+                i++
+            }
+            var expDigits = 0
+            var exp = 0L
+            while (i < clean.length &&
+                clean[i] in '0'..'9'
+            ) {
+                if (exp < 1_000_000L) {
+                    exp = exp * 10 + (clean[i] - '0')
+                }
+                expDigits++
+                i++
+            }
+            if (expDigits == 0) return null
+            expValue = if (expNegative) -exp else exp
+        }
+        if (i != clean.length) return null
+        if (sigCount == 0L) return 0L
+        // value = mantissa * 10^shift
+        val shift = expValue - fracDigits
+        if (shift < 0 && trailingZeros < -shift) {
+            return null
+        }
+        val resultDigits = sigCount + shift
+        if (resultDigits > 19L) {
+            return if (negative) {
+                Long.MIN_VALUE
+            } else {
+                Long.MAX_VALUE
+            }
+        }
+        if (resultDigits <= 0L) return null
+        // First resultDigits significant
+        // digits: head holds the first 19,
+        // drop the surplus tail. A 19-digit
+        // head past Long magnitude saturates.
+        val headText = head.toString()
+        var value = (
+            if (resultDigits < headDigits) {
+                headText.substring(
+                    0, resultDigits.toInt()
+                )
+            } else {
+                headText
+            }
+            ).toLongOrNull() ?: return if (negative) {
+            Long.MIN_VALUE
+        } else {
+            Long.MAX_VALUE
+        }
+        var pad = resultDigits - headDigits
+        while (pad > 0L) {
+            if (value > Long.MAX_VALUE / 10L) {
+                return if (negative) {
+                    Long.MIN_VALUE
+                } else {
+                    Long.MAX_VALUE
+                }
+            }
+            value *= 10L
+            pad--
+        }
+        if (!negative) return value
+        return if (value == Long.MIN_VALUE) {
+            Long.MIN_VALUE
+        } else {
+            -value
+        }
     }
 
     internal fun parseBoundedInt(
@@ -6475,7 +6764,10 @@ object AnnouncementFrequencyStore {
         if (raw == null) return null
         return try {
             val obj = JSONObject(raw)
-            val cachedAtMillis = obj.optLong("cachedAtMillis", 0L)
+            val cachedAtMillis =
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("cachedAtMillis")
+                )
             val cachedDateKey = if (obj.isNull("cachedDateKey")) "" else obj.optString("cachedDateKey", "")
             val todayKey = Instant.ofEpochMilli(
                 nowMillis.coerceIn(
@@ -6500,9 +6792,10 @@ object AnnouncementFrequencyStore {
                     .coerceIn(0L, 1_000_000_000L),
                 dailyTarget = obj.optInt("dailyTarget", 2600)
                     .coerceIn(1, 1_000_000_000),
-                lastActiveAtMillis = obj.optLong(
-                    "lastActiveAtMillis", 0L
-                ).coerceIn(0L, maxOf(nowMillis, 0L)),
+                lastActiveAtMillis =
+                    OrderedIdListStore.stampValueOrZero(
+                        obj.opt("lastActiveAtMillis")
+                    ).coerceIn(0L, maxOf(nowMillis, 0L)),
                 latestActiveDateKey = if (obj.isNull("latestActiveDateKey")) {
                     null
                 } else {
@@ -7282,8 +7575,10 @@ object AnnouncementFrequencyStore {
             "dismissedAtElapsedRealtime"
         )) {
             val best = maxOf(
-                merged.optLong(field, 0L),
-                legacy.optLong(field, 0L)
+                OrderedIdListStore
+                    .stampValueOrZero(merged.opt(field)),
+                OrderedIdListStore
+                    .stampValueOrZero(legacy.opt(field))
             )
             if (best != 0L || merged.has(field)) {
                 merged.put(field, best)
@@ -7310,7 +7605,8 @@ object AnnouncementFrequencyStore {
                     MAX_IMPRESSION_TIMESTAMPS * 10
             )
             for (i in from until arr.length()) {
-                val ts = arr.optLong(i, -1L)
+                val ts = OrderedIdListStore
+                    .stampValueOrZero(arr.opt(i))
                 if (ts > 0L) stamps.add(ts)
             }
         }
@@ -7358,7 +7654,8 @@ object AnnouncementFrequencyStore {
             0, arr.length() - MAX_IMPRESSION_TIMESTAMPS * 10
         )
         for (i in from until arr.length()) {
-            val ts = arr.optLong(i, -1L)
+            val ts = OrderedIdListStore
+                .stampValueOrZero(arr.opt(i))
             if (ts <= 0L) continue
             kept.add(minOf(ts, maxOf(nowMillis, 0L)))
             if (kept.size > MAX_IMPRESSION_TIMESTAMPS) {
@@ -7427,7 +7724,9 @@ object AnnouncementFrequencyStore {
             obj.optJSONArray("timestamps"), nowMillis
         )
         val savedLastShown = boundedArrivalStamp(
-            obj.optLong("lastShownAtMillis", 0L), nowMillis
+            OrderedIdListStore.stampValueOrZero(
+                    obj.opt("lastShownAtMillis")
+                ), nowMillis
         )
         val effectiveLastShown = maxOf(
             savedLastShown, timestamps.maxOrNull() ?: 0L
@@ -7446,19 +7745,29 @@ object AnnouncementFrequencyStore {
             },
             lastShownAtMillis = effectiveLastShown,
             dismissedAtMillis = boundedArrivalStamp(
-                obj.optLong("dismissedAtMillis", 0L), nowMillis
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("dismissedAtMillis")
+                ), nowMillis
             ),
             lastSeenVersionMillis = boundedVersionStamp(
-                obj.optLong("lastSeenVersionMillis", 0L), nowMillis
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("lastSeenVersionMillis")
+                ), nowMillis
             ),
             actedOnVersionMillis = boundedVersionStamp(
-                obj.optLong("actedOnVersionMillis", 0L), nowMillis
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("actedOnVersionMillis")
+                ), nowMillis
             ),
             lastShownAtElapsedRealtime = boundedElapsedStamp(
-                obj.optLong("lastShownElapsedRealtime", 0L)
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("lastShownElapsedRealtime")
+                )
             ),
             dismissedAtElapsedRealtime = boundedElapsedStamp(
-                obj.optLong("dismissedAtElapsedRealtime", 0L)
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("dismissedAtElapsedRealtime")
+                )
             )
         )
     }
@@ -7625,16 +7934,27 @@ object AnnouncementFrequencyStore {
             // too, or the records that must never be forgotten
             // (show-once shown, acted-on) evict first.
             val stamps = listOf(
-                obj.optLong("lastShownAtMillis", 0L),
-                obj.optLong("dismissedAtMillis", 0L),
-                obj.optLong("lastSeenVersionMillis", 0L),
-                obj.optLong("actedOnVersionMillis", 0L)
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("lastShownAtMillis")
+                ),
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("dismissedAtMillis")
+                ),
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("lastSeenVersionMillis")
+                ),
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("actedOnVersionMillis")
+                )
             ) + (obj.optJSONArray("timestamps")?.let { arr ->
                 // Stored sorted (write cap 50); scan the
                 // tail only, never a corrupt mega-array.
                 (maxOf(0, arr.length() - MAX_IMPRESSION_TIMESTAMPS)
                     until arr.length())
-                    .map { arr.optLong(it, 0L) }
+                    .map {
+                    OrderedIdListStore
+                        .stampValueOrZero(arr.opt(it))
+                }
             } ?: emptyList())
             return rankOf(
                 stamps.maxOfOrNull {
@@ -7717,7 +8037,9 @@ object AnnouncementFrequencyStore {
             obj.optJSONArray("timestamps"), nowMillis
         )
         val savedLastShown = boundedArrivalStamp(
-            obj.optLong("lastShownAtMillis", 0L), nowMillis
+            OrderedIdListStore.stampValueOrZero(
+                    obj.opt("lastShownAtMillis")
+                ), nowMillis
         )
         val effectiveLastShown = maxOf(
             savedLastShown, timestamps.maxOrNull() ?: 0L
@@ -7726,7 +8048,9 @@ object AnnouncementFrequencyStore {
             impressionTimestamps = timestamps,
             lastShownAtMillis = effectiveLastShown,
             lastShownAtElapsedRealtime = boundedElapsedStamp(
-                obj.optLong("lastShownElapsedRealtime", 0L)
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("lastShownElapsedRealtime")
+                )
             )
         )
     }
@@ -7762,7 +8086,9 @@ object AnnouncementFrequencyStore {
             obj.optJSONArray("timestamps"), nowMillis
         )
         val savedLastShown = boundedArrivalStamp(
-            obj.optLong("lastShownAtMillis", 0L), nowMillis
+            OrderedIdListStore.stampValueOrZero(
+                    obj.opt("lastShownAtMillis")
+                ), nowMillis
         )
         val effectiveLastShown = maxOf(
             savedLastShown, timestamps.maxOrNull() ?: 0L
@@ -7771,7 +8097,9 @@ object AnnouncementFrequencyStore {
             impressionTimestamps = timestamps,
             lastShownAtMillis = effectiveLastShown,
             lastShownAtElapsedRealtime = boundedElapsedStamp(
-                obj.optLong("lastShownElapsedRealtime", 0L)
+                OrderedIdListStore.stampValueOrZero(
+                    obj.opt("lastShownElapsedRealtime")
+                )
             )
         )
     }

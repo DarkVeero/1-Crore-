@@ -300,7 +300,7 @@ object GeminiBookSuggest {
                     (c == '"' || c == '\'') &&
                         (lastSignificant == null ||
                             lastSignificant in
-                            "{[(,:=;") -> quote = c
+                            "{[(,:=;>") -> quote = c
                     c == open -> {
                         depth++
                         lastSignificant = c
@@ -314,7 +314,8 @@ object GeminiBookSuggest {
                         lastSignificant = c
                     }
                     c == ' ' || c == '\t' ||
-                        c == '\n' || c == '\r' -> Unit
+                        c == '\n' || c == '\r' ||
+                        c == '\u000C' -> Unit
                     else -> lastSignificant = c
                 }
                 i++
@@ -352,7 +353,12 @@ object GeminiBookSuggest {
         ) { candidate ->
             try {
                 val obj = JSONObject(candidate)
-                obj.has("terms") || obj.has("ids")
+                // Round 53 Area C (F15): an
+                // object actually carrying a
+                // terms/ids ARRAY wins over a
+                // prose object before it.
+                obj.optJSONArray("terms") != null ||
+                    obj.optJSONArray("ids") != null
             } catch (e: Exception) {
                 false
             }
@@ -512,8 +518,20 @@ object GeminiBookSuggest {
     // fences or a short line around the array) and returns the titles.
     internal fun parseTitles(reply: String, maxItems: Int = MAX_SUGGESTED_TITLES): List<String> {
         if (reply.length > 262_144) return emptyList()
-        val raw = firstValidJsonSpan(reply, '[', ']')
-            ?: return emptyList()
+        // Round 53 Area C (F15): prose
+        // before the real array — "note
+        // [see] [\"item_1\"]" returned
+        // ["see"], the unquoted literal
+        // array parsing first. A quoted
+        // (string) array is preferred over
+        // an unquoted literal one; an
+        // unquoted-only reply still reads
+        // its first valid span.
+        val raw = firstValidJsonSpan(
+            reply, '[', ']'
+        ) { candidate ->
+            candidate.contains('"')
+        } ?: return emptyList()
         return try {
             val array = org.json.JSONArray(raw)
             (0 until minOf(array.length(), 100))

@@ -328,7 +328,12 @@ fun buildAudienceDarjaQuery(
             // liye ride "public"/"sab".
             "coeducation", "coeducational",
             "anyone", "anybody", "sabhi",
-            "either"
+            "either",
+            // Round 53 Area C (F2): dono /
+            // donon ke liye and دونوں کے لیے
+            // canonicalise to students — they
+            // must reach the fetch too.
+            "dono", "donon", "دونوں"
             // Round 52 Area C (F2): either/any/
             // every sex ride either/any/every,
             // co-education rides the coeducation

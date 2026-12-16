@@ -225,15 +225,20 @@ object LocalDataSync {
                 continue
             }
             when {
+                // Round 53 Area C (F5): a //
+                // or # comment ends at CR as
+                // well as LF, like org.json.
                 c == '/' && i + 1 < text.length &&
                     text[i + 1] == '/' -> {
                     while (i < text.length &&
-                        text[i] != '\n'
+                        text[i] != '\n' &&
+                        text[i] != '\r'
                     ) i++
                 }
                 c == '#' -> {
                     while (i < text.length &&
-                        text[i] != '\n'
+                        text[i] != '\n' &&
+                        text[i] != '\r'
                     ) i++
                 }
                 c == '/' && i + 1 < text.length &&
@@ -245,9 +250,14 @@ object LocalDataSync {
                     ) i++
                     i = minOf(i + 2, text.length)
                 }
+                // Round 53 Area C (F16): a
+                // quote after => opens a
+                // string like after : or = —
+                // {"a"=>"]]]"} hid no string
+                // and its brackets nested.
                 (c == '"' || c == '\'') &&
                     (lastSignificant == null ||
-                        lastSignificant in "{[(,:=;") -> {
+                        lastSignificant in "{[(,:=;>") -> {
                     quote = c
                     i++
                 }
@@ -263,8 +273,11 @@ object LocalDataSync {
                     lastSignificant = c
                     i++
                 }
+                // Round 53 Area C (F5): FF is
+                // org.json whitespace too.
                 c == ' ' || c == '\t' ||
-                    c == '\n' || c == '\r' -> i++
+                    c == '\n' || c == '\r' ||
+                    c == '\u000C' -> i++
                 else -> {
                     lastSignificant = c
                     i++
@@ -1537,7 +1550,15 @@ object LocalDataSync {
                 val c = raw[i]
                 when {
                     isLabelMark(c) -> i++
+                    // Round 53 Area C (F12):
+                    // Latin labels match
+                    // case-insensitively
+                    // (Reference:/Ref:).
                     c == word[matched] ||
+                        (c.code < 128 &&
+                            word[matched].code < 128 &&
+                            c.lowercaseChar() ==
+                            word[matched]) ||
                         (matched == word.lastIndex &&
                             word == "حوالہ" &&
                             (c == 'ه' || c == 'ة' ||
@@ -1617,13 +1638,50 @@ object LocalDataSync {
                 openedHere.add(raw[i])
                 i = skipSpacing(i + 1)
             }
-            val labelEnd = matchWord(i, "حوالہ")
+            // Round 53 Area C (F12): the
+            // Reference:/Ref:/المرجع: labels
+            // strip like حوالہ: — a hawala
+            // carrying one read twice under
+            // the card's Source line. They
+            // are labels only with a
+            // separator (or bracket close /
+            // end) after them, never
+            // content ("Reference book..."
+            // keeps whole).
+            val hawalaEnd = matchWord(i, "حوالہ")
+            val labelEnd = if (hawalaEnd >= 0) {
+                hawalaEnd
+            } else {
+                listOf(
+                    "المرجع", "reference", "ref"
+                ).firstNotNullOfOrNull { label ->
+                    matchWord(i, label)
+                        .takeIf { it >= 0 }
+                } ?: -1
+            }
             if (labelEnd < 0) break
+            val isHawala = hawalaEnd >= 0
             var j = skipMarks(labelEnd)
             // Optional جات (spaced or glued): a
             // label only when a separator or the
             // end follows it.
-            val jaatEnd = matchWord(j, "جات")
+            // Round 53 Area C (F12): optional
+            // نمبر likewise — حوالہ نمبر:
+            // strips whole, not حوالہ alone
+            // stranding "نمبر: value".
+            val jaatWordEnd = if (isHawala) {
+                matchWord(j, "جات")
+            } else {
+                -1
+            }
+            val numberEnd = if (isHawala &&
+                jaatWordEnd <= 0
+            ) {
+                matchWord(j, "نمبر")
+            } else {
+                -1
+            }
+            val jaatEnd = maxOf(jaatWordEnd, numberEnd)
             var hasJaat = false
             if (jaatEnd > 0) {
                 val afterJaat = skipMarks(jaatEnd)
@@ -1633,6 +1691,20 @@ object LocalDataSync {
                         raw[afterJaat] ==
                         closingFor(openedHere.last()))
                 ) {
+                    hasJaat = true
+                    j = afterJaat
+                } else if (numberEnd > 0 &&
+                    afterJaat > jaatEnd &&
+                    matchWord(afterJaat, "کی") < 0 &&
+                    matchWord(afterJaat, "کا") < 0 &&
+                    matchWord(afterJaat, "کے") < 0
+                ) {
+                    // Colon-less حوالہ نمبر
+                    // <value> strips whole like
+                    // colon-less حوالہ <value>;
+                    // a possessive after نمبر
+                    // (حوالہ نمبر کی کتاب) is
+                    // content and keeps whole.
                     hasJaat = true
                     j = afterJaat
                 }
@@ -1660,7 +1732,15 @@ object LocalDataSync {
                     valueStart = j
                     labelsStripped++
                 }
-                !hasJaat && j > labelEnd -> {
+                hasJaat && j > labelEnd -> {
+                    // Colon-less حوالہ نمبر
+                    // <value> (see above).
+                    valueStart = j
+                    wrapping.addAll(openedHere)
+                    labelsStripped++
+                }
+                isHawala && !hasJaat &&
+                    j > labelEnd -> {
                     // Colon-less label: spacing after
                     // it separates label from value —
                     // unless the next word is a
@@ -2776,27 +2856,128 @@ object LocalDataSync {
     // SECONDS (10 digits, the Firestore shape) converts;
     // createdAtMillis is millis by name and never converts.
     internal fun parseCreatedAtMillis(obj: JSONObject): Long {
-        if (obj.has("createdAtMillis") && !obj.isNull("createdAtMillis")) {
-            return clampBookCreatedAtMillis(obj.optLong("createdAtMillis", 0L))
+        // Round 53 Area C (F14): every
+        // createdAt shape a producer writes
+        // parses, bounded, so darja order
+        // (newest first) is preserved —
+        // {_seconds,_nanoseconds} beside
+        // {seconds,nanoseconds}, an ISO
+        // string, and a numeric string
+        // (seconds or millis by magnitude,
+        // like the numeric form) all read
+        // 0 ("no date") and sank behind
+        // dated rows. createdAtMillis is
+        // millis by name and never converts;
+        // its numeric-string form parses
+        // too. A plus-signed string is no
+        // stamp (the shared judge rule).
+        fun numericValue(raw: Any?): Long? =
+            when (raw) {
+                is Number -> {
+                    val d = raw.toDouble()
+                    if (d.isFinite()) {
+                        raw.toLong()
+                    } else {
+                        null
+                    }
+                }
+                is String -> {
+                    val clean = raw.trim()
+                    if (clean.length > 64 ||
+                        clean.startsWith("+")
+                    ) {
+                        null
+                    } else {
+                        clean.toLongOrNull()
+                            ?: clean.toDoubleOrNull()
+                                ?.takeIf {
+                                    it.isFinite() &&
+                                        it % 1.0 == 0.0
+                                }?.toLong()
+                    }
+                }
+                else -> null
+            }
+        fun secondsMillis(
+            seconds: Long?,
+            nanos: Long?
+        ): Long {
+            if (seconds == null || seconds <= 0L) {
+                return 0L
+            }
+            val boundedSeconds = seconds.coerceAtMost(
+                com.example.data.local
+                    .MAX_BOOK_CREATED_AT_MILLIS / 1000L
+            )
+            val nanosMillis = (nanos ?: 0L)
+                .coerceIn(0L, 999_999_999L) /
+                1_000_000L
+            return clampBookCreatedAtMillis(
+                boundedSeconds * 1000L + nanosMillis
+            )
+        }
+        if (obj.has("createdAtMillis") &&
+            !obj.isNull("createdAtMillis")
+        ) {
+            return clampBookCreatedAtMillis(
+                numericValue(
+                    obj.opt("createdAtMillis")
+                ) ?: 0L
+            )
         }
         val created = obj.opt("createdAt") ?: return 0L
-        if (created is Number) {
-            val value = created.toLong()
-            val millis = if (value in 1_000_000_000L..9_999_999_999L) {
-                value * 1000L
-            } else {
-                value
-            }
+        numericValue(created)?.let { value ->
+            val millis =
+                if (value in
+                    1_000_000_000L..9_999_999_999L
+                ) {
+                    value * 1000L
+                } else {
+                    value
+                }
             return clampBookCreatedAtMillis(millis)
         }
         if (created is JSONObject) {
-            val seconds = created.optLong("seconds", 0L)
-            if (seconds > 0) {
-                val boundedSeconds = seconds.coerceAtMost(
-                    com.example.data.local.MAX_BOOK_CREATED_AT_MILLIS / 1000L
-                )
-                return clampBookCreatedAtMillis(boundedSeconds * 1000L)
+            val seconds = numericValue(
+                created.opt("seconds")
+            ) ?: numericValue(
+                created.opt("_seconds")
+            )
+            val nanos = numericValue(
+                created.opt("nanoseconds")
+            ) ?: numericValue(
+                created.opt("_nanoseconds")
+            )
+            return secondsMillis(seconds, nanos)
+        }
+        if (created is String) {
+            val clean = created.trim()
+            if (clean.length > 64) return 0L
+            val isoText = if (clean.length > 10 &&
+                clean[10] == ' '
+            ) {
+                clean.replaceRange(10, 11, "T")
+            } else {
+                clean
             }
+            val parsed = runCatching {
+                java.time.Instant.parse(isoText)
+                    .toEpochMilli()
+            }.getOrNull() ?: runCatching {
+                java.time.OffsetDateTime.parse(isoText)
+                    .toInstant().toEpochMilli()
+            }.getOrNull() ?: runCatching {
+                java.time.LocalDateTime.parse(isoText)
+                    .atZone(
+                        java.time.ZoneId.systemDefault()
+                    ).toInstant().toEpochMilli()
+            }.getOrNull() ?: runCatching {
+                java.time.LocalDate.parse(clean)
+                    .atStartOfDay(
+                        java.time.ZoneId.systemDefault()
+                    ).toInstant().toEpochMilli()
+            }.getOrNull() ?: return 0L
+            return clampBookCreatedAtMillis(parsed)
         }
         return 0L
     }
