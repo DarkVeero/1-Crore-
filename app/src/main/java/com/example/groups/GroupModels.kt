@@ -607,8 +607,54 @@ object GroupLogic {
     // "?invite-link=ABC234" are params,
     // not labels, so a hyphen / underscore
     // glued in front refuses the match.
+    // Round 60 Area B F8: every bare
+    // label of F1 and its neighbours
+    // (Member(s) / Admin / Owner / VIP /
+    // Guest / Premium / Free / Official /
+    // Private / Hidden / Direct /
+    // Instant / Quick / Fast / Easy /
+    // Simple / Public / Main / Primary /
+    // Final / Real / Actual / Valid /
+    // Active / Live / Current / Working /
+    // Ready / Pro / Plus / Extra /
+    // Another / Second / Other /
+    // Alternate / Backup / Reserve /
+    // Emergency / Temporary / Temp /
+    // Permanent / Lifetime / Limited /
+    // Unlimited / Restricted / Protected /
+    // Locked / Secure / Safe / Trusted /
+    // Verified / Approved / Authorized /
+    // Invitation / Invitee / Promo /
+    // Login / Signup / Register /
+    // Subscribe / Follow / Account /
+    // Profile / Dashboard / Home and
+    // Secret / Pass / OTP / PIN / QR /
+    // Scan / Access / Entry / Membership /
+    // Joining / Referral / Registration /
+    // Activation / Security / Portal /
+    // Door / Shortcut / Redirect /
+    // Address / Handle / App / Download /
+    // Open / Tap / Click / Press / Enter /
+    // Start / Go / Come / Room / Chat /
+    // Channel / Community / Gate /
+    // Session / Auth / Credential /
+    // Voucher / Ticket / Coupon / Number /
+    // ID / Welcome / Share / Connect /
+    // Group / Join us / Add me / Let me
+    // in) extracts in the join box too —
+    // "Member: ABC234" normalized to
+    // MEMBERABC234 garbage and the join
+    // failed. Same boundary, same
+    // last-match competition, same guards:
+    // a tight "?member=" param is no
+    // label, a glued word ("blink:") is
+    // no label, the space form stays
+    // upper-only and a hyphen-split
+    // ABC-234 still rejects. Long forms
+    // ride before the prefixes they
+    // start with.
     private val INVITE_BARE_LABEL_EXTRACT =
-        Regex("""(?i)(?<![A-Za-z0-9?&#;/_\-])(?:links?|token|url|key)(?:\s*[:=\-]\s*([A-Za-z0-9]{6})|\s+(?-i:([A-Z0-9]{6})))""" +
+        Regex("""(?i)(?<![A-Za-z0-9?&#;/_\-])(?:join\s+us|add\s+me|let\s+me\s+in|registration|invitation|membership|authorized|restricted|unlimited|temporary|emergency|permanent|credential|activation|dashboard|subscribe|alternate|protected|community|referral|shortcut|redirect|download|security|lifetime|verified|approved|joining|profile|account|members|invitee|premium|official|private|instant|primary|current|working|another|trusted|limited|reserve|welcome|connect|channel|session|address|handle|voucher|ticket|coupon|number|portal|signup|follow|member|admin|owner|guest|hidden|direct|public|actual|active|second|backup|locked|secure|simple|access|entry|secret|share|group|register|login|promo|quick|final|valid|ready|extra|other|start|press|enter|click|open|home|main|real|live|plus|free|safe|fast|easy|temp|chat|room|gate|auth|scan|pass|come|links?|token|url|key|vip|otp|pin|app|tap|door|pro|id|qr|go)(?:\s*[:=\-]\s*([A-Za-z0-9]{6})|\s+(?-i:([A-Z0-9]{6})))""" +
             INVITE_EXTRACT_LABEL_BOUNDARY)
 
     // Round 42 Area B N1/N3: a real code is 6 chars;
@@ -1786,6 +1832,56 @@ object GroupLogic {
             'ჩ' -> 'c'
             'ჯ' -> 'j'
             'ჰ' -> 'h'
+            // Round 60 Area B F7: the next
+            // Georgian (ბდეზთმპუფქ), Armenian
+            // (աոռփք), Coptic (ⲡⲍ), Greek (ϳ)
+            // and Cyrillic (ҏԝԛ) lookalikes
+            // fold to the Latin letter they
+            // impersonate in this view only
+            // (memბer, coდe, sეcret, priზe,
+            // tickeთ, მagic, პortal, groუp,
+            // ფree, linქ; աccess, cոde,
+            // gրoup, փortal, քr; ⲡortal,
+            // priⲍe; ϳoin; gҏoup, ԝelcome,
+            // ԛr). Ambiguous glyphs (ზ z/3,
+            // თ t/o, ფ p/f, ո o/u, փ p/f,
+            // ք q/p/k, ϳ j/y/i, ҏ r/p, ԛ q/g)
+            // carry their other readings in
+            // the variant views; Armenian /
+            // Coptic / Greek / Cyrillic
+            // capitals fold uppercase.
+            'ბ' -> 'b'
+            'დ' -> 'd'
+            'ე' -> 'e'
+            'ზ' -> 'z'
+            'თ' -> 't'
+            'მ' -> 'm'
+            'პ' -> 'p'
+            'უ' -> 'u'
+            'ფ' -> 'p'
+            'ქ' -> 'k'
+            'ա' -> 'a'
+            'Ա' -> 'A'
+            'ո' -> 'o'
+            'Ո' -> 'O'
+            'ռ' -> 'r'
+            'Ռ' -> 'R'
+            'փ' -> 'p'
+            'Փ' -> 'P'
+            'ք' -> 'q'
+            'Ք' -> 'Q'
+            'ⲡ' -> 'p'
+            'Ⲡ' -> 'P'
+            'ⲍ' -> 'z'
+            'Ⲍ' -> 'Z'
+            'ϳ' -> 'j'
+            'Ϳ' -> 'J'
+            'ҏ' -> 'r'
+            'Ҏ' -> 'R'
+            'ԝ' -> 'w'
+            'Ԝ' -> 'W'
+            'ԛ' -> 'q'
+            'Ԛ' -> 'Q'
             else -> ch
         }
     }
@@ -1875,6 +1971,29 @@ object GroupLogic {
         'ჩ' -> listOf('c', 'C', 'h', 'H')
         'ჯ' -> listOf('j', 'J')
         'ჰ' -> listOf('h', 'H')
+        // Round 60 Area B F7: the other
+        // readings of the new glyphs.
+        'ბ' -> listOf('b', 'B')
+        'დ' -> listOf('d', 'D')
+        'ე' -> listOf('e', 'E')
+        'ზ' -> listOf('z', 'Z', '3')
+        'თ' -> listOf('t', 'T', 'o', 'O')
+        'მ' -> listOf('m', 'M')
+        'პ' -> listOf('p', 'P')
+        'უ' -> listOf('u', 'U')
+        'ფ' -> listOf('p', 'P', 'f', 'F')
+        'ქ' -> listOf('k', 'K')
+        'ա' -> listOf('a', 'A')
+        'ո' -> listOf('o', 'O', 'u', 'U')
+        'ռ' -> listOf('r', 'R')
+        'փ' -> listOf('p', 'P', 'f', 'F')
+        'ք' -> listOf('q', 'Q', 'p', 'P', 'k', 'K')
+        'ⲡ' -> listOf('p', 'P')
+        'ⲍ' -> listOf('z', 'Z')
+        'ϳ' -> listOf('j', 'J', 'y', 'Y', 'i', 'I')
+        'ҏ' -> listOf('r', 'R', 'p', 'P')
+        'ԝ' -> listOf('w', 'W')
+        'ԛ' -> listOf('q', 'Q', 'g', 'G')
         'ᐃ', 'ᐄ', 'ᐉ' -> listOf('i', 'I')
         'ᐅ', 'ᐆ' -> listOf('o', 'O')
         'ᐇ' -> listOf('o', 'O', 'e', 'E')
@@ -2137,8 +2256,69 @@ object GroupLogic {
     // they start with; about/FAKE12, a
     // bare lowercase token and a
     // FAKE123 tail still stay.
+    // Round 60 Area B F2: admin / owner /
+    // auth / account / profile /
+    // dashboard / main / public and the
+    // glued mylink / getstarted /
+    // startnow / joinfree / joinhere /
+    // clickhere / taphere / openhere /
+    // enterhere / comehere / gohere /
+    // addnow / joinfast / quickjoin /
+    // easyjoin / fastjoin / instantjoin /
+    // directjoin / securejoin /
+    // privatejoin / publicjoin /
+    // officialjoin / premiumjoin /
+    // freejoin / groupjoin / teamjoin /
+    // familyjoin / circlejoin /
+    // halqajoin / mehfiljoin /
+    // sangatjoin / duroodjoin /
+    // zikrjoin / salamjoin / majlisjoin /
+    // jamaatjoin / friendsjoin /
+    // welcomehere / welcomenow /
+    // connectnow / sharenow / followme /
+    // joinwithus / joinwithme / bewithus /
+    // comealong / comejoin / letsjoin /
+    // letjoin / getinside / stepin /
+    // walkin / dropin / popin / checkin /
+    // registernow / subscribenow /
+    // followus / joinourgroup / joingroup /
+    // joingroupnow / invitegroup rode the
+    // same route whole, host and bare.
+    // Glued forms ride before the
+    // prefixes they start with; about /
+    // home / page / site / help / info
+    // routes, a bare lowercase token and
+    // a FAKE123 tail still stay.
     private val INVITE_ROUTE_BASE =
-        """(?:invitations|invitation""" +
+        """(?:joinourgroup|joingroupnow""" +
+            """|subscribenow|officialjoin""" +
+            """|premiumjoin|privatejoin""" +
+            """|instantjoin|directjoin""" +
+            """|securejoin|publicjoin""" +
+            """|welcomehere|registernow""" +
+            """|joinwithus|joinwithme""" +
+            """|invitegroup|friendsjoin""" +
+            """|dashboard|getstarted""" +
+            """|getinside|welcomenow""" +
+            """|connectnow|familyjoin""" +
+            """|circlejoin|halqajoin""" +
+            """|mehfiljoin|sangatjoin""" +
+            """|duroodjoin|majlisjoin""" +
+            """|jamaatjoin|quickjoin""" +
+            """|joingroup|groupjoin""" +
+            """|teamjoin|zikrjoin|salamjoin""" +
+            """|clickhere|enterhere""" +
+            """|comealong|comehere|comejoin""" +
+            """|easyjoin|fastjoin|freejoin""" +
+            """|joinfree|joinhere|joinfast""" +
+            """|letsjoin|sharenow|followme""" +
+            """|followus|bewithus|startnow""" +
+            """|account|profile|openhere""" +
+            """|taphere|gohere|addnow|letjoin""" +
+            """|stepin|walkin|dropin|popin""" +
+            """|checkin|mylink|admin|owner""" +
+            """|public|main|auth""" +
+            """|invitations|invitation""" +
             """|invites|invite""" +
             """|joinings|joins|joining""" +
             """|memberships|membership""" +
@@ -2401,6 +2581,20 @@ object GroupLogic {
             """|best|free|url|get|go|in""" +
             """|add[-_]me|get[-_]in""" +
             """|[a-z][a-z0-9]*[-_]link""" +
+            // Round 60 Area B F3: the param
+            // name is also admin / owner /
+            // account, and every *-token name
+            // (auth-token / access-token /
+            // session-token / login-token /
+            // invite-token / group-token /
+            // join-token / magic-token and
+            // kin), host and bare. The equals
+            // must follow the name whole, so
+            // an auth-tokenx= / xtoken= name,
+            // an about value and a FAKE123
+            // value still stay.
+            """|admin|owner|account""" +
+            """|[a-z][a-z0-9]*[-_]token""" +
             """|t|k|v|g|i|r""" +
             """|(?:c|%63|%43|С|с))""" +
             """(?:=|%3d)(?:=|%3d)*"""
@@ -2637,7 +2831,34 @@ object GroupLogic {
             // ticket / pass / secret ride
             // as the subdomain too, under
             // the same guards.
-            """(?:registration|activation""" +
+            // Round 60 Area B F4: auth /
+            // account / profile / address /
+            // handle / come / credential /
+            // session / my / the / quick /
+            // fast / easy / simple / safe /
+            // trusted / approved / authorized /
+            // limited / unlimited / protected /
+            // locked / backup / emergency /
+            // temporary / lifetime / final /
+            // real / actual / current / extra /
+            // plus / pro / alternate / reserve /
+            // restricted ride as the subdomain
+            // too, under the same guards:
+            // about / home / page / site /
+            // help / info subdomains, a
+            // non-code tail and FAKE123 stay.
+            """(?:authorized|restricted""" +
+            """|unlimited|temporary""" +
+            """|emergency|credential""" +
+            """|protected|alternate""" +
+            """|approved|lifetime|trusted""" +
+            """|limited|reserve|account""" +
+            """|profile|address|session""" +
+            """|current|handle|backup""" +
+            """|locked|simple|actual|final""" +
+            """|extra|quick|come|auth|safe""" +
+            """|fast|easy|real|plus|the|pro""" +
+            """|my|registration|activation""" +
             """|enrolment|onboarding""" +
             """|community|referral""" +
             """|admission|invitation""" +
@@ -3037,7 +3258,11 @@ object GroupLogic {
             """|sun|suno|dekho|isko|click""" +
             """|tap|press|open|kholo|khol""" +
             """|join|shamil|ajao|chalo""" +
-            """|karna|lena|de)""" +
+            // Round 60 Area B: the new
+            // bridge heads judge an -e-
+            // qualifier whole too.
+            """|lo|pakro|utha|laga|yahan""" +
+            """|idhar|karna|lena|de)""" +
             """(?![a-z0-9])[^\p{L}\p{N}]+""" +
             """(?:[a-z]+[^\p{L}\p{N}]+)*""" +
             INVITE_LABEL_CODE_TOKEN + """)""" +
@@ -3426,6 +3651,14 @@ object GroupLogic {
             """|aa[^\p{L}\p{N}]+jao|ajao""" +
             """|shamil[^\p{L}\p{N}]+ho""" +
             """[^\p{L}\p{N}]+jao""" +
+            // Round 60 Area B F5: the bare
+            // phrase Hazir ho gaya with a
+            // token alone rides whole, like
+            // Aa jao / Shamil ho jao above.
+            // Same guard: no token and a
+            // space-only lowercase token stay.
+            """|hazir[^\p{L}\p{N}]+ho""" +
+            """[^\p{L}\p{N}]+gaya""" +
             // A bare noun glued behind a
             // hyphen / underscore ("?invite-
             // link=", "?auth-token=",
@@ -3439,8 +3672,60 @@ object GroupLogic {
             // phrases (invite-link, magic-
             // link, auth-token) still strip
             // through the matrix above.
-            """|(?<![a-z0-9][-_])(?:links?""" +
-            """|urls?|tokens?""" +
+            // Round 60 Area B F1: the bare
+            // Member(s) / Admin / Owner / VIP /
+            // Guest / Premium / Free / Official /
+            // Private / Hidden / Direct /
+            // Instant / Quick / Fast / Easy /
+            // Simple / Public / Main / Primary /
+            // Final / Real / Actual / Valid /
+            // Active / Live / Current / Working /
+            // Ready / Pro / Plus / Extra /
+            // Another / Second / Other /
+            // Alternate / Backup / Reserve /
+            // Emergency / Temporary / Temp /
+            // Permanent / Lifetime / Limited /
+            // Unlimited / Restricted / Protected /
+            // Locked / Secure / Safe / Trusted /
+            // Verified / Approved / Authorized /
+            // Invitation / Invitee / Promo /
+            // Login / Signup / Register /
+            // Subscribe / Follow / Account /
+            // Profile / Dashboard / Home rode
+            // whole with a code token
+            // ("Member: FAKE12", "Home FAKE12").
+            // Same guard as every label: no
+            // token ("Member Circle"), a
+            // space-only lowercase token, a
+            // glued longer word and a
+            // ?member= param all stay. The
+            // community words (Halqa / Team /
+            // Family / Friends / Circle /
+            // Majlis / Jamaat / Mehfil /
+            // Sangat / Durood / Zikr / Salam)
+            // and Tester stay owner-decision
+            // separate — bare "Halqa: FAKE12"
+            // is not stripped here.
+            """|(?<![a-z0-9][-_])(?:invitation""" +
+            """|invitee|authorized|restricted""" +
+            """|unlimited|temporary|emergency""" +
+            """|permanent|dashboard|subscribe""" +
+            """|alternate|protected|lifetime""" +
+            """|verified|approved|members""" +
+            """|premium|official|private""" +
+            """|instant|primary|current""" +
+            """|working|another|trusted""" +
+            """|limited|reserve|profile""" +
+            """|account|member|admin|owner""" +
+            """|guest|hidden|direct|public""" +
+            """|actual|active|second|backup""" +
+            """|locked|secure|simple|signup""" +
+            """|register|follow|login|promo""" +
+            """|quick""" +
+            """|final|valid|ready|extra|other""" +
+            """|home|main|real|live|plus|free""" +
+            """|safe|fast|easy|temp|vip|pro""" +
+            """|links?|urls?|tokens?""" +
             """|keys?|secrets?|pass(?:es)?""" +
             """|vouchers?|tickets?|coupons?""" +
             """|numbers?|ids?|entries|entry""" +
@@ -3711,6 +3996,31 @@ object GroupLogic {
             """|(?:ආරාධනා|කණ්ඩායම්)""" +
             """[^\p{L}\p{N}]+(?:සබැඳිය|කේතය)""" +
             """|සබැඳිය|කේතය""" +
+            // Round 60 Area B F6: Spanish
+            // Enlace de grupo, Portuguese Link
+            // do grupo, French Lien du groupe,
+            // Hindi समूह लिंक, Chinese 群组链接,
+            // Japanese グループ招待リンク and
+            // Czech Odkaz pozvánky (folded
+            // odkaz pozvanky) rode whole under
+            // the same guard as every label.
+            // Persian لینک گروه / کد گروه
+            // already ride the لینک / کد
+            // branches above in folded
+            // spelling (گروہ); regression
+            // twins ride the tests.
+            """|enlace[^\p{L}\p{N}]+de""" +
+            """[^\p{L}\p{N}]+grupo""" +
+            """|link[^\p{L}\p{N}]+do""" +
+            """[^\p{L}\p{N}]+grupo""" +
+            """|lien[^\p{L}\p{N}]+du""" +
+            """[^\p{L}\p{N}]+groupe""" +
+            """|समूह[^\p{L}\p{N}]+""" +
+            """(?:लिंक|कोड)""" +
+            """|群组链接|群组码""" +
+            """|(?:グ|ク)ルー(?:プ|フ)""" +
+            """招待リンク""" +
+            """|odkaz[^\p{L}\p{N}]+pozvanky""" +
             """|කෝඩ්|โค้ด)"""
 
     private val INVITE_CODE_LABEL_IN_NAME = Regex(
@@ -3861,7 +4171,66 @@ object GroupLogic {
             // mil / ye). Same guard: a bridge
             // with no code token after it
             // stays.
-            """(?:this[^\p{L}\p{N}]+is""" +
+            // Round 60 Area B F5 bridges:
+            // lo ji, pakro, utha lo, laga do,
+            // yaad rakho, rakh lena, le lena,
+            // yahan hai, idhar hai, shamil ho,
+            // chalo ji, bhej diya hai, de diya
+            // hai, mil gayi hai, ban gaya,
+            // aa gaya, daal lo, enter / type /
+            // use / check / dekh / parh kar,
+            // yaad rakh, le, bhej de, mil and
+            // hazir ho gaya — heads Code / Kod /
+            // Link / Invite / Join / Group ride
+            // the same folded-label branch.
+            // Multi-word bridges ride before
+            // their one-word heads (hazir / mil /
+            // le / shamil ho jao / chalo), and
+            // the bare hazir below refuses a
+            // following ho gaya, whose six
+            // units would otherwise read as
+            // the token itself. Same guard: a
+            // bridge with no code token after
+            // it stays.
+            """(?:hazir[^\p{L}\p{N}]+ho""" +
+            """[^\p{L}\p{N}]+gaya(?![a-z0-9])""" +
+            """|lo[^\p{L}\p{N}]+ji(?![a-z0-9])""" +
+            """|pakro(?![a-z0-9])""" +
+            """|utha[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|laga[^\p{L}\p{N}]+do""" +
+            """(?![a-z0-9])""" +
+            """|yaad[^\p{L}\p{N}]+rakho""" +
+            """(?![a-z0-9])""" +
+            """|rakh[^\p{L}\p{N}]+lena""" +
+            """(?![a-z0-9])""" +
+            """|le[^\p{L}\p{N}]+lena""" +
+            """(?![a-z0-9])""" +
+            """|(?:yahan|idhar)""" +
+            """[^\p{L}\p{N}]+hai(?![a-z0-9])""" +
+            """|shamil[^\p{L}\p{N}]+ho""" +
+            """(?![a-z0-9])""" +
+            """|chalo[^\p{L}\p{N}]+ji""" +
+            """(?![a-z0-9])""" +
+            """|(?:bhej|de)[^\p{L}\p{N}]+diya""" +
+            """[^\p{L}\p{N}]+hai(?![a-z0-9])""" +
+            """|mil[^\p{L}\p{N}]+""" +
+            """(?:gayi|gya|gai)""" +
+            """[^\p{L}\p{N}]+hai(?![a-z0-9])""" +
+            """|(?:ban|aa)[^\p{L}\p{N}]+gaya""" +
+            """(?![a-z0-9])""" +
+            """|daal[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|(?:enter|type|use|check""" +
+            """|dekh|parh|padh)(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+kar(?![a-z0-9])""" +
+            """|yaad[^\p{L}\p{N}]+rakh""" +
+            """(?![a-z0-9])""" +
+            """|bhej[^\p{L}\p{N}]+de""" +
+            """(?![a-z0-9])""" +
+            """|le(?![a-z0-9])""" +
+            """|mil(?![a-z0-9])""" +
+            """|this[^\p{L}\p{N}]+is""" +
             """(?![a-z0-9])""" +
             """|this[^\p{L}\p{N}]+one""" +
             """(?![a-z0-9])""" +
@@ -3922,6 +4291,8 @@ object GroupLogic {
             """|le[^\p{L}\p{N}]+lo""" +
             """(?![a-z0-9])""" +
             """|hazir(?![a-z0-9])""" +
+            """(?![^\p{L}\p{N}]+ho""" +
+            """[^\p{L}\p{N}]+gaya(?![a-z0-9]))""" +
             """|(?:upar|oopar|neeche)""" +
             """(?![a-z0-9])[^\p{L}\p{N}]+""" +
             """(?:diya|likha)(?![a-z0-9])""" +
