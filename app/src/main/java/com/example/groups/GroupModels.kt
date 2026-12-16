@@ -524,14 +524,21 @@ object GroupLogic {
     // mark with another alphanumeric
     // segment straight after it
     // rejects, same context-split.
+    // Round 63 Area B F5: U+2236 U+205A
+    // U+02D0 U+A4FD U+FF1A join the soft
+    // marks too - the fullwidth colon leaves
+    // the hard marks, so a trailing mark
+    // alone (label or link) extracts and a
+    // mark with another alphanumeric segment
+    // straight after it still rejects.
     private val INVITE_EXTRACT_SOFT_MARKS =
         """!'"<>`,)\]}。·•–—…′″‹›‼⁇⁉«»¡¿""" +
             """„“”‘’‚―】〕〉》」』！＂＇），＜＞｝］""" +
             """؟؛،۔٪؉؊؋؎؏।॥՝՞՟።፣፤།။၊។｡､･﹐﹑﹒﹔﹕﹖﹗︰︳︴︐︑⸮⁈""" +
-            """‽⸘꞉˸⠒︓։፥"""
+            """‽⸘꞉˸⠒︓։፥∶⁚ːꓽ："""
     private val INVITE_EXTRACT_HARD_MARKS =
         """§¶†‡‰※⁄‖‐‑‒【〔〈《「『""" +
-            """＄％＊＋－．／：；＝＠［＼＾＿｀｛｜～（"""
+            """＄％＊＋－．／；＝＠［＼＾＿｀｛｜～（"""
     private val INVITE_EXTRACT_SOFT_BOUNDARY =
         """(?![${INVITE_EXTRACT_SOFT_MARKS}]+""" +
             """[A-Za-z0-9Ａ-Ｚａ-ｚ０-９])"""
@@ -639,8 +646,11 @@ object GroupLogic {
     // ⠒ ︓ ﹔) ride the separator too —
     // "Code ﹕ ABC234" extracts like
     // the colon form.
+    // Round 63 Area B F5: U+2236 U+205A
+    // U+02D0 U+A4FD U+FF1A ride the
+    // separator too, like the colon form.
     private val INVITE_EXTRACT_PUNCT_SEP =
-        """(?:\s*[:=\-|/>»→—–~#@*+.,;!?&%$^\\<…﹕։፥⸮‽⁈⁇⁉‼⸘꞉˸⠒︓﹔]+\s*""" +
+        """(?:\s*[:=\-|/>»→—–~#@*+.,;!?&%$^\\<…﹕։፥⸮‽⁈⁇⁉‼⸘꞉˸⠒︓﹔∶⁚ːꓽ：]+\s*""" +
             """|\s+_\s*|\s*_\s+)"""
     private val INVITE_EXTRACT_CODE_OPEN =
         """[(\[{"'“‘«]?\s*"""
@@ -857,10 +867,33 @@ object GroupLogic {
     // religious words stay
     // owner-decision separate — not
     // added here.
+    // Round 63 Area B F1/F3: the plurals
+    // Commanders .. Ranis / Licenses ..
+    // Permits and Admiral / Corporal /
+    // Governor / Mayor / Senator / Minister
+    // / Ambassador / Chancellor / Principal
+    // / Dean / Professor / Doctor / Teacher
+    // / Student / Scholar extract in the
+    // join box too, under the same guards as
+    // every bare label. Community /
+    // religious words stay owner-decision
+    // separate.
     private val INVITE_BARE_LABEL_EXTRACT =
         Regex("""(?i)(?<![A-Za-z0-9?&#;/_\-])""" +
             INVITE_EXTRACT_LABEL_OPEN +
-            """(?:confirmations|subscriptions|verifications|contributors""" +
+            """(?:certificates|lieutenants|proprietors""" +
+            """|ambassador|chancellor|commanders|constables""" +
+            """|custodians|identities|inspectors|princesses""" +
+            """|conveners|guardians|landlords|passports""" +
+            """|principal|professor|sergeants|colonels""" +
+            """|corporal|diplomas|emperors|governor|justices""" +
+            """|licences|licenses|marshals|minister|officers""" +
+            """|trustees|admiral|bearers|degrees|headmen""" +
+            """|holders|keepers|permits|scholar|senator""" +
+            """|student|sultans|teacher|wardens|doctor|elders""" +
+            """|judges|majors|nawabs|queens|mayor|rajas|ranis""" +
+            """|visas|dean""" +
+            """|confirmations|subscriptions|verifications|contributors""" +
             """|coordinators|participants|benefactors|certificate""" +
             """|enrollments|passphrases|permissions|secretaries""" +
             """|subscribers|supervisors|lieutenant|moderators""" +
@@ -2655,8 +2688,42 @@ object GroupLogic {
     // help / info routes, a bare
     // lowercase token and a FAKE123
     // tail still stay.
+    // Round 63 Area B F1/F2/F3: the
+    // Commanders .. Permits plurals, the
+    // Heads .. Passphrases plurals and
+    // Admiral .. Scholar ride the same route
+    // whole, host and bare. about / home /
+    // page / site / help / info routes, a
+    // bare lowercase token and a FAKE123
+    // tail still stay.
     private val INVITE_ROUTE_BASE =
-        """(?:certificate|lieutenant|moderators""" +
+        """(?:confirmations|subscriptions|verifications""" +
+            """|certificates|contributors|coordinators""" +
+            """|participants|benefactors|enrollments""" +
+            """|lieutenants|passphrases|permissions""" +
+            """|proprietors|secretaries|subscribers""" +
+            """|supervisors|ambassador|chancellor|commanders""" +
+            """|constables|custodians|identities|inspectors""" +
+            """|organizers|presidents|princesses|publishers""" +
+            """|signatures|treasurers|approvals|attendees""" +
+            """|audiences|beginners|champions|conveners""" +
+            """|customers|directors|guardians|landlords""" +
+            """|newcomers|passcodes|passports|passwords""" +
+            """|principal|professor|sergeants|usernames""" +
+            """|chairmen|colonels|corporal|creators|diplomas""" +
+            """|emperors|founders|governor|justices|keycards""" +
+            """|licences|licenses|managers|marshals|minister""" +
+            """|officers|partners|regulars|speakers|sponsors""" +
+            """|starters|trustees|admiral|authors|bearers""" +
+            """|clients|degrees|editors|headmen|helpers""" +
+            """|holders|keepers|legends|patrons|permits""" +
+            """|players|princes|scholar|senator|student""" +
+            """|sultans|teacher|viewers|wardens|winners""" +
+            """|badges|doctor|donors|elders|grants|heroes""" +
+            """|judges|majors|nawabs|queens|stamps|cards""" +
+            """|crews|heads|hosts|kings|mayor|rajas|ranis""" +
+            """|seals|users|visas|dean|mods""" +
+            """|certificate|lieutenant|moderators""" +
             """|proprietor|volunteers|commander|constable""" +
             """|custodian|followers|inspector|captains""" +
             """|convener|guardian|identity|landlord""" +
@@ -3039,6 +3106,37 @@ object GroupLogic {
             // a paramx= name, an about
             // value and a FAKE123 value
             // still stay.
+            // Round 63 Area B F1/F2/F3: the
+            // Commanders .. Permits plurals, the
+            // Heads .. Passphrases plurals and
+            // Admiral .. Scholar ride here too,
+            // under the same guards.
+            """|confirmations|subscriptions|verifications""" +
+            """|certificates|contributors|coordinators""" +
+            """|participants|benefactors|enrollments""" +
+            """|lieutenants|passphrases|permissions""" +
+            """|proprietors|secretaries|subscribers""" +
+            """|supervisors|ambassador|chancellor|commanders""" +
+            """|constables|custodians|identities|inspectors""" +
+            """|organizers|presidents|princesses|publishers""" +
+            """|signatures|treasurers|approvals|attendees""" +
+            """|audiences|beginners|champions|conveners""" +
+            """|customers|directors|guardians|landlords""" +
+            """|newcomers|passcodes|passports|passwords""" +
+            """|principal|professor|sergeants|usernames""" +
+            """|chairmen|colonels|corporal|creators|diplomas""" +
+            """|emperors|founders|governor|justices|keycards""" +
+            """|licences|licenses|managers|marshals|minister""" +
+            """|officers|partners|regulars|speakers|sponsors""" +
+            """|starters|trustees|admiral|authors|bearers""" +
+            """|clients|degrees|editors|headmen|helpers""" +
+            """|holders|keepers|legends|patrons|permits""" +
+            """|players|princes|scholar|senator|student""" +
+            """|sultans|teacher|viewers|wardens|winners""" +
+            """|badges|doctor|donors|elders|grants|heroes""" +
+            """|judges|majors|nawabs|queens|stamps|cards""" +
+            """|crews|heads|hosts|kings|mayor|rajas|ranis""" +
+            """|seals|users|visas|dean|mods""" +
             """|certificate|lieutenant|moderators|proprietor""" +
             """|volunteers|commander|constable|custodian""" +
             """|followers|inspector|captains|convener""" +
@@ -3489,6 +3587,37 @@ object GroupLogic {
             // info subdomains, a
             // non-code tail and FAKE123
             // still stay.
+            // Round 63 Area B F1/F2/F3: the
+            // Commanders .. Permits plurals, the
+            // Heads .. Passphrases plurals and
+            // Admiral .. Scholar ride here too,
+            // under the same guards.
+            """|confirmations|subscriptions|verifications""" +
+            """|certificates|contributors|coordinators""" +
+            """|participants|benefactors|enrollments""" +
+            """|lieutenants|passphrases|permissions""" +
+            """|proprietors|secretaries|subscribers""" +
+            """|supervisors|ambassador|chancellor|commanders""" +
+            """|constables|custodians|identities|inspectors""" +
+            """|organizers|presidents|princesses|publishers""" +
+            """|signatures|treasurers|approvals|attendees""" +
+            """|audiences|beginners|champions|conveners""" +
+            """|customers|directors|guardians|landlords""" +
+            """|newcomers|passcodes|passports|passwords""" +
+            """|principal|professor|sergeants|usernames""" +
+            """|chairmen|colonels|corporal|creators|diplomas""" +
+            """|emperors|founders|governor|justices|keycards""" +
+            """|licences|licenses|managers|marshals|minister""" +
+            """|officers|partners|regulars|speakers|sponsors""" +
+            """|starters|trustees|admiral|authors|bearers""" +
+            """|clients|degrees|editors|headmen|helpers""" +
+            """|holders|keepers|legends|patrons|permits""" +
+            """|players|princes|scholar|senator|student""" +
+            """|sultans|teacher|viewers|wardens|winners""" +
+            """|badges|doctor|donors|elders|grants|heroes""" +
+            """|judges|majors|nawabs|queens|stamps|cards""" +
+            """|crews|heads|hosts|kings|mayor|rajas|ranis""" +
+            """|seals|users|visas|dean|mods""" +
             """|certificate|lieutenant|moderators|proprietor""" +
             """|volunteers|commander|constable|custodian""" +
             """|followers|inspector|captains|convener""" +
@@ -4171,6 +4300,23 @@ object GroupLogic {
             """|unique|special|official""" +
             """|new|fresh|latest|updated""" +
             """|changed|welcome|connect""" +
+            // Round 63 Area B F1/F3: the Commanders
+            // .. Permits plurals and Admiral ..
+            // Scholar join the prefix x noun matrix
+            // too (Commanders link, Admiral link),
+            // under the same guard as every label.
+            """|certificates|lieutenants|proprietors""" +
+            """|ambassador|chancellor|commanders|constables""" +
+            """|custodians|identities|inspectors|princesses""" +
+            """|conveners|guardians|landlords|passports""" +
+            """|principal|professor|sergeants|colonels""" +
+            """|corporal|diplomas|emperors|governor|justices""" +
+            """|licences|licenses|marshals|minister|officers""" +
+            """|trustees|admiral|bearers|degrees|headmen""" +
+            """|holders|keepers|permits|scholar|senator""" +
+            """|student|sultans|teacher|wardens|doctor|elders""" +
+            """|judges|majors|nawabs|queens|mayor|rajas|ranis""" +
+            """|visas|dean""" +
             // Round 62 Area B F4: license
             // / licence / certificate /
             // diploma / degree / visa /
@@ -4465,7 +4611,27 @@ object GroupLogic {
             // community / religious words
             // stay owner-decision
             // separate — not added here.
-            """|(?<![a-z0-9][-_])(?:confirmations|subscriptions|verifications""" +
+            // Round 63 Area B F1/F3: the Commanders
+            // .. Permits plurals and Admiral ..
+            // Scholar rode whole with a code token.
+            // Same guard as every label: no token, a
+            // space-only lowercase token, a glued
+            // longer word and a "?label=" param all
+            // stay. Community / religious words stay
+            // owner-decision separate.
+            """|(?<![a-z0-9][-_])(?:certificates|lieutenants|proprietors""" +
+            """|ambassador|chancellor|commanders|constables""" +
+            """|custodians|identities|inspectors|princesses""" +
+            """|conveners|guardians|landlords|passports""" +
+            """|principal|professor|sergeants|colonels""" +
+            """|corporal|diplomas|emperors|governor|justices""" +
+            """|licences|licenses|marshals|minister|officers""" +
+            """|trustees|admiral|bearers|degrees|headmen""" +
+            """|holders|keepers|permits|scholar|senator""" +
+            """|student|sultans|teacher|wardens|doctor|elders""" +
+            """|judges|majors|nawabs|queens|mayor|rajas|ranis""" +
+            """|visas|dean""" +
+            """|confirmations|subscriptions|verifications""" +
             """|contributors|coordinators|participants|benefactors""" +
             """|certificate|enrollments|passphrases|permissions""" +
             """|secretaries|subscribers|supervisors|lieutenant""" +
@@ -5055,7 +5221,26 @@ object GroupLogic {
             // chalo / saath hai). Same
             // guard: a bridge with no
             // code token after it stays.
-            """(?:group[^\p{L}\p{N}]+(?:mein|me)(?![a-z0-9])[^\p{L}\p{N}]+(?:aao|shamil[^\p{L}\p{N}]+ho)(?![a-z0-9])""" +
+            // Round 63 Area B F4 bridges: hamare
+            // group mein / me aao, hamare saath aao,
+            // invite qabool karo, link / button par
+            // click karo, group ke member ban jao,
+            // group mein / me shamil jao / shamil ho
+            // jao / aa jao - heads Code / Kod / Link
+            // / Invite / Join / Group ride the same
+            // folded-label branch. Multi-word
+            // bridges ride before their one-word
+            // heads (aao / saath aao / member ban
+            // jao). Same guard: a bridge (or a
+            // partial bridge) with no code token
+            // after it stays.
+            """(?:hamare[^\p{L}\p{N}]+group[^\p{L}\p{N}]+(?:mein|me)(?![a-z0-9])[^\p{L}\p{N}]+aao(?![a-z0-9])""" +
+            """|hamare[^\p{L}\p{N}]+saath[^\p{L}\p{N}]+aao(?![a-z0-9])""" +
+            """|invite[^\p{L}\p{N}]+qabool[^\p{L}\p{N}]+karo(?![a-z0-9])""" +
+            """|(?:link|button)(?![a-z0-9])[^\p{L}\p{N}]+par[^\p{L}\p{N}]+click[^\p{L}\p{N}]+karo(?![a-z0-9])""" +
+            """|group[^\p{L}\p{N}]+ke[^\p{L}\p{N}]+member[^\p{L}\p{N}]+ban[^\p{L}\p{N}]+jao(?![a-z0-9])""" +
+            """|group[^\p{L}\p{N}]+(?:mein|me)(?![a-z0-9])[^\p{L}\p{N}]+(?:shamil(?:[^\p{L}\p{N}]+ho)?[^\p{L}\p{N}]+jao|aa[^\p{L}\p{N}]+jao)(?![a-z0-9])""" +
+            """|group[^\p{L}\p{N}]+(?:mein|me)(?![a-z0-9])[^\p{L}\p{N}]+(?:aao|shamil[^\p{L}\p{N}]+ho)(?![a-z0-9])""" +
             """|hamare[^\p{L}\p{N}]+saath[^\p{L}\p{N}]+shamil[^\p{L}\p{N}]+ho(?![a-z0-9])""" +
             """|saath[^\p{L}\p{N}]+shamil[^\p{L}\p{N}]+ho(?![a-z0-9])""" +
             """|group[^\p{L}\p{N}]+ke[^\p{L}\p{N}]+member[^\p{L}\p{N}]+bano(?![a-z0-9])""" +
