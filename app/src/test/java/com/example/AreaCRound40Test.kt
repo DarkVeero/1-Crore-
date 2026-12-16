@@ -198,23 +198,29 @@ class AreaCRound40Test {
         )
     }
 
-    // NEW3: Arabic comma ، mirrors ASCII comma —
-    // unsafe combined everywhere, never volume 3.
+    // NEW3: Arabic comma ، combined, never
+    // volume 3. Round 58 Area C (F13): ، is a
+    // SAFE list separator ({3,4} whole, like
+    // the semicolon — it is no decimal mark),
+    // while the ASCII comma stays unsafe.
     @Test
     fun arabicCommaCombinedMirrorsAscii() {
         val books = BookRepository(context, db)
         for (raw in listOf("جلد-3،4", "جلد 3,4")) {
             assertTrue(raw, isCombinedLikeBookVolume(raw))
-            assertTrue(
-                raw, combinedBookVolumeNumbers(raw).isEmpty()
-            )
             assertNull(raw, boundedBookVolumeNumber(raw))
             assertEquals(raw, normalizeBookVolume(raw))
         }
-        // Round 41 Area C (NEW8): the key normalizes
-        // ، to , so the ASCII twin meets it.
         assertEquals(
-            "3,4", unsafeCombinedBookVolumeKey("جلد-3،4")
+            setOf(3, 4),
+            combinedBookVolumeNumbers("جلد-3،4")
+        )
+        assertTrue(
+            combinedBookVolumeNumbers("جلد 3,4")
+                .isEmpty()
+        )
+        assertNull(
+            unsafeCombinedBookVolumeKey("جلد-3،4")
         )
         // All-equal Arabic-comma form is that volume,
         // like 3,3.
@@ -226,14 +232,16 @@ class AreaCRound40Test {
             titleHasCombinedLikeBookVolume(shipped.title)
         )
         assertNull(books.volumeNumber(shipped))
-        assertTrue(books.volumeNumbers(shipped).isEmpty())
-        // A volume-4 filter does not keep it as 3, and
-        // does not drop the whole list either.
+        // Round 58 Area C (F13): the shipped
+        // جلد-3،4 names {3,4} whole.
+        assertEquals(
+            setOf(3, 4), books.volumeNumbers(shipped)
+        )
         val vol4 = BookEntry(
             title = "وفاء الوفا جلد 4", volume = "4"
         )
         assertEquals(
-            listOf(vol4),
+            listOf(shipped, vol4),
             books.filterToVolume(listOf(shipped, vol4), 4)
         )
         assertEquals(
@@ -243,10 +251,10 @@ class AreaCRound40Test {
         assertNull(books.requestedVolume("وفاء جلد-3،4"))
         assertNull(books.requestedVolume("wafa jild 3،4"))
         assertNull(books.firstVolumesCount("pehli 3،4 jild"))
-        // Dedup: whole phrase strips, key carries it,
-        // distinct from جلد-3 and جلد-3،5.
+        // Dedup: whole phrase strips, key carries
+        // the set, distinct from جلد-3 / جلد-3،5.
         val key = books.bookDedupKey(shipped)
-        assertTrue(key, key.endsWith("|3,4"))
+        assertTrue(key, key.endsWith("|3/4"))
         assertEquals(
             key,
             books.bookDedupKey(

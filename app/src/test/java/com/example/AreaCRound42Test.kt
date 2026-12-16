@@ -444,8 +444,14 @@ class AreaCRound42Test {
             ordinalPairBookVolumeNumbers("عامہ اول دوم")
                 .isEmpty()
         )
+        // Round 58 Area C (F13): ، lists
+        // safely, so it has no unsafe key;
+        // the ASCII comma keeps its own.
         assertEquals(
-            unsafeCombinedBookVolumeKey("جلد 3,4"),
+            "3,4",
+            unsafeCombinedBookVolumeKey("جلد 3,4")
+        )
+        assertNull(
             unsafeCombinedBookVolumeKey("جلد-3،4")
         )
         assertEquals(

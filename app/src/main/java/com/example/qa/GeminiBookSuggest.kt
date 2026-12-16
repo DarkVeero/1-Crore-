@@ -259,12 +259,120 @@ object GeminiBookSuggest {
     // to its matching closer respecting quoted
     // strings, and the span must actually parse
     // as JSON; the first span that does wins.
+    // Round 58 Area C (F8): comment
+    // regions blank before the span scan —
+    // a shell array/object inside a
+    // comment (-- ["shell"] / <!--
+    // ["shell"] -->) was scanned as a
+    // candidate and shadowed the real
+    // reply behind it, and a closer
+    // inside a comment (--] / <!--] -->)
+    // ended the span early. org.json
+    // comments (//, /* */, #) blank the
+    // same way; strings are never masked
+    // (a // or -- inside a quoted term
+    // is content), and a -- glued to a
+    // word (a--b) is no comment.
+    private fun maskGeminiComments(
+        reply: String
+    ): String {
+        val out = StringBuilder(reply)
+        var quote: Char? = null
+        var escaped = false
+        var lastSignificant: Char? = null
+        var i = 0
+        fun blank(from: Int, until: Int) {
+            for (j in from until until) {
+                if (out[j] != '\n' &&
+                    out[j] != '\r'
+                ) {
+                    out.setCharAt(j, ' ')
+                }
+            }
+        }
+        while (i < reply.length) {
+            val c = reply[i]
+            val active = quote
+            if (active != null) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == active -> {
+                        quote = null
+                        lastSignificant = active
+                    }
+                }
+                i++
+                continue
+            }
+            val commentEnd: Int? = when {
+                c == '/' && i + 1 < reply.length &&
+                    reply[i + 1] == '*' -> {
+                    val closeAt = reply.indexOf(
+                        "*/", i + 2
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
+                c == '<' &&
+                    reply.startsWith("<!--", i) -> {
+                    val closeAt = reply.indexOf(
+                        "-->", i + 4
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 3
+                    }
+                }
+                c == '#' ||
+                    (c == '/' &&
+                        i + 1 < reply.length &&
+                        reply[i + 1] == '/') ||
+                    (c == '-' &&
+                        i + 1 < reply.length &&
+                        reply[i + 1] == '-' &&
+                        (i == 0 ||
+                            reply[i - 1] <= ' ' ||
+                            reply[i - 1] in
+                            "{[(,:=;>\"']")) -> {
+                    var j = i
+                    while (j < reply.length &&
+                        reply[j] != '\n' &&
+                        reply[j] != '\r'
+                    ) j++
+                    j
+                }
+                else -> null
+            }
+            if (commentEnd != null) {
+                blank(i, commentEnd)
+                i = commentEnd
+                continue
+            }
+            when {
+                (c == '"' || c == '\'') &&
+                    (lastSignificant == null ||
+                        lastSignificant in
+                        "{[(,:=;>") -> quote = c
+                c <= ' ' -> Unit
+                else -> lastSignificant = c
+            }
+            i++
+        }
+        return out.toString()
+    }
+
     internal fun firstValidJsonSpan(
-        reply: String,
+        rawReply: String,
         open: Char,
         close: Char,
         prefer: (String) -> Boolean = { true }
     ): String? {
+        val reply = maskGeminiComments(rawReply)
         var attempts = 0
         var firstValid: String? = null
         var from = 0
@@ -419,6 +527,27 @@ object GeminiBookSuggest {
     // real terms / known ids wins; a
     // shell alias never shadows a real
     // one behind it in the same object.
+    // Round 58 Area C (F8): queries /
+    // query / searchQuery / search_query /
+    // search / phrases / suggestions name
+    // the terms, and bookIds / book_ids /
+    // bookId / titles name the ids, like
+    // terms/ids. Canonical keys first; a
+    // shell alias never shadows a real one
+    // behind it (geminiValuesFor prefer).
+    private val GEMINI_TERM_KEYS = listOf(
+        "terms", "term", "keywords",
+        "keyword", "searchTerms",
+        "search_terms", "queries", "query",
+        "searchQuery", "search_query",
+        "search", "phrases", "suggestions"
+    )
+    private val GEMINI_ID_KEYS = listOf(
+        "ids", "id", "itemIds", "item_ids",
+        "itemId", "bookIds", "book_ids",
+        "bookId", "titles"
+    )
+
     private fun geminiValuesFor(
         obj: JSONObject,
         keys: List<String>,
@@ -431,7 +560,14 @@ object GeminiBookSuggest {
             }
             val single = obj.opt(key) as? String
             val values = if (single != null) {
-                single.split(Regex("[,\u060C]"))
+                // Round 58 Area C (F8): string
+                // terms/ids also split on ; | /
+                // and newlines, like commas
+                // ("wuzu;namaz", "item_1|item_2",
+                // "item_1/item_2", one per line).
+                single.split(
+                    Regex("[,\u060C;|/\n\r]+")
+                )
             } else {
                 val array = obj.optJSONArray(key)
                     ?: continue
@@ -484,21 +620,12 @@ object GeminiBookSuggest {
                 // terms / known ids.
                 geminiValuesFor(
                     obj,
-                    listOf(
-                        "terms", "term",
-                        "keywords", "keyword",
-                        "searchTerms",
-                        "search_terms"
-                    )
+                    GEMINI_TERM_KEYS
                 ) { hasRealGeminiText(it) }
                     .any { hasRealGeminiText(it) } ||
                     geminiValuesFor(
                         obj,
-                        listOf(
-                            "ids", "id",
-                            "itemIds", "item_ids",
-                            "itemId"
-                        )
+                        GEMINI_ID_KEYS
                     ) { it in knownIds }
                         .any {
                             com.example.announcements
@@ -526,11 +653,7 @@ object GeminiBookSuggest {
                 obj, keys, prefer
             )
             val terms = stringValues(
-                listOf(
-                    "terms", "term", "keywords",
-                    "keyword", "searchTerms",
-                    "search_terms"
-                )
+                GEMINI_TERM_KEYS
             ) { hasRealGeminiText(it) }
                 .let { values ->
                 values.mapNotNull {
@@ -542,10 +665,7 @@ object GeminiBookSuggest {
                 }
             }
             val ids = stringValues(
-                listOf(
-                    "ids", "id", "itemIds",
-                    "item_ids", "itemId"
-                )
+                GEMINI_ID_KEYS
             ) { it in knownIds }.mapNotNull {
                 com.example.announcements
                     .stripUrlFormatControls(

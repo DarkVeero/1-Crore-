@@ -173,7 +173,13 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
     // Round 57: the kebab twin ai-enabled too,
     // like every other key (parseQaConfigData).
     for (key in listOf(
-        "aiEnabled", "ai_enabled", "ai-enabled"
+        "aiEnabled", "ai_enabled", "ai-enabled",
+        // Round 58 Area C (F11):
+        // enableAi / ai / geminiEnabled
+        // name the same switch (first
+        // present wins, malformed still
+        // fails closed).
+        "enableAi", "ai", "geminiEnabled"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             return data[key] as? Boolean ?: false
@@ -279,8 +285,24 @@ internal fun canonicalLanguageCode(raw: String): String? {
             // Round 57 Area C (F6):
             // language of teaching drops
             // like language of instruction.
+            // Round 58 Area C (F11):
+            // language of education /
+            // language of study likewise.
             (tokens[2] == "instruction" ||
-                tokens[2] == "teaching") ->
+                tokens[2] == "teaching" ||
+                tokens[2] == "education" ||
+                tokens[2] == "study") ->
+            tokens.drop(3)
+        // Round 58 Area C (F11): medium of
+        // teaching drops like medium of
+        // instruction above.
+        (tokens.size == 4 ||
+            (tokens.size == 5 &&
+                tokens[3] == "roman" &&
+                tokens[4] == "urdu")) &&
+            tokens[0] == "medium" &&
+            tokens[1] == "of" &&
+            tokens[2] == "teaching" ->
             tokens.drop(3)
         (tokens.size == 3 ||
             (tokens.size == 4 &&
@@ -328,6 +350,18 @@ internal fun canonicalLanguageCode(raw: String): String? {
                 // zariya taaleem spelling.
                 (tokens[0] == "educational" &&
                     tokens[1] == "medium") ||
+                // Round 58 Area C (F11):
+                // educational language /
+                // study language, and
+                // zarie-taleem, name the
+                // language the same way.
+                (tokens[0] == "educational" &&
+                    tokens[1] == "language") ||
+                (tokens[0] == "study" &&
+                    tokens[1] == "language") ||
+                (tokens[0] == "zarie" &&
+                    (tokens[1] == "taleem" ||
+                        tokens[1] == "taaleem")) ||
                 (tokens[0] == "zariya" &&
                     (tokens[1] == "taleem" ||
                         tokens[1] == "taaleem"))) ->
@@ -340,7 +374,11 @@ internal fun canonicalLanguageCode(raw: String): String? {
             (tokens.size == 5 &&
                 tokens[3] == "roman" &&
                 tokens[4] == "urdu")) &&
-            tokens[0] == "zariya" &&
+            (tokens[0] == "zariya" ||
+                // Round 58 Area C (F11):
+                // wasila-e-taleem likewise.
+                tokens[0] == "wasila" ||
+                tokens[0] == "waseela") &&
             tokens[1] == "e" &&
             // Round 57 Area C (F6):
             // zariya-e-taaleem spelling.
@@ -393,7 +431,21 @@ internal fun canonicalLanguageCode(raw: String): String? {
                 (tokens[0] ==
                     "\u0644\u063a\u06c1" &&
                     tokens[1] ==
-                    "\u0627\u0644\u062f\u0631\u0627\u0633\u06c1")) ->
+                    "\u0627\u0644\u062f\u0631\u0627\u0633\u06c1") ||
+                // Round 58 Area C (F11):
+                // وسيلة التدريس (folded
+                // وسیلہ التدریس) and
+                // لغة المدرسة (folded
+                // لغہ المدرسہ) name the
+                // language the same way.
+                (tokens[0] ==
+                    "\u0648\u0633\u06cc\u0644\u06c1" &&
+                    tokens[1] ==
+                    "\u0627\u0644\u062a\u062f\u0631\u06cc\u0633") ||
+                (tokens[0] ==
+                    "\u0644\u063a\u06c1" &&
+                    tokens[1] ==
+                    "\u0627\u0644\u0645\u062f\u0631\u0633\u06c1")) ->
             tokens.drop(2)
         // Round 51 Area C (F3): zuban-e-urdu
         // — the izafat e drops with zuban
@@ -454,6 +506,8 @@ internal fun canonicalLanguageCode(raw: String): String? {
         "ur", "urd", "urdu", "romanurdu",
         // Round 57 Area C (F6): urdhu.
         "urdhu",
+        // Round 58 Area C (F11): urdoo.
+        "urdoo",
         "\u0627\u0631\u062f\u0648",
         // Round 51 Area C (F3): Arabic names
         // — اللغة الأردية (folded الاردیہ),
@@ -471,6 +525,9 @@ internal fun canonicalLanguageCode(raw: String): String? {
         "en", "eng", "english",
         // Round 57 Area C (F6): inglish.
         "inglish",
+        // Round 58 Area C (F11):
+        // angraizi / angrezee / inglis.
+        "angraizi", "angrezee", "inglis",
         // Round 49 Area C: angrezi spelling.
         "angrezi", "angreezi",
         "\u0627\u0646\u06af\u0631\u06cc\u0632\u06cc",
@@ -488,6 +545,9 @@ internal fun canonicalLanguageCode(raw: String): String? {
         // Round 57 Area C (F6): arbi /
         // arabiya.
         "arbi", "arabiya",
+        // Round 58 Area C (F11):
+        // arabi / arbiya.
+        "arabi", "arbiya",
         "\u0639\u0631\u0628\u06cc",
         // Round 49 Area C: العربية (folded
         // العربیہ), with or without a region
@@ -554,7 +614,14 @@ internal fun parseConfigLanguages(
         "supportedLanguages",
         "supported_languages",
         "supported-languages",
-        "language"
+        "language",
+        // Round 58 Area C (F11): langs /
+        // locales / supportedLocales /
+        // availableLanguages read too
+        // (first present wins).
+        "langs", "locales",
+        "supportedLocales",
+        "availableLanguages"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             raw = data[key]
@@ -588,9 +655,12 @@ internal fun parseConfigLanguages(
             // Hyphen stays OUT ("roman-urdu" is
             // one language), list entries and
             // "English (US)" read as before.
+            // Round 58 Area C (F11): & and .
+            // separate too (ur&en / ur.en,
+            // beside ur+en / ur:en above).
             raw.split(
                 Regex(
-                    "[,;|/\\s\\u060C\\u061B:+_" +
+                    "[,;|/\\s\\u060C\\u061B:+_&." +
                         "\\u00A0\\u202F\\u3000" +
                         "\\uFF0C\\uFF1B\\u3001]+"
                 )

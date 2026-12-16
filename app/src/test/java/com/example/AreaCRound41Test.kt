@@ -522,21 +522,22 @@ class AreaCRound41Test {
         assertEquals("Join", bogusOnly?.buttonText)
     }
 
-    // NEW8: Arabic-comma unsafe key meets its
-    // ASCII-comma twin.
+    // NEW8: Arabic comma combined. Round 58
+    // Area C (F13): ، is a safe list
+    // separator — its dedup twin is the slash
+    // list, never the unsafe ASCII comma.
     @Test
     fun arabicCommaUnsafeKeyMeetsAsciiTwin() {
         val books = BookRepository(context, db)
-        assertEquals(
-            "3,4", unsafeCombinedBookVolumeKey("جلد-3،4")
-        )
-        assertEquals(
-            unsafeCombinedBookVolumeKey("جلد 3,4"),
+        assertNull(
             unsafeCombinedBookVolumeKey("جلد-3،4")
         )
         assertEquals(
+            "3,4", unsafeCombinedBookVolumeKey("جلد 3,4")
+        )
+        assertEquals(
             books.bookDedupKey(
-                BookEntry(title = "وفاء الوفا جلد 3,4")
+                BookEntry(title = "وفاء الوفا جلد 3/4")
             ),
             books.bookDedupKey(
                 BookEntry(title = "وفاء الوفا جلد-3،4")

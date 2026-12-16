@@ -313,9 +313,18 @@ internal val BOOK_TYPE_SYNONYMS: List<BookTypeSynonym> =
             allowPlural = true
         ),
         BookTypeSynonym("sharh", "شرحیں"),
+        // Round 58 Area C (F10): sharhein
+        // names the sharh type.
+        BookTypeSynonym(
+            "sharh", "sharhein",
+            allowPlural = true
+        ),
         BookTypeSynonym("notes", "نوٹس"),
         BookTypeSynonym("notes", "نوتس"),
         BookTypeSynonym("notes", "نوٹ"),
+        // Round 58 Area C (F10): نوٹوں
+        // (oblique plural) is notes.
+        BookTypeSynonym("notes", "نوٹوں"),
         BookTypeSynonym("notes", "notes"),
         BookTypeSynonym("notes", "note", allowPlural = true),
         BookTypeSynonym("past_paper", "پیپر"),
@@ -347,6 +356,32 @@ internal val BOOK_TYPE_SYNONYMS: List<BookTypeSynonym> =
             allowPlural = true
         ),
         BookTypeSynonym("past_paper", "پرچوں"),
+        // Round 58 Area C (F10):
+        // سوالنامہ / sawalnama and
+        // question paper / test paper
+        // name the past paper (underscore
+        // twins for the import fold).
+        BookTypeSynonym("past_paper", "سوالنامہ"),
+        BookTypeSynonym(
+            "past_paper", "sawalnama",
+            allowPlural = true
+        ),
+        BookTypeSynonym(
+            "past_paper", "question paper",
+            allowPlural = true
+        ),
+        BookTypeSynonym(
+            "past_paper", "question_paper",
+            allowPlural = true
+        ),
+        BookTypeSynonym(
+            "past_paper", "test paper",
+            allowPlural = true
+        ),
+        BookTypeSynonym(
+            "past_paper", "test_paper",
+            allowPlural = true
+        ),
         BookTypeSynonym(
             "past_paper", "pastpaper",
             // Round 47 Area C: glued plural
@@ -385,7 +420,33 @@ internal val BOOK_TYPE_SYNONYMS: List<BookTypeSynonym> =
         BookTypeSynonym(
             "book", "kitab", allowPlural = true
         ),
-        BookTypeSynonym("book", "کتابیں")
+        BookTypeSynonym("book", "کتابیں"),
+        // Round 58 Area C (F10): kutub /
+        // کتب, kitaabein / kitabon and
+        // ebook / e-book name the book
+        // type (canonical + token; bare
+        // book still asks no hard filter).
+        BookTypeSynonym(
+            "book", "kutub", allowPlural = true
+        ),
+        BookTypeSynonym("book", "کتب"),
+        BookTypeSynonym(
+            "book", "kitaabein",
+            allowPlural = true
+        ),
+        BookTypeSynonym(
+            "book", "kitabon",
+            allowPlural = true
+        ),
+        BookTypeSynonym(
+            "book", "ebook", allowPlural = true
+        ),
+        BookTypeSynonym(
+            "book", "e-book", allowPlural = true
+        ),
+        BookTypeSynonym(
+            "book", "e_book", allowPlural = true
+        )
     )
 
 // Import lookup over the shared table: the span is
@@ -783,7 +844,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "taalibain", "taalibeen",
             // Round 57 Area C (F5):
             // taalibin / talabah / tulaba.
-            "taalibin", "talabah", "tulaba"
+            "taalibin", "talabah", "tulaba",
+            // Round 58 Area C (F10):
+            // taalibaan / taalibon /
+            // talibon / tulabaa are boys.
+            // Roman khawateen / men / women
+            // stay OUT — owner decision.
+            "taalibaan", "taalibon",
+            "talibon", "tulabaa"
         )
         internal val GIRLS_AUDIENCE_WORDS = listOf(
             "girls", "girl", "female", "لڑکیوں",
@@ -817,7 +885,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // taaliba / talibah. Roman
             // khawateen stays OUT — owner
             // decision pending.
-            "taaliba", "talibah"
+            "taaliba", "talibah",
+            // Round 58 Area C (F10):
+            // taalibat / talibatein are
+            // girls.
+            "taalibat", "talibatein"
         )
 
         // Round 43 Area C: audience words match
@@ -1328,6 +1400,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // سال اول did.
                 "pehla saal", "pehle saal",
                 "saal awwal", "saal awal",
+                // Round 58 Area C (F9):
+                // reversed awwal saal.
+                "awwal saal", "awal saal",
                 // Round 54 Area C (F10):
                 // feminine pehli saal / پہلی سال.
                 "pehli saal", "پہلی سال"),
@@ -1336,18 +1411,29 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "doosra saal", "doosre saal",
                 "saal doum", "saal dom", "saal doam",
                 "dusri saal", "doosri saal",
-                "دوسری سال"),
+                "دوسری سال",
+                // Round 58 Area C (F9):
+                // reversed doum saal.
+                "doum saal", "dom saal"),
             "خاصہ اول" to listOf("خاصہ اول", "khasa awwal", "khasa awal", "درجہ ثالثہ", "ثالثہ", "salisa", "سال سوم", "تیسرے سال", "تیسرا سال", "teesre saal", "teesra saal",
                 "saal soum", "saal soom",
                 "teesri saal", "تیسری سال",
                 // Round 57 Area C (F10): tisra.
-                "tisra saal", "tisre saal"),
+                "tisra saal", "tisre saal",
+                // Round 58 Area C (F9):
+                // tisri saal, reversed
+                // soum saal.
+                "tisri saal", "soum saal",
+                "soom saal"),
             "خاصہ دوم" to listOf("خاصہ دوم", "khasa doum", "khasa dom", "درجہ رابعہ", "سال چہارم", "چوتھے سال", "چوتھا سال",
                 "chautha saal", "chauthe saal",
                 "saal chaharam", "saal chaharum",
                 "chauthi saal", "چوتھی سال",
                 // Round 57 Area C (F10): chotha.
-                "chotha saal", "chothe saal"),
+                "chotha saal", "chothe saal",
+                // Round 58 Area C (F9):
+                // chothi saal.
+                "chothi saal"),
             "عالیہ اول" to listOf("عالیہ اول", "aaliya awwal", "aaliya awal", "درجہ خامسہ", "خامسہ", "khamisa", "سال پنجم", "پانچویں سال", "پانچواں سال",
                 "panchwa saal", "panchwe saal",
                 "panchwan saal", "saal panjam",
@@ -1359,12 +1445,19 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // Round 57 Area C (F10):
                 // paanchwe / paanchwan.
                 "paanchwe saal",
-                "paanchwan saal"),
+                "paanchwan saal",
+                // Round 58 Area C (F9):
+                // panchwaan saal.
+                "panchwaan saal"),
             "عالیہ دوم" to listOf("عالیہ دوم", "aaliya doum", "aaliya dom", "درجہ سادسہ", "سادسہ", "sadisa", "سال ششم", "چھٹے سال", "چھٹا سال",
                 "chhata saal", "chhate saal",
                 "chhatay saal", "saal shasham",
                 "saal shashum", "chhati saal",
-                "chhathi saal", "چھٹی سال"),
+                "chhathi saal", "چھٹی سال",
+                // Round 58 Area C (F9):
+                // chhathwa / chhathwaan saal.
+                "chhathwa saal",
+                "chhathwaan saal"),
             "عالمیہ اول" to listOf("عالمیہ اول", "aalmiya awwal", "aalmiya awal", "درجہ سابعہ", "سابعہ", "sabia", "سال ہفتم", "ساتویں سال", "ساتواں سال",
                 "satwa saal", "satwe saal",
                 "saatwa saal", "saal haftum",
@@ -1372,13 +1465,19 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // Round 57 Area C (F10):
                 // saatwaan.
                 "saatwaan saal",
-                "satwaan saal"),
+                "satwaan saal",
+                // Round 58 Area C (F9):
+                // saatwe saal.
+                "saatwe saal"),
             "عالمیہ دوم" to listOf("عالمیہ دوم", "aalmiya doum", "aalmiya dom", "درجہ ثامنہ", "سال ہشتم", "آٹھویں سال", "آٹھواں سال",
                 "aathwa saal", "aathwe saal",
                 "saal hashtum", "aathvi saal",
                 // Round 57 Area C (F10):
                 // aathwaan.
-                "aathwaan saal"),
+                "aathwaan saal",
+                // Round 58 Area C (F9):
+                // aathway saal.
+                "aathway saal"),
             "تخصص فی الفقہ" to listOf("تخصص فی الفقہ", "تخصص فی الفقه", "تخصص", "takhassus", "takhasus", "specialization", "specialisation")
         )
         private val DARJA_CONTEXT_TRIGGERS: List<Pair<String, List<String>>> = listOf(
@@ -1403,13 +1502,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // year num 3 (num beside number/
         // no, = and . beside : # -) name
         // the year like year:3.
+        // Round 58 Area C (F9): | / _ + ~
+        // separate like : # = . -
+        // (year|3, year/3, year_3, year+3,
+        // year~3, darja/saal twins).
         private val YEAR_NUM_REGEX = Regex(
             "\\byear(?:\\s+(?:number|num|no)\\.?)?" +
-                "[\\s:#=\\.-]*([1-8])\\b"
+                "[\\s:#=\\.\\|/_+~-]*([1-8])\\b"
         )
         private val DARJA_NUM_REGEX = Regex(
             "\\bdarja(?:\\s+(?:number|num|no)\\.?)?" +
-                "[\\s:#=\\.-]*([1-8])\\b"
+                "[\\s:#=\\.\\|/_+~-]*([1-8])\\b"
         )
         // Round 54 Area C (F10): numeric saal
         // forms — "saal 3" / "saal-3" / "3rd
@@ -1423,7 +1526,8 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // Round 56 Area C (F10):
                 // "saal #3". Round 57:
                 // saal=3 / saal.3 / saal num 3.
-                "[\\s:#=\\.-]*([1-8])\\b"
+                // Round 58 (F9): | / _ + ~ too.
+                "[\\s:#=\\.\\|/_+~-]*([1-8])\\b"
         )
         private val ORDINAL_SAAL_REGEX = Regex(
             "\\b([1-8])(?:st|nd|rd|th)[\\s-]*saal\\b"
@@ -1435,7 +1539,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // Round 57 Area C (F10):
                 // سال #۳ / سال =۳ beside
                 // سال نمبر ۳ / سال:۳.
-                "(?:\\s+نمبر)?[\\s:#=-]*([1-8])" +
+                // Round 58 (F9): سال۔۳ /
+                // سال/۳ and kin.
+                "(?:\\s+نمبر)?[\\s:#=\\.۔\\|/_+~-]*([1-8])" +
                 "(?![0-9])"
         )
         // Round 57 Area C (F10): درجہ ۳ /
@@ -1444,8 +1550,42 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // first, so درجہ 3 reads too).
         private val URDU_DARJA_NUM_REGEX = Regex(
             "(?<![\\p{L}\\p{N}])درجہ" +
-                "(?:\\s+نمبر)?[\\s:#=-]*([1-8])" +
+                // Round 58 Area C (F9):
+                // درجہ۔۳ / درجہ/۳ name the
+                // darja like درجہ ۳.
+                "(?:\\s+نمبر)?[\\s:#=\\.۔\\|/_+~-]*([1-8])" +
                 "(?![0-9])"
+        )
+        // Round 58 Area C (F9): spelled
+        // numbers name the year too —
+        // year three / darja three /
+        // saal teen (English one-eight
+        // and Roman ek/do/teen/char/
+        // paanch/chhe/saat/aath).
+        private val SPELLED_YEAR_REGEX = Regex(
+            "\\b(?:year|darja|saal)\\s+" +
+                "(one|two|three|four|five|six|" +
+                "seven|eight|ek|do|teen|char|" +
+                "chaar|panch|paanch|chhe|chhay|" +
+                "saat|aath)\\b"
+        )
+        private val SPELLED_TO_ORDINAL = mapOf(
+            "one" to "first", "ek" to "first",
+            "two" to "second", "do" to "second",
+            "three" to "third",
+            "teen" to "third",
+            "four" to "fourth",
+            "char" to "fourth",
+            "chaar" to "fourth",
+            "five" to "fifth",
+            "panch" to "fifth",
+            "paanch" to "fifth",
+            "six" to "sixth", "chhe" to "sixth",
+            "chhay" to "sixth",
+            "seven" to "seventh",
+            "saat" to "seventh",
+            "eight" to "eighth",
+            "aath" to "eighth"
         )
         private val ENGLISH_ORDINAL_TO_LABEL = mapOf(
             "first" to "عامہ اول", "second" to "عامہ دوم",
@@ -1601,6 +1741,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "چھٹی", "تیسرا", "چوتھا", "پانچواں",
             "پانچویں", "چھٹا", "ساتواں", "ساتویں",
             "آٹھواں", "آٹھویں",
+            // Round 58 Area C (F9): the new
+            // saal spellings and spelled
+            // year numbers are darja words,
+            // never book tokens.
+            "tisri", "chothi", "panchwaan",
+            "chhathwa", "chhathwaan",
+            "saatwe", "aathway", "three",
+            "teen",
             // Round 40 Area C (NEW1): shipped Roman
             // synonym spellings are darja words too.
             "aamma", "doam",
@@ -2099,6 +2247,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     }
                 ]
             }
+        }
+        // Round 58 Area C (F9): spelled
+        // year numbers (year three /
+        // saal teen).
+        SPELLED_YEAR_REGEX.find(normalized)?.let {
+            return ENGLISH_ORDINAL_TO_LABEL[
+                SPELLED_TO_ORDINAL[it.groupValues[1]]
+            ]
         }
         for ((label, triggers) in DARJA_ALWAYS_TRIGGERS) {
             if (triggers.any { containsWordTrigger(normalized, it) }) return label
@@ -3493,6 +3649,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     "se-le-kr|se-lay-kar|" +
                     "lay-kar|lay-ke|le-kr|" +
                     "laykar|layke|" +
+                    // Round 58 Area C (F13):
+                    // leker / leyke / leykar /
+                    // se-leker / se-layker /
+                    // se leker / lay-kr /
+                    // le-ker / se-ley-ke strip
+                    // whole like the parse.
+                    "se-leker|se-layker|" +
+                    "se\\s+leker|se-ley-ke|" +
+                    "lay-kr|le-ker|" +
+                    "leker|leyke|leykar|" +
                     "ta|to|se|till|until|through|thru|" +
                     "tak|up\\s+to|upto)"
             val ordinalSep =

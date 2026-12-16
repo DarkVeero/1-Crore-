@@ -166,6 +166,14 @@ import com.example.ui.theme.PureBlack
 // ⦘⸣⸩ and ⟦⟧⟨⟩⦃⦄⁅⁆ stop the match
 // like their openers ⦗⸢⸨ already did
 // (the validator rejects them too).
+// Round 58 Area C (F2/F12): every
+// remaining hawala bracket — ⟪⟫,
+// ⦅⦆, ⦉-⦚, ⌈⌉⌊⌋, ⸂-⸅, ⸉⸊,
+// ⸌⸍, ⸜⸝, ⸠⸡, ﴾﴿, ⸤-⸧,
+// ⧘⧙, ⧼⧽, ⟅⟆, ᚛᚜ — stops the
+// match too, so a bracketed hawala
+// after a URL never rides into the
+// destination (validator parity).
 // Round 54 Area C (F9): Cc controls
 // (BEL/BS/DEL/C1 — \s covers only
 // tab/LF/VT/FF/CR) and private-use Co
@@ -175,7 +183,7 @@ import com.example.ui.theme.PureBlack
 // prefix, and a Co percent-encoded into
 // a destination the display never showed.
 private val URL_REGEX = Regex(
-    """https://[^\s<>"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\u3001\u3002\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3008-\u3011\u3014-\u301B\u301C\uFE50-\uFE6B\u00B7\u2024\u2025\u2039\u203A\u201A\u201E\u2020\u2021\u2044\u180E\u202A-\u202E\u2066-\u2069\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\uFFF0-\uFFFC\u0600-\u0605\u0610-\u0615\u06DD\u070F\u0890\u0891\u08E2\u180B-\u180D\u180F\u17B4\u17B5\u2065\x{110BD}\x{110CD}\x{13430}-\x{1343F}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E0FFF}\x{E0100}-\x{E01EF}\u2768-\u2775\u2987\u2E22\u2E28\u2988\u2E23\u2E29\u27E6\u27E7\u27E8\u27E9\u2983\u2984\u2045\u2046\p{Cn}\p{Cs}\p{Cc}\p{Co}]+""",
+    """https://[^\s<>"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\u3001\u3002\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3008-\u3011\u3014-\u301B\u301C\uFE50-\uFE6B\u00B7\u2024\u2025\u2039\u203A\u201A\u201E\u2020\u2021\u2044\u180E\u202A-\u202E\u2066-\u2069\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\uFFF0-\uFFFC\u0600-\u0605\u0610-\u0615\u06DD\u070F\u0890\u0891\u08E2\u180B-\u180D\u180F\u17B4\u17B5\u2065\x{110BD}\x{110CD}\x{13430}-\x{1343F}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E0FFF}\x{E0100}-\x{E01EF}\u2768-\u2775\u2987\u2E22\u2E28\u2988\u2E23\u2E29\u27E6\u27E7\u27E8\u27E9\u2983\u2984\u2045\u2046\u27EA\u27EB\u2985\u2986\u2989-\u299A\u2308-\u230B\u2E02-\u2E05\u2E09\u2E0A\u2E0C\u2E0D\u2E1C\u2E1D\u2E20\u2E21\uFD3E\uFD3F\u2E24-\u2E27\u29D8\u29D9\u29FC\u29FD\u27C5\u27C6\u169B\u169C\p{Cn}\p{Cs}\p{Cc}\p{Co}]+""",
     RegexOption.IGNORE_CASE
 )
 

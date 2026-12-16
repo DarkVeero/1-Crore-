@@ -1657,6 +1657,19 @@ object LocalDataSync {
                 "حوالہ"
             } else {
                 listOf(
+                    // Round 58 Area C (F12):
+                    // references / sources /
+                    // citations / footnote(s) /
+                    // endnote(s), bare مراجع,
+                    // حوالات and حاشیہ/حواشی
+                    // strip like the rest —
+                    // plurals before their
+                    // singular prefixes.
+                    "references", "sources",
+                    "citations", "footnotes",
+                    "footnote", "endnotes",
+                    "endnote", "مراجع",
+                    "حوالات", "حواشی", "حاشیہ",
                     // Round 57 Area C (F7):
                     // ماخذات before its prefix
                     // ماخذ below.
@@ -1725,13 +1738,21 @@ object LocalDataSync {
                     // رقم/نمبر too.
                     "ماخذ", "مصدر", "المراجع",
                     "مصادر", "ماخذات", "حوالے",
-                    "کتابیات" -> listOf(
+                    "کتابیات",
+                    // Round 58 Area C (F12).
+                    "مراجع", "حوالات", "حواشی",
+                    "حاشیہ" -> listOf(
                         listOf("رقم"),
                         listOf("نمبر")
                     )
                     "reference", "ref", "hawala",
                     "source", "citation",
-                    "bibliography" ->
+                    "bibliography",
+                    // Round 58 Area C (F12).
+                    "references", "sources",
+                    "citations", "footnotes",
+                    "footnote", "endnotes",
+                    "endnote" ->
                         listOf(
                             listOf("number"),
                             listOf("no")
@@ -1752,7 +1773,12 @@ object LocalDataSync {
                     labelWord in setOf(
                         "reference", "ref",
                         "source", "hawala",
-                        "citation", "bibliography"
+                        "citation", "bibliography",
+                        // Round 58 Area C (F12).
+                        "references", "sources",
+                        "citations", "footnotes",
+                        "footnote", "endnotes",
+                        "endnote"
                     )
                 ) {
                     at = skipMarks(at + 1)
@@ -2210,7 +2236,10 @@ object LocalDataSync {
                             cp == 0xFF0B ||
                                 cp == 0xFE62 ||
                                 cp == 0x207A ||
-                                cp == 0x208A ->
+                                cp == 0x208A ||
+                                // Round 58 Area C
+                                // (F5): ➕ plus.
+                                cp == 0x2795 ->
                                 append('+')
                             cp == 0xFF0D ||
                                 cp == 0x2212 ||
@@ -2229,7 +2258,11 @@ object LocalDataSync {
                                 cp == 0x2E3B ||
                                 cp == 0x2E40 ||
                                 cp == 0x2796 ||
-                                cp == 0x00AD ->
+                                cp == 0x00AD ||
+                                // Round 58 (F5):
+                                // ⸗ / ⸚ minus.
+                                cp == 0x2E17 ||
+                                cp == 0x2E1A ->
                                 append('-')
                             cp == 0xFF0E ||
                                 cp == 0x066B ||
@@ -2248,12 +2281,26 @@ object LocalDataSync {
                                 cp == 0x2022 ||
                                 cp == 0x0387 ||
                                 cp == 0x2E30 ||
-                                cp == 0x2E32 ->
+                                cp == 0x2E32 ||
+                                // Round 58 (F5):
+                                // ∘ / ᛫ / ‣ / ⸮.
+                                cp == 0x2218 ||
+                                cp == 0x16EB ||
+                                cp == 0x2023 ||
+                                cp == 0x2E2E ->
                                 append('.')
                             cp == 0xFF45 ->
                                 append('e')
                             cp == 0xFF25 ->
                                 append('E')
+                            // Round 58 Area C
+                            // (F5): exponent twins
+                            // ₑ / ᵉ / ℯ / ⅇ.
+                            cp == 0x2091 ||
+                                cp == 0x1D49 ||
+                                cp == 0x212F ||
+                                cp == 0x2147 ->
+                                append('e')
                             cp > 0xFFFF ->
                                 appendCodePoint(cp)
                             else ->
@@ -2276,14 +2323,59 @@ object LocalDataSync {
         }
     }
 
+    // Round 58 Area C (F6): manifest key
+    // aliases, FIRST-PRESENT-WINS — a
+    // present canonical (even malformed)
+    // never falls through to an alias
+    // behind it, and an alias-only
+    // manifest reads like the canonical
+    // form. dataVersion/fileVersion/ver,
+    // size/sizeBytes/byteCount,
+    // sha/hash/checksum, counts/
+    // entryCounts, qaCount/notesCount/
+    // booksCount/duroodCount and
+    // link/downloadUrl/href name the same
+    // fields.
+    private fun manifestIntAlias(
+        obj: JSONObject,
+        keys: List<String>,
+        default: Int
+    ): Int? {
+        for (key in keys) {
+            if (obj.has(key)) {
+                return exactManifestInt(
+                    obj, key, default
+                )
+            }
+        }
+        return default
+    }
+
+    private fun manifestStringAlias(
+        obj: JSONObject,
+        keys: List<String>
+    ): String {
+        for (key in keys) {
+            if (obj.has(key)) {
+                return obj.strOr(key, "")
+            }
+        }
+        return ""
+    }
+
     internal fun parseManifest(
         text: String,
         requireHttpsUrls: Boolean = false
     ): Manifest? {
         if (!jsonDepthAcceptable(text)) return null
         val root = JSONObject(text)
-        val version = exactManifestInt(
-            root, "version", 0
+        val version = manifestIntAlias(
+            root,
+            listOf(
+                "version", "dataVersion",
+                "fileVersion", "ver"
+            ),
+            0
         ) ?: return null
         if (version <= 0) return null
         val files = root.optJSONObject("files") ?: return null
@@ -2297,7 +2389,13 @@ object LocalDataSync {
                 return null
             }
             val obj = files.optJSONObject(key) ?: return null
-            val url = obj.strOr("url", "").trim()
+            val url = manifestStringAlias(
+                obj,
+                listOf(
+                    "url", "link", "downloadUrl",
+                    "href"
+                )
+            ).trim()
             // The bundled manifest has no URL (the file is an asset);
             // the remote manifest must have one. The durood file is
             // download-only (never bundled), so it needs one too.
@@ -2319,14 +2417,37 @@ object LocalDataSync {
             if ((requireHttpsUrls || key == KEY_BOOKS || key == KEY_DUROOD) &&
                 !isValidHttpUrlWithHost(url)
             ) return reject()
-            val entries = obj.optJSONObject("entries")
+            val entries = listOf(
+                "entries", "counts",
+                "entryCounts"
+            ).firstNotNullOfOrNull { alias ->
+                if (obj.has(alias)) {
+                    // First present wins, even
+                    // when it is no object.
+                    obj.optJSONObject(alias)
+                        ?: JSONObject()
+                } else {
+                    null
+                }
+            }
             // Round 1 Area C: a manifest entry with no/oversized byte
             // count or a malformed hash is not downloadable — reject
             // the entry instead of trusting it as a size bound.
-            val declaredBytes = exactManifestInt(
-                obj, "bytes", 0
+            val declaredBytes = manifestIntAlias(
+                obj,
+                listOf(
+                    "bytes", "size", "sizeBytes",
+                    "byteCount"
+                ),
+                0
             ) ?: return reject()
-            val declaredSha = obj.strOr("sha256", "")
+            val declaredSha = manifestStringAlias(
+                obj,
+                listOf(
+                    "sha256", "sha", "hash",
+                    "checksum"
+                )
+            )
             if (declaredBytes !in 1..MAX_DATA_FILE_BYTES) return reject()
             if (!declaredSha.matches(Regex("[0-9a-fA-F]{64}"))) return reject()
             // Round 3 Area C: per-file version must be positive
@@ -2334,23 +2455,66 @@ object LocalDataSync {
             // "version 0" and then never updated), and entry
             // counts must not be negative (a negative count
             // skipped every count check).
-            val fileVersion = exactManifestInt(
-                obj, "version", version
+            val fileVersion = manifestIntAlias(
+                obj,
+                listOf(
+                    "version", "dataVersion",
+                    "fileVersion", "ver"
+                ),
+                version
             ) ?: return reject()
             if (fileVersion <= 0) return reject()
+            // Count aliases read inside the
+            // entries object first, then at
+            // file level (qaCount beside
+            // entries.qa), first present
+            // wins at each level.
+            fun countOf(
+                name: String,
+                alias: String
+            ): Int {
+                val inEntries = entries?.let {
+                    if (it.has(name) ||
+                        it.has(alias)
+                    ) {
+                        manifestIntAlias(
+                            it,
+                            listOf(name, alias), 0
+                        )
+                    } else {
+                        null
+                    }
+                }
+                if (inEntries != null) {
+                    return inEntries
+                }
+                if (entries != null &&
+                    (entries.has(name) ||
+                        entries.has(alias))
+                ) {
+                    return -1
+                }
+                if (obj.has(alias)) {
+                    return manifestIntAlias(
+                        obj, listOf(alias), 0
+                    ) ?: -1
+                }
+                return if (entries == null) {
+                    0
+                } else {
+                    // Present entries with no
+                    // count for this kind reads
+                    // 0, as before; the required-
+                    // count gate below rejects a
+                    // zero where it matters.
+                    0
+                }
+            }
             val counts = listOf(
-                entries?.let {
-                    exactManifestInt(it, "qa", 0)
-                } ?: if (entries == null) 0 else -1,
-                entries?.let {
-                    exactManifestInt(it, "notes", 0)
-                } ?: if (entries == null) 0 else -1,
-                entries?.let {
-                    exactManifestInt(it, "books", 0)
-                } ?: if (entries == null) 0 else -1,
-                entries?.let {
-                    exactManifestInt(it, "durood", 0)
-                } ?: if (entries == null) 0 else -1
+                countOf("qa", "qaCount"),
+                countOf("notes", "notesCount"),
+                countOf("books", "booksCount"),
+                countOf("durood", "duroodCount")
             )
             // A fractional count reads as the -1
             // sentinel and rejects here, like a
@@ -2369,7 +2533,7 @@ object LocalDataSync {
             }
             return ManifestFile(
                 url = url,
-                sha256 = obj.strOr("sha256", ""),
+                sha256 = declaredSha,
                 bytes = declaredBytes,
                 // Per-file version when the manifest carries one,
                 // otherwise the manifest's own version.
@@ -3233,7 +3397,10 @@ object LocalDataSync {
                     "nanos",
                     // Round 57 Area C (F4):
                     // {sec, nsec} nested form.
-                    "nsec"
+                    "nsec",
+                    // Round 58 Area C (F7):
+                    // nano / nanosecond twins.
+                    "nano", "nanosecond"
                 ).firstNotNullOfOrNull { key ->
                     wrappedNumeric(raw.opt(key))
                         ?.takeIf {
@@ -3243,7 +3410,14 @@ object LocalDataSync {
                 for (key in listOf(
                     "seconds", "_seconds",
                     // Round 57 Area C (F4).
-                    "sec"
+                    "sec",
+                    // Round 58 Area C (F7):
+                    // epochSeconds / unix /
+                    // epoch / timestampSeconds
+                    // are seconds by name.
+                    "epochSeconds",
+                    "epoch_seconds", "unix",
+                    "epoch", "timestampSeconds"
                 )) {
                     val parsed = secondsMillis(
                         wrappedNumeric(raw.opt(key)),
@@ -3261,7 +3435,13 @@ object LocalDataSync {
                         "millis", "epochMillis",
                         "epoch_millis",
                         "createdMillis",
-                        "createdAtMillis"
+                        "createdAtMillis",
+                        // Round 58 Area C (F7):
+                        // milliseconds / ms /
+                        // epochMs / timeMillis
+                        // are millis by name.
+                        "milliseconds", "ms",
+                        "epochMs", "timeMillis"
                     )) {
                         if (raw.has(key) &&
                             !raw.isNull(key)
@@ -3389,7 +3569,34 @@ object LocalDataSync {
             // snake_case top-level alias.
             "created_at" to false,
             "creationTime" to false,
-            "\$date" to false
+            "\$date" to false,
+            // Round 58 Area C (F7): kebab
+            // created-at (magnitude) beside
+            // epoch-millis / created-at-
+            // millis (millis by name), and
+            // publishedAt / uploadedAt /
+            // importedAt / createdOn /
+            // dateAdded / timestamp / date /
+            // time judge by magnitude like
+            // createdAt. First VALID alias
+            // still wins, so a generic date
+            // never shadows a real stamp
+            // above it.
+            "created-at" to false,
+            "epoch-millis" to true,
+            "created-at-millis" to true,
+            "publishedAt" to false,
+            "published_at" to false,
+            "uploadedAt" to false,
+            "uploaded_at" to false,
+            "importedAt" to false,
+            "imported_at" to false,
+            "createdOn" to false,
+            "dateAdded" to false,
+            "date_added" to false,
+            "timestamp" to false,
+            "date" to false,
+            "time" to false
         )) {
             if (obj.has(key) && !obj.isNull(key)) {
                 val parsed = valueMillis(
@@ -3420,10 +3627,20 @@ object LocalDataSync {
                     raw.trim().lowercase(Locale.ROOT)
                 ) {
                     "true", "1", "yes", "on",
-                    "active", "enabled" -> true
+                    "active", "enabled",
+                    // Round 58 Area C (F7):
+                    // y / t / enable / show /
+                    // visible read true.
+                    "y", "t", "enable", "show",
+                    "visible" -> true
                     "false", "0", "no", "off",
                     "inactive", "disabled",
-                    "paused" -> false
+                    "paused",
+                    // Round 58 Area C (F7):
+                    // n / f / disable / hide /
+                    // hidden read false.
+                    "n", "f", "disable", "hide",
+                    "hidden" -> false
                     else -> false
                 }
                 else -> false
@@ -3433,6 +3650,39 @@ object LocalDataSync {
             flagValue("isDeleted") == true ||
             flagValue("is_deleted") == true
         ) return false
+        // Round 58 Area C (F7): inverse
+        // keys — disabled / hidden true
+        // imports inactive (a hidden row
+        // imported active before). A
+        // malformed inverse value fails
+        // closed too: flagValue reads an
+        // unrecognised string as false,
+        // which inverted would read
+        // active, so presence with no
+        // recognised false form is judged
+        // here directly.
+        for (key in listOf("disabled", "hidden")) {
+            if (!obj.has(key) || obj.isNull(key)) {
+                continue
+            }
+            val raw = obj.opt(key)
+            val recognisedFalse = when (raw) {
+                is Boolean -> !raw
+                is Number -> raw.toDouble() == 0.0
+                // Only an explicit negation
+                // clears an inverse key —
+                // hidden:"hide" / disabled:
+                // "disable" still inactivate.
+                is String -> raw.trim()
+                    .lowercase(Locale.ROOT) in
+                    setOf(
+                        "false", "0", "no", "off",
+                        "n", "f"
+                    )
+                else -> false
+            }
+            if (!recognisedFalse) return false
+        }
         for (key in listOf("status", "state")) {
             val raw = obj.opt(key) as? String
                 ?: continue
@@ -3440,16 +3690,33 @@ object LocalDataSync {
             when (raw.trim().lowercase(Locale.ROOT)
                 .replace('-', '_').replace(' ', '_')) {
                 "active", "live", "published",
-                "enabled" -> Unit
+                "enabled",
+                // Round 58 Area C (F7):
+                // visible / approved are live.
+                "visible", "approved" -> Unit
                 "paused", "deleted", "retracted",
                 "removed", "draft", "archived",
-                "inactive", "disabled" -> return false
+                "inactive", "disabled",
+                // Round 58 Area C (F7):
+                // hidden / suspended /
+                // expired / revoked / void /
+                // frozen / on_hold import
+                // inactive, never active.
+                "hidden", "suspended",
+                "expired", "revoked", "void",
+                "frozen", "on_hold" ->
+                    return false
                 "" -> Unit
                 else -> return false
             }
         }
         for (key in listOf(
-            "active", "isActive", "is_active", "enabled"
+            "active", "isActive", "is_active", "enabled",
+            // Round 58 Area C (F7):
+            // isEnabled / visible /
+            // isPublished read like active.
+            "isEnabled", "visible",
+            "isPublished"
         )) {
             flagValue(key)?.let { return it }
         }

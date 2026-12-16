@@ -1304,53 +1304,97 @@ internal object OrderedIdListStore {
                                     raw[j] == '[' &&
                                         token in
                                         arrayStampFields -> {
-                                        var k = j + 1
-                                        var arrayDepth = 1
+                                        // Round 58 Area C
+                                        // (F1): the element /
+                                        // separator state
+                                        // machine judges
+                                        // EVERY depth with a
+                                        // bracket-type stack,
+                                        // like org.json — a
+                                        // nested malformed
+                                        // element
+                                        // ([now,[1:2]],
+                                        // [now,["a" "b"]],
+                                        // [now,[,]],
+                                        // [now,{x}],
+                                        // [[now}]) ranked
+                                        // fresh whole while
+                                        // org.json rejects
+                                        // the array. Frame
+                                        // states: '[' 0
+                                        // element-or-close,
+                                        // 1 separator-or-
+                                        // close, 2 element-
+                                        // or-close after a
+                                        // separator (a
+                                        // trailing , or ;
+                                        // stays legal, a
+                                        // leading/double
+                                        // one is malformed);
+                                        // '{' 0 key-or-
+                                        // close, 1 colon,
+                                        // 2 value, 3
+                                        // separator-or-
+                                        // close, 4 key-or-
+                                        // close after a
+                                        // separator. Only
+                                        // direct elements of
+                                        // the outer array
+                                        // carry a stamp.
+                                        var k = j
                                         var arrayBest: Long? =
                                             null
                                         var arrayMalformed =
                                             false
-                                        // Round 57 Area C
-                                        // (F2): element /
-                                        // separator state
-                                        // at depth 1, like
-                                        // org.json — a
-                                        // delimiter (: = \
-                                        // /) between
-                                        // elements, a
-                                        // second element
-                                        // with no , or ;
-                                        // ([now now],
-                                        // [now //;\n now]
-                                        // where the ;
-                                        // hides in a line
-                                        // comment), a
-                                        // leading/double
-                                        // separator (the
-                                        // line/nested-
-                                        // comment forms
-                                        // [//x\n;now],
-                                        // [/* /* */;now]
-                                        // included), or a
-                                        // mismatched }
-                                        // is malformed and
-                                        // ranks 0. A
-                                        // trailing , or ;
-                                        // before ] stays
-                                        // the org.json
-                                        // separator it is.
-                                        var arrayExpectElement =
-                                            true
-                                        while (k < limit &&
-                                            arrayDepth > 0
+                                        val frames =
+                                            mutableListOf<
+                                                Pair<Char, Int>
+                                            >()
+                                        fun setState(
+                                            state: Int
                                         ) {
+                                            val top =
+                                                frames.last()
+                                            frames[
+                                                frames
+                                                    .lastIndex
+                                            ] = top.first to
+                                                state
+                                        }
+                                        fun elementDone() {
+                                            // A value just
+                                            // completed in
+                                            // the top frame.
+                                            val (kind, _) =
+                                                frames.last()
+                                            setState(
+                                                if (kind ==
+                                                    '['
+                                                ) {
+                                                    1
+                                                } else {
+                                                    3
+                                                }
+                                            )
+                                        }
+                                        fun valueStartOk():
+                                            Boolean {
+                                            val (kind, st) =
+                                                frames.last()
+                                            return if (
+                                                kind == '['
+                                            ) {
+                                                st == 0 ||
+                                                    st == 2
+                                            } else {
+                                                st == 2
+                                            }
+                                        }
+                                        while (k < limit) {
+                                            val c = raw[k]
                                             when {
-                                                // Comments
-                                                // carry no
-                                                // stamp.
-                                                raw[k] == '#' ||
-                                                    (raw[k] ==
-                                                        '/' &&
+                                                c == '#' ||
+                                                    (c == '/' &&
                                                         k + 1 <
                                                         limit &&
                                                         (raw[k + 1] ==
@@ -1359,166 +1403,241 @@ internal object OrderedIdListStore {
                                                             '*')) ->
                                                     k =
                                                         skipWsFrom(k)
-                                                arrayDepth ==
-                                                    1 &&
-                                                    raw[k] in
-                                                    ",;:=" +
-                                                    "/\\" -> {
-                                                    if (raw[k] ==
-                                                        ',' ||
-                                                        raw[k] ==
-                                                        ';'
+                                                c <= ' ' -> k++
+                                                c == '[' ||
+                                                    c == '{' -> {
+                                                    if (frames
+                                                            .isNotEmpty() &&
+                                                        !valueStartOk()
                                                     ) {
-                                                        if (arrayExpectElement) {
+                                                        arrayMalformed =
+                                                            true
+                                                    }
+                                                    frames.add(
+                                                        c to 0
+                                                    )
+                                                    k++
+                                                }
+                                                c == ']' ||
+                                                    c == '}' -> {
+                                                    val (kind,
+                                                        st) =
+                                                        frames
+                                                            .last()
+                                                    if ((kind ==
+                                                            '[' &&
+                                                            c !=
+                                                            ']') ||
+                                                        (kind ==
+                                                            '{' &&
+                                                            c !=
+                                                            '}') ||
+                                                        // {x} /
+                                                        // {x:}
+                                                        // close
+                                                        // where
+                                                        // a colon
+                                                        // / value
+                                                        // belongs.
+                                                        (kind ==
+                                                            '{' &&
+                                                            (st ==
+                                                                1 ||
+                                                                st ==
+                                                                2))
+                                                    ) {
+                                                        arrayMalformed =
+                                                            true
+                                                    }
+                                                    frames
+                                                        .removeAt(
+                                                            frames
+                                                                .lastIndex
+                                                        )
+                                                    k++
+                                                    if (frames
+                                                            .isEmpty()
+                                                    ) {
+                                                        break
+                                                    }
+                                                    elementDone()
+                                                }
+                                                c == ',' ||
+                                                    c == ';' -> {
+                                                    val (kind,
+                                                        st) =
+                                                        frames
+                                                            .last()
+                                                    when {
+                                                        kind ==
+                                                            '[' &&
+                                                            st ==
+                                                            1 ->
+                                                            setState(
+                                                                2
+                                                            )
+                                                        kind ==
+                                                            '{' &&
+                                                            st ==
+                                                            3 ->
+                                                            setState(
+                                                                4
+                                                            )
+                                                        else ->
                                                             arrayMalformed =
                                                                 true
-                                                        } else {
-                                                            arrayExpectElement =
-                                                                true
+                                                    }
+                                                    k++
+                                                }
+                                                c == ':' ||
+                                                    c == '=' -> {
+                                                    val (kind,
+                                                        st) =
+                                                        frames
+                                                            .last()
+                                                    if (kind ==
+                                                        '{' &&
+                                                        st == 1
+                                                    ) {
+                                                        var m =
+                                                            skipWsFrom(
+                                                                k + 1
+                                                            )
+                                                        if (c ==
+                                                            '=' &&
+                                                            m <
+                                                            limit &&
+                                                            raw[m] ==
+                                                            '>'
+                                                        ) {
+                                                            m =
+                                                                skipWsFrom(
+                                                                    m + 1
+                                                                )
                                                         }
+                                                        setState(
+                                                            2
+                                                        )
+                                                        k = m
                                                     } else {
                                                         arrayMalformed =
                                                             true
+                                                        k++
                                                     }
-                                                    k++
                                                 }
-                                                raw[k] == '"' ||
-                                                    raw[k] ==
-                                                    '\'' -> {
+                                                c == '"' ||
+                                                    c == '\'' -> {
                                                     val (v, vEnd,
                                                         closed) =
                                                         stringToken(k)
-                                                    if (arrayDepth ==
-                                                        1
-                                                    ) {
-                                                        if (!arrayExpectElement) {
-                                                            arrayMalformed =
-                                                                true
-                                                        }
-                                                        arrayExpectElement =
-                                                            false
-                                                        (v?.let {
-                                                            parseAsciiStamp(
-                                                                it
+                                                    val (kind,
+                                                        st) =
+                                                        frames
+                                                            .last()
+                                                    when {
+                                                        kind ==
+                                                            '{' &&
+                                                            (st ==
+                                                                0 ||
+                                                                st ==
+                                                                4) ->
+                                                            setState(
+                                                                1
                                                             )
-                                                        } ?: if (closed) {
-                                                            parseStampSpan(
-                                                                k + 1,
-                                                                vEnd - 1,
-                                                                true
-                                                            )
-                                                        } else {
-                                                            null
-                                                        })?.let {
-                                                                arrayBest =
-                                                                    maxOf(
-                                                                        arrayBest
-                                                                            ?: Long.MIN_VALUE,
+                                                        valueStartOk() -> {
+                                                            if (frames
+                                                                    .size ==
+                                                                1
+                                                            ) {
+                                                                (v?.let {
+                                                                    parseAsciiStamp(
                                                                         it
                                                                     )
+                                                                } ?: if (closed) {
+                                                                    parseStampSpan(
+                                                                        k + 1,
+                                                                        vEnd - 1,
+                                                                        true
+                                                                    )
+                                                                } else {
+                                                                    null
+                                                                })?.let {
+                                                                    arrayBest =
+                                                                        maxOf(
+                                                                            arrayBest
+                                                                                ?: Long.MIN_VALUE,
+                                                                            it
+                                                                        )
+                                                                }
                                                             }
+                                                            elementDone()
+                                                        }
+                                                        else ->
+                                                            arrayMalformed =
+                                                                true
                                                     }
                                                     k = vEnd
                                                 }
-                                                raw[k] == '[' ||
-                                                    raw[k] ==
-                                                    '{' -> {
-                                                    if (arrayDepth ==
-                                                        1
-                                                    ) {
-                                                        if (!arrayExpectElement) {
-                                                            arrayMalformed =
-                                                                true
-                                                        }
-                                                        arrayExpectElement =
-                                                            false
-                                                    }
-                                                    arrayDepth++
-                                                    k++
-                                                }
-                                                raw[k] == ']' ||
-                                                    raw[k] ==
-                                                    '}' -> {
-                                                    if (arrayDepth ==
-                                                        1 &&
-                                                        raw[k] ==
-                                                        '}'
-                                                    ) {
-                                                        arrayMalformed =
-                                                            true
-                                                    }
-                                                    arrayDepth--
-                                                    k++
-                                                }
-                                                // Round 54
-                                                // Area C
-                                                // (F4): a
-                                                // bare
-                                                // element
-                                                // judges
-                                                // WHOLE —
-                                                // ＋<now>
-                                                // and
-                                                // .<now>
-                                                // ranked
-                                                // fresh
-                                                // here
-                                                // (the
-                                                // sign/dot
-                                                // skipped,
-                                                // digits
-                                                // parsed)
-                                                // while
-                                                // the
-                                                // parser
-                                                // reads
-                                                // 0, and
-                                                // an
-                                                // Nd-led
-                                                // element
-                                                // ranked
-                                                // 0 while
-                                                // the
-                                                // parser
-                                                // reads
-                                                // it
-                                                // fresh.
-                                                // One
-                                                // whole-
-                                                // token
-                                                // judge,
-                                                // both
-                                                // ways.
-                                                arrayDepth ==
-                                                    1 &&
-                                                    !isLiteralDelimiter(
-                                                        raw[k]
-                                                    ) -> {
-                                                    if (!arrayExpectElement) {
-                                                        arrayMalformed =
-                                                            true
-                                                    }
-                                                    arrayExpectElement =
-                                                        false
+                                                !isLiteralDelimiter(
+                                                    c
+                                                ) -> {
                                                     val e =
                                                         numericTokenEnd(k)
-                                                    parseStampSpan(
-                                                        k, e, false,
-                                                        allowBareLiteral = true
-                                                    )?.let {
-                                                        arrayBest =
-                                                            maxOf(
-                                                                arrayBest
-                                                                    ?: Long.MIN_VALUE,
-                                                                it
+                                                    val (kind,
+                                                        st) =
+                                                        frames
+                                                            .last()
+                                                    when {
+                                                        kind ==
+                                                            '{' &&
+                                                            (st ==
+                                                                0 ||
+                                                                st ==
+                                                                4) ->
+                                                            setState(
+                                                                1
                                                             )
+                                                        valueStartOk() -> {
+                                                            if (frames
+                                                                    .size ==
+                                                                1
+                                                            ) {
+                                                                parseStampSpan(
+                                                                    k, e,
+                                                                    false,
+                                                                    allowBareLiteral = true
+                                                                )?.let {
+                                                                    arrayBest =
+                                                                        maxOf(
+                                                                            arrayBest
+                                                                                ?: Long.MIN_VALUE,
+                                                                            it
+                                                                        )
+                                                                }
+                                                            }
+                                                            elementDone()
+                                                        }
+                                                        else ->
+                                                            arrayMalformed =
+                                                                true
                                                     }
                                                     k = e
                                                 }
-                                                else -> k++
+                                                else -> {
+                                                    // A stray
+                                                    // delimiter
+                                                    // (/ \ >
+                                                    // ...) where
+                                                    // a token
+                                                    // belongs.
+                                                    arrayMalformed =
+                                                        true
+                                                    k++
+                                                }
                                             }
                                         }
-                                        if (arrayDepth > 0 &&
+                                        if (frames
+                                                .isNotEmpty() &&
                                             limit >= raw.length
                                         ) {
                                             // Unterminated
@@ -2237,7 +2356,41 @@ internal fun containsUrlBidiControl(url: String): Boolean {
             cp == 0x27E7 || cp == 0x27E8 ||
             cp == 0x27E9 || cp == 0x2983 ||
             cp == 0x2984 || cp == 0x2045 ||
-            cp == 0x2046
+            cp == 0x2046 ||
+            // Round 58 Area C (F2): every
+            // remaining SHARED_BRACKET_PAIRS
+            // bracket rejects the same way —
+            // ⟪⟫ (27EA/B), ⦅⦆ (2985/6),
+            // ⦉-⦖ (2989-2996), ⦙⦚
+            // (2999/A), ⌈⌉⌊⌋ (2308-230B),
+            // ⸂⸃⸄⸅ (2E02-2E05), ⸉⸊
+            // (2E09/A), ⸌⸍ (2E0C/D),
+            // ⸜⸝ (2E1C/D), ⸠⸡ (2E20/1)
+            // and ﴾﴿ (FD3E/F) rode a URL
+            // path and percent-encoded into
+            // the destination while the
+            // hawala table wrapped in them.
+            // Round 58 (F12): the new
+            // hawala brackets ⦗⦘ (2997/8),
+            // ⸤-⸧ (2E24-27), ⧘⧙
+            // (29D8/9), ⧼⧽ (29FC/FD),
+            // ⟅⟆ (27C5/6), ᚛᚜
+            // (169B/C) reject likewise.
+            cp in 0x27EA..0x27EB ||
+            cp in 0x2985..0x2986 ||
+            cp in 0x2989..0x299A ||
+            cp in 0x2308..0x230B ||
+            cp in 0x2E02..0x2E05 ||
+            cp in 0x2E09..0x2E0A ||
+            cp in 0x2E0C..0x2E0D ||
+            cp in 0x2E1C..0x2E1D ||
+            cp in 0x2E20..0x2E21 ||
+            cp in 0xFD3E..0xFD3F ||
+            cp in 0x2E24..0x2E27 ||
+            cp in 0x29D8..0x29D9 ||
+            cp in 0x29FC..0x29FD ||
+            cp in 0x27C5..0x27C6 ||
+            cp in 0x169B..0x169C
         ) {
             return true
         }
@@ -3479,7 +3632,33 @@ data class AnnouncementItem(
             "state", "dailyCap", "weeklyCap",
             "maxPerDay", "maxPerWeek", "once",
             "modifiedAt", "lastModified",
-            "updated_at_millis"
+            "updated_at_millis",
+            // Round 58 Area C (F4): every
+            // cap alias the parser reads
+            // deletes on merge too — kebab
+            // twins, perDayCap/dayCap kin,
+            // inactive-days, is-urgent and
+            // show-once forms included.
+            "dailyLimit", "maxDailyShows",
+            "showsPerDay", "daily_cap",
+            "max_per_day", "daily_limit",
+            "max_daily_shows", "shows_per_day",
+            "weeklyLimit", "maxWeeklyShows",
+            "showsPerWeek", "weekly_cap",
+            "max_per_week", "weekly_limit",
+            "max_weekly_shows", "shows_per_week",
+            "max-shows-per-day", "daily-cap",
+            "max-per-day", "daily-limit",
+            "max-daily-shows", "shows-per-day",
+            "max-shows-per-week", "weekly-cap",
+            "max-per-week", "weekly-limit",
+            "max-weekly-shows", "shows-per-week",
+            "perDayCap", "dayCap", "perWeekCap",
+            "weekCap", "maxShowsDaily",
+            "maxShowsWeekly", "inactive-days",
+            "inactive-days-threshold",
+            "is-urgent", "show-once",
+            "show-once-only", "showOnceOnly"
         )
         if (stampUpdatedAt) aliasFields += "updated_at"
         aliasFields.forEach { alias ->
@@ -3746,6 +3925,52 @@ data class AnnouncementItem(
                 AnnouncementParser
                     .UPDATED_TIMESTAMP_ALIASES
             ) {
+                if (obj.has(key)) {
+                    dataMap[key] = obj.opt(key)
+                }
+            }
+            // Round 58 Area C (F4): a stored
+            // copy carrying only a cap /
+            // urgent / show-once / inactive
+            // alias reloads by it, like the
+            // timestamp aliases — canonical
+            // keys above are null when
+            // absent, so the alias behind
+            // them still wins in the parser.
+            for (key in listOf(
+                "max_shows_per_day", "dailyCap",
+                "maxPerDay", "dailyLimit",
+                "maxDailyShows", "showsPerDay",
+                "daily_cap", "max_per_day",
+                "daily_limit", "max_daily_shows",
+                "shows_per_day",
+                "max-shows-per-day", "daily-cap",
+                "max-per-day", "daily-limit",
+                "max-daily-shows",
+                "shows-per-day", "perDayCap",
+                "dayCap", "maxShowsDaily",
+                "max_shows_per_week", "weeklyCap",
+                "maxPerWeek", "weeklyLimit",
+                "maxWeeklyShows", "showsPerWeek",
+                "weekly_cap", "max_per_week",
+                "weekly_limit",
+                "max_weekly_shows",
+                "shows_per_week",
+                "max-shows-per-week",
+                "weekly-cap", "max-per-week",
+                "weekly-limit",
+                "max-weekly-shows",
+                "shows-per-week", "perWeekCap",
+                "weekCap", "maxShowsWeekly",
+                "inactiveDays", "inactive_days",
+                "inactive_days_threshold",
+                "inactive-days",
+                "inactive-days-threshold",
+                "urgent", "is_urgent", "is-urgent",
+                "show_once", "once",
+                "showOnceOnly", "show-once",
+                "show-once-only"
+            )) {
                 if (obj.has(key)) {
                     dataMap[key] = obj.opt(key)
                 }
@@ -4204,7 +4429,19 @@ object AnnouncementParser {
                 data["max_per_day"],
                 data["daily_limit"],
                 data["max_daily_shows"],
-                data["shows_per_day"]
+                data["shows_per_day"],
+                // Round 58 Area C (F4): kebab
+                // twins and perDayCap / dayCap
+                // / maxShowsDaily name the
+                // same daily cap.
+                data["max-shows-per-day"],
+                data["daily-cap"],
+                data["max-per-day"],
+                data["daily-limit"],
+                data["max-daily-shows"],
+                data["shows-per-day"],
+                data["perDayCap"], data["dayCap"],
+                data["maxShowsDaily"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_DAY_LIMIT,
@@ -4231,7 +4468,19 @@ object AnnouncementParser {
                 data["max_per_week"],
                 data["weekly_limit"],
                 data["max_weekly_shows"],
-                data["shows_per_week"]
+                data["shows_per_week"],
+                // Round 58 Area C (F4): kebab
+                // weekly twins and perWeekCap
+                // / weekCap / maxShowsWeekly.
+                data["max-shows-per-week"],
+                data["weekly-cap"],
+                data["max-per-week"],
+                data["weekly-limit"],
+                data["max-weekly-shows"],
+                data["shows-per-week"],
+                data["perWeekCap"],
+                data["weekCap"],
+                data["maxShowsWeekly"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_WEEK_LIMIT,
@@ -4260,12 +4509,19 @@ object AnnouncementParser {
                 listOf(
                     targetMap["inactiveDays"],
                     targetMap["inactiveDaysThreshold"],
-                    targetMap["days"]
+                    targetMap["days"],
+                    // Round 58 Area C (F4).
+                    targetMap["inactive-days"],
+                    targetMap["inactive-days-threshold"]
                 )
             } + listOf(
                 data["inactiveDays"], data["inactive_days"],
                 data["inactiveDaysThreshold"],
-                data["inactive_days_threshold"]
+                data["inactive_days_threshold"],
+                // Round 58 Area C (F4): kebab
+                // inactive-days twins.
+                data["inactive-days"],
+                data["inactive-days-threshold"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_INACTIVE_DAYS_THRESHOLD,
@@ -4273,7 +4529,12 @@ object AnnouncementParser {
         )
 
         val isUrgent = parseBooleanFlagAlias(
-            listOf(data["isUrgent"], data["urgent"], data["is_urgent"]),
+            listOf(
+                data["isUrgent"], data["urgent"],
+                data["is_urgent"],
+                // Round 58 Area C (F4).
+                data["is-urgent"]
+            ),
             defaultVal = false
         )
 
@@ -4282,7 +4543,11 @@ object AnnouncementParser {
         val showOnce = parseBooleanFlagAlias(
             listOf(
                 data["showOnce"], data["show_once"],
-                data["once"], data["showOnceOnly"]
+                data["once"], data["showOnceOnly"],
+                // Round 58 Area C (F4): kebab
+                // show-once twins.
+                data["show-once"],
+                data["show-once-only"]
             ),
             defaultVal = false
         )
@@ -4907,7 +5172,10 @@ object AnnouncementParser {
                     // Round 57 Area C (F12):
                     // subscript plus beside
                     // superscript plus.
-                    cp == 0x208A -> '+'
+                    cp == 0x208A ||
+                    // Round 58 Area C (F5):
+                    // ➕ (2795) plus.
+                    cp == 0x2795 -> '+'
                 // Round 57 Area C (F12): the
                 // WHOLE volume minus family
                 // signs here too (2010/11/12/
@@ -4921,7 +5189,10 @@ object AnnouncementParser {
                     cp == 0x2015 || cp == 0xFE58 ||
                     cp == 0x2043 || cp == 0x2E3A ||
                     cp == 0x2E3B || cp == 0x2E40 ||
-                    cp == 0x2796 || cp == 0x00AD ->
+                    cp == 0x2796 || cp == 0x00AD ||
+                    // Round 58 Area C (F5):
+                    // ⸗ (2E17) / ⸚ (2E1A).
+                    cp == 0x2E17 || cp == 0x2E1A ->
                     '-'
                 // Round 57 Area C (F12): the
                 // WHOLE volume dot family is
@@ -4938,10 +5209,23 @@ object AnnouncementParser {
                     cp == 0x2E31 || cp == 0x22C5 ||
                     cp == 0x2219 || cp == 0x2E33 ||
                     cp == 0x2022 || cp == 0x0387 ||
-                    cp == 0x2E30 || cp == 0x2E32 ->
+                    cp == 0x2E30 || cp == 0x2E32 ||
+                    // Round 58 Area C (F5):
+                    // ∘ (2218) / ᛫ (16EB) /
+                    // ‣ (2023) / ⸮ (2E2E).
+                    cp == 0x2218 || cp == 0x16EB ||
+                    cp == 0x2023 || cp == 0x2E2E ->
                     '.'
                 cp == 0xFF45 -> 'e'
                 cp == 0xFF25 -> 'E'
+                // Round 58 Area C (F5): the
+                // exponent letter twins —
+                // ₑ (2091) / ᵉ (1D49) /
+                // ℯ (212F) / ⅇ (2147) read
+                // as e (2ₑ0 is 2, like 2e0).
+                cp == 0x2091 || cp == 0x1D49 ||
+                    cp == 0x212F || cp == 0x2147 ->
+                    'e'
                 cp > 0xFFFF -> '\u0000'
                 else -> cp.toChar()
             }

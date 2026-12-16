@@ -86,13 +86,32 @@ internal fun normalizeFcmTypeForm(
     .replace('=', '_').replace('@', '_')
     .replace(',', '_').replace('~', '_')
     .replace('(', '_').replace(')', '_')
+    // Round 58 Area C (F3): ! $ % ^ & *
+    // [ ] { } < > ? are the same
+    // separator ("announcement!deleted",
+    // "announcement[deleted]", ...).
+    .replace('!', '_').replace('$', '_')
+    .replace('%', '_').replace('^', '_')
+    .replace('&', '_').replace('*', '_')
+    .replace('[', '_').replace(']', '_')
+    .replace('{', '_').replace('}', '_')
+    .replace('<', '_').replace('>', '_')
+    .replace('?', '_')
     .replace(Regex("_+"), "_")
     .trim('_')
 
 internal fun fcmRetractKind(
     data: Map<String, String>
 ): String? {
-    val forms = listOf("type", "event", "action")
+    // Round 58 Area C (F3): kind /
+    // command / operation / op / method
+    // carry the form like type/event/
+    // action.
+    val forms = listOf(
+        "type", "event", "action", "kind",
+        "command", "operation", "op",
+        "method"
+    )
         .mapNotNull { data[it] }
         .map { normalizeFcmTypeForm(it) }
     return when {
@@ -152,7 +171,43 @@ internal fun fcmRetractKind(
                 "void", "voided",
                 "announcement_voided",
                 "announcement_void",
-                "void_announcement"
+                "void_announcement",
+                // Round 58 Area C (F3): erase /
+                // purge / destroy / takedown /
+                // take_down / unpost / annul /
+                // invalidate forms delete,
+                // announcement twins included.
+                // deactivate stays OUT — owner
+                // decision pending.
+                "erase", "erased",
+                "announcement_erased",
+                "announcement_erase",
+                "erase_announcement",
+                "purge", "purged",
+                "announcement_purged",
+                "announcement_purge",
+                "purge_announcement",
+                "destroy", "destroyed",
+                "announcement_destroyed",
+                "announcement_destroy",
+                "destroy_announcement",
+                "takedown", "take_down",
+                "announcement_takedown",
+                "announcement_take_down",
+                "takedown_announcement",
+                "take_down_announcement",
+                "unpost", "unposted",
+                "announcement_unposted",
+                "announcement_unpost",
+                "unpost_announcement",
+                "annul", "annulled",
+                "announcement_annulled",
+                "announcement_annul",
+                "annul_announcement",
+                "invalidate", "invalidated",
+                "announcement_invalidated",
+                "announcement_invalidate",
+                "invalidate_announcement"
             )
         } -> "deleted"
         forms.any {
@@ -187,7 +242,35 @@ internal fun fcmRetractKind(
                 "on_hold", "announcement_on_hold",
                 "on_hold_announcement",
                 "hold", "announcement_hold",
-                "hold_announcement"
+                "hold_announcement",
+                // Round 58 Area C (F3): mute /
+                // halt / shelve / snooze /
+                // block / lock forms pause,
+                // announcement twins included.
+                "mute", "muted",
+                "announcement_muted",
+                "announcement_mute",
+                "mute_announcement",
+                "halt", "halted",
+                "announcement_halted",
+                "announcement_halt",
+                "halt_announcement",
+                "shelve", "shelved",
+                "announcement_shelved",
+                "announcement_shelve",
+                "shelve_announcement",
+                "snooze", "snoozed",
+                "announcement_snoozed",
+                "announcement_snooze",
+                "snooze_announcement",
+                "block", "blocked",
+                "announcement_blocked",
+                "announcement_block",
+                "block_announcement",
+                "lock", "locked",
+                "announcement_locked",
+                "announcement_lock",
+                "lock_announcement"
             )
         } -> "paused"
         else -> null
@@ -204,7 +287,14 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
     // Round 54 Area C (F15): sync_now /
     // sync_requested flag keys, and a
     // sync type/event/action form.
-    listOf("type", "event", "action")
+    // Round 58 Area C (F3): the sync form
+    // reads kind/command/operation/op/
+    // method like the retract form.
+    listOf(
+        "type", "event", "action", "kind",
+        "command", "operation", "op",
+        "method"
+    )
         .mapNotNull { data[it] }
         .any {
             normalizeFcmTypeForm(it) in setOf(
@@ -230,7 +320,14 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                 "refresh", "reload", "fetch",
                 "update", "sync_data",
                 "data_sync", "force_refresh",
-                "refresh_data", "data_refresh"
+                "refresh_data", "data_refresh",
+                // Round 58 Area C (F3):
+                // full_sync / manual_sync /
+                // sync_all / pull / download /
+                // poll / wake wake a sync.
+                "full_sync", "manual_sync",
+                "sync_all", "pull", "download",
+                "poll", "wake"
             )
         } ||
     listOf(
@@ -249,7 +346,13 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         "refresh", "reload", "fetch",
         "update", "sync_data", "syncData",
         "data_sync", "dataSync",
-        "force_refresh", "forceRefresh"
+        "force_refresh", "forceRefresh",
+        // Round 58 Area C (F3): the flag
+        // keys beside the type forms.
+        "full_sync", "fullSync",
+        "manual_sync", "manualSync",
+        "sync_all", "syncAll", "pull",
+        "download", "poll", "wake"
     )
         .any { key ->
             data[key]?.trim()?.lowercase() in
@@ -263,7 +366,14 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                     // enable / active / ok /
                     // run flag values.
                     "enable", "active", "ok",
-                    "run"
+                    "run",
+                    // Round 58 Area C (F3):
+                    // go / start / now /
+                    // required / requested /
+                    // pending / t flag values.
+                    "go", "start", "now",
+                    "required", "requested",
+                    "pending", "t"
                 )
         }
 

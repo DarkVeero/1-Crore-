@@ -295,7 +295,20 @@ internal val SHARED_BRACKET_PAIRS:
         '\u2E09' to '\u2E0A',
         '\u2E0C' to '\u2E0D',
         '\u2E1C' to '\u2E1D',
-        '\u2E20' to '\u2E21'
+        '\u2E20' to '\u2E21',
+        // Round 58 Area C (F12): the last
+        // bracket pairs wrap like the rest
+        // — ⦗⦘ (2997/8), ⸤⸥⸦⸧
+        // (2E24-2E27), ⧘⧙ (29D8/9),
+        // ⧼⧽ (29FC/FD), ⟅⟆ (27C5/6)
+        // and ᚛᚜ (169B/C).
+        '\u2997' to '\u2998',
+        '\u2E24' to '\u2E25',
+        '\u2E26' to '\u2E27',
+        '\u29D8' to '\u29D9',
+        '\u29FC' to '\u29FD',
+        '\u27C5' to '\u27C6',
+        '\u169B' to '\u169C'
     )
 
 // Round 50 Area C (F4): every separator char
@@ -360,7 +373,13 @@ internal const val SHARED_LABEL_SEPARATOR_CHARS =
         // Round 57 Area C (F7): quotes,
         // backtick, ÷, × and … separate
         // like the colon family.
-        "\"'`\u00F7\u00D7\u2026"
+        "\"'`\u00F7\u00D7\u2026" +
+        // Round 58 Area C (F12): ⁚ (205A),
+        // ⁝ (205D), ¦ (00A6), ‖ (2016),
+        // ⁄ (2044) and ⸮ (2E2E) separate
+        // like the colon family.
+        "\u205A\u205D\u00A6\u2016" +
+        "\u2044\u2E2E"
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -1321,7 +1340,13 @@ internal fun ordinalPairBookVolumeNumbers(
                                     it == '\u2E3A' ||
                                     it == '\u2E3B' ||
                                     it == '\u2E40' ||
-                                    it == '\u2796'
+                                    it == '\u2796' ||
+                                    // Round 58 Area C
+                                    // (F5): ⸗ (2E17) /
+                                    // ⸚ (2E1A) range
+                                    // like '-'.
+                                    it == '\u2E17' ||
+                                    it == '\u2E1A'
                             }
                     if ((rangePending || hyphenRange) &&
                         values.isNotEmpty()
@@ -1379,10 +1404,13 @@ internal fun ordinalPairBookVolumeNumbers(
                 // سے لیکر, se le kr, se lay kar,
                 // سے لے کے — range like se le kar
                 // on the ordinal side too.
-                (word == "kar" || word == "کر") &&
+                (word == "kar" || word == "کر" ||
+                    // Round 58 Area C (F13):
+                    // le-ker reversed.
+                    word == "ker") &&
                     step < 0 && values.isNotEmpty() &&
                     words.getOrNull(i - 1) in
-                    setOf("le", "لے", "lay") -> {
+                    setOf("le", "لے", "lay", "ley") -> {
                     rangePending = true
                     i -= if (words.getOrNull(i - 2) in
                         setOf("se", "سے")
@@ -1401,12 +1429,17 @@ internal fun ordinalPairBookVolumeNumbers(
                     rangePending = true
                     i += 3
                 }
-                word in setOf("le", "لے", "lay") &&
+                word in setOf("le", "لے", "lay", "ley") &&
                     step > 0 && values.isNotEmpty() &&
                     words.getOrNull(i + 1) in
                     // Round 55 Area C (F1):
                     // bare le ke ranges too.
-                    setOf("kar", "کر", "kr", "کے", "ke") -> {
+                    // Round 58 Area C (F13):
+                    // le-ker / se-ley-ke too.
+                    setOf(
+                        "kar", "کر", "kr", "کے", "ke",
+                        "ker"
+                    ) -> {
                     rangePending = true
                     i += 2
                 }
@@ -1416,7 +1449,7 @@ internal fun ordinalPairBookVolumeNumbers(
                     word == "ke") &&
                     step < 0 && values.isNotEmpty() &&
                     words.getOrNull(i - 1) in
-                    setOf("le", "لے", "lay") -> {
+                    setOf("le", "لے", "lay", "ley") -> {
                     rangePending = true
                     i -= if (words.getOrNull(i - 2) in
                         setOf("se", "سے")
@@ -1436,7 +1469,12 @@ internal fun ordinalPairBookVolumeNumbers(
                     "laykr", "لےکے",
                     // Round 57 Area C (F1):
                     // laykar / layke glued.
-                    "laykar", "layke"
+                    "laykar", "layke",
+                    // Round 58 Area C (F13):
+                    // leker / leyke / leykar
+                    // glued (se-leker meets
+                    // se then this token).
+                    "leker", "leyke", "leykar"
                 ) &&
                     values.isNotEmpty() -> {
                     rangePending = true
@@ -1573,6 +1611,10 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // twin, not no volume.
                     numeric in 0..MAX_BOOK_VOLUME ->
                     append(numeric.toString())
+                // Round 58 Area C (F5): ➕
+                // (2795) signs/lists like '+'.
+                codePoint == 0x2795 ->
+                    append('+')
                 codePoint == 0xFF0D ||
                     codePoint == 0x2212 ||
                     // Round 55 Area C (F3): the
@@ -1618,7 +1660,12 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     codePoint == 0x2E3B ||
                     codePoint == 0x2E40 ||
                     codePoint == 0x2796 ||
-                    codePoint == 0x00AD ->
+                    codePoint == 0x00AD ||
+                    // Round 58 Area C (F5):
+                    // ⸗ (2E17) / ⸚ (2E1A)
+                    // sign and range like '-'.
+                    codePoint == 0x2E17 ||
+                    codePoint == 0x2E1A ->
                     append('-')
                 // Round 53 Area C (F9): decimal
                 // dot variants fold to '.' in
@@ -1660,7 +1707,15 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     codePoint == 0x2022 ||
                     codePoint == 0x0387 ||
                     codePoint == 0x2E30 ||
-                    codePoint == 0x2E32 ->
+                    codePoint == 0x2E32 ||
+                    // Round 58 Area C (F5):
+                    // ∘ (2218) / ᛫ (16EB) /
+                    // ‣ (2023) / ⸮ (2E2E) are
+                    // decimal dots too.
+                    codePoint == 0x2218 ||
+                    codePoint == 0x16EB ||
+                    codePoint == 0x2023 ||
+                    codePoint == 0x2E2E ->
                     append('.')
                 codePoint > 0xFFFF ->
                     appendCodePoint(codePoint)
@@ -1753,6 +1808,9 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         // جلد 3 سے 5 تک ranged whole. A digit
         // must still follow the separator.
         "\\uFE63|\\uFF0D|\\u2043|" +
+        // Round 58 Area C (F5): ⸗/⸚ range
+        // between digits like '-'.
+        "\\u2E17|\\u2E1A|" +
         "سے\\s+لے\\s*کر|سے\\s+لي\\s*كر|" +
         // Round 54 Area C (F1): سے لیکر /
         // سے لے کے beside سے لے کر.
@@ -1800,10 +1858,29 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         "se-lay-ke|se-le-ke|se-le-kr|" +
         "se-lay-kar|lay-kar|lay-ke|" +
         "le-kr|laykar|layke|" +
+        // Round 58 Area C (F13): leker /
+        // layker already above, leyke /
+        // leykar, se-leker / se-layker /
+        // se leker, lay-kr, le-ker and
+        // se-ley-ke range like se le kar
+        // (digit must still follow).
+        "se-leker|se-layker|se\\s+leker|" +
+        "se-ley-ke|se\\s+ley\\s+ke|" +
+        "lay-kr|le-ker|ley\\s+kar|" +
+        "ley\\s+ke|leker|leyke|leykar|" +
         "to|ta|se|till|until|through|thru|" +
         "tak|up\\s+to|upto)"
 internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =
     "/|&|\\+|\\uFF06|\\uFF0B|;|\\u061B|\\uFF1B|" +
+        // Round 58 Area C (F13): | and :
+        // list exactly their numbers
+        // (jild 3 | 4 / jild 3: 4), and
+        // the Arabic comma ، lists like
+        // the semicolon — it is no decimal
+        // mark (٫ is), so جلد 3،4 names
+        // {3,4} whole. Round 58 (F5):
+        // ➕ (2795) lists like +.
+        "\\||:|\\u060C|\\u2795|" +
         // Round 52 Area C (F1): digit wa lists
         // like و/and ("jild 3 wa 4").
         "اور|و|(?i:and|aur|wa)"
@@ -1898,7 +1975,10 @@ internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
         // their numbers, like and/slash.
         ";", "\u061B", "\uFF1B", "اور", "و", "aur",
         // Round 52 Area C (F1): wa lists.
-        "wa"
+        "wa",
+        // Round 58 Area C (F13/F5): | / :
+        // / ، / ➕ list exactly.
+        "|", ":", "\u060C", "\u2795"
     )
     return when {
         separators.all {
@@ -1990,9 +2070,13 @@ internal fun unsafeCombinedBookVolumeKey(raw: String?): String? {
     // plain number.
     // Round 49 Area C: the whole range-separator
     // family keys as hyphen (3~5/7 == 3-5/7).
+    // Round 58 Area C (F13): ، is a safe
+    // list separator now, so a mixed
+    // label keys it as slash below, never
+    // as the unsafe ASCII comma.
     val body = combinedVolumeBody(
         normalizeVolumeDigits(clean)
-    ).replace('،', ',')
+    )
         // Round 50 Area C (F1): list separators
         // (and/&/+) key as slash, word ranges
         // (to/ta/se/سے) as hyphen, like their
