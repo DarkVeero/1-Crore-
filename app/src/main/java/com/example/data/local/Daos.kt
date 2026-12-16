@@ -552,9 +552,27 @@ interface DailyCountDao {
     // is substr-bounded (11 chars still judges
     // invalid), and the caller re-judges every
     // candidate with the exact Kotlin judge.
+    // Round 48 Area A F1: SQLite length() / GLOB /
+    // comparisons stop at an embedded NUL, so
+    // '2026-01-01' + NUL + junk looked like a valid
+    // 10-char date to every clause below and never
+    // candidated, while the Kotlin judge rejects
+    // it — sync succeeded with no warning.
+    // instr(dateKey, char(0)) does see past the
+    // prefix, so a NUL row always candidates; and
+    // because substr() also truncates at the NUL
+    // (returning the valid-looking prefix, which
+    // the re-judge would pass), the SELECT appends
+    // an invalid '!' marker for NUL rows so the
+    // exact re-judge still counts them. The marker
+    // form stays within the 11-char bound.
     @Query(
-        "SELECT substr(dateKey, 1, 11) FROM daily_counts " +
+        "SELECT CASE WHEN instr(dateKey, char(0)) > 0 " +
+            "THEN substr(dateKey, 1, 10) || '!' " +
+            "ELSE substr(dateKey, 1, 11) END " +
+            "FROM daily_counts " +
             "WHERE userId = :userId AND (" +
+            "instr(dateKey, char(0)) > 0 OR " +
             "length(dateKey) != 10 OR " +
             "dateKey NOT GLOB " +
             "'[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]' OR " +
@@ -926,9 +944,22 @@ interface CustomCounterDao {
     // 1..128, [a-zA-Z0-9_-] only); identities are
     // substr-bounded (129 chars still judges
     // invalid) and the caller re-judges exactly.
+    // Round 48 Area A F1: day twin — length() and
+    // GLOB stop at an embedded NUL, so
+    // 'valid' + NUL + 'evil' measured 5 clean
+    // chars and never candidated while the Kotlin
+    // judge rejects it. instr(id, char(0)) sees
+    // the NUL, and the SELECT appends an invalid
+    // '!' marker (substr truncates at the NUL, so
+    // the bare prefix would re-judge valid) within
+    // the 129-char bound.
     @Query(
-        "SELECT substr(id, 1, 129) FROM custom_counters " +
+        "SELECT CASE WHEN instr(id, char(0)) > 0 " +
+            "THEN substr(id, 1, 128) || '!' " +
+            "ELSE substr(id, 1, 129) END " +
+            "FROM custom_counters " +
             "WHERE userId = :userId AND isDeleted = 0 AND (" +
+            "instr(id, char(0)) > 0 OR " +
             "length(id) NOT BETWEEN 1 AND 128 OR " +
             "id GLOB '*[^a-zA-Z0-9_-]*') LIMIT :limit"
     )
