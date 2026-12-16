@@ -1670,6 +1670,18 @@ object LocalDataSync {
                     "footnote", "endnotes",
                     "endnote", "مراجع",
                     "حوالات", "حواشی", "حاشیہ",
+                    // Round 59 Area C (F12):
+                    // Refs / Cited / See /
+                    // Vide / foot-note /
+                    // end-note / source list /
+                    // المصادر / الحواشی strip
+                    // like the rest (longer
+                    // forms before their
+                    // prefixes below).
+                    "refs", "cited", "see",
+                    "vide", "foot-note",
+                    "end-note", "source list",
+                    "المصادر", "الحواشی",
                     // Round 57 Area C (F7):
                     // ماخذات before its prefix
                     // ماخذ below.
@@ -1741,7 +1753,10 @@ object LocalDataSync {
                     "کتابیات",
                     // Round 58 Area C (F12).
                     "مراجع", "حوالات", "حواشی",
-                    "حاشیہ" -> listOf(
+                    "حاشیہ",
+                    // Round 59 Area C (F12).
+                    "المصادر", "الحواشی" ->
+                    listOf(
                         listOf("رقم"),
                         listOf("نمبر")
                     )
@@ -1752,7 +1767,11 @@ object LocalDataSync {
                     "references", "sources",
                     "citations", "footnotes",
                     "footnote", "endnotes",
-                    "endnote" ->
+                    "endnote",
+                    // Round 59 Area C (F12).
+                    "refs", "cited", "see",
+                    "vide", "foot-note",
+                    "end-note", "source list" ->
                         listOf(
                             listOf("number"),
                             listOf("no")
@@ -1778,7 +1797,10 @@ object LocalDataSync {
                         "references", "sources",
                         "citations", "footnotes",
                         "footnote", "endnotes",
-                        "endnote"
+                        "endnote", "refs", "cited",
+                        "see", "vide",
+                        "foot-note", "end-note",
+                        "source list"
                     )
                 ) {
                     at = skipMarks(at + 1)
@@ -2239,7 +2261,11 @@ object LocalDataSync {
                                 cp == 0x208A ||
                                 // Round 58 Area C
                                 // (F5): ➕ plus.
-                                cp == 0x2795 ->
+                                // Round 59 (F5):
+                                // ✚ / ⊕ too.
+                                cp == 0x2795 ||
+                                cp == 0x271A ||
+                                cp == 0x2295 ->
                                 append('+')
                             cp == 0xFF0D ||
                                 cp == 0x2212 ||
@@ -2261,8 +2287,11 @@ object LocalDataSync {
                                 cp == 0x00AD ||
                                 // Round 58 (F5):
                                 // ⸗ / ⸚ minus.
+                                // Round 59 (F5):
+                                // ˗ (02D7).
                                 cp == 0x2E17 ||
-                                cp == 0x2E1A ->
+                                cp == 0x2E1A ||
+                                cp == 0x02D7 ->
                                 append('-')
                             cp == 0xFF0E ||
                                 cp == 0x066B ||
@@ -2284,10 +2313,18 @@ object LocalDataSync {
                                 cp == 0x2E32 ||
                                 // Round 58 (F5):
                                 // ∘ / ᛫ / ‣ / ⸮.
+                                // Round 59 (F5):
+                                // ᛬ ᛭ ⁛ ⁜ ⁞ ⸭.
                                 cp == 0x2218 ||
                                 cp == 0x16EB ||
                                 cp == 0x2023 ||
-                                cp == 0x2E2E ->
+                                cp == 0x2E2E ||
+                                cp == 0x16EC ||
+                                cp == 0x16ED ||
+                                cp == 0x205B ||
+                                cp == 0x205C ||
+                                cp == 0x205E ||
+                                cp == 0x2E2D ->
                                 append('.')
                             cp == 0xFF45 ->
                                 append('e')
@@ -2299,7 +2336,12 @@ object LocalDataSync {
                             cp == 0x2091 ||
                                 cp == 0x1D49 ||
                                 cp == 0x212F ||
-                                cp == 0x2147 ->
+                                cp == 0x2147 ||
+                                // Round 59 (F5):
+                                // ᴱ / ⒠ / ⓔ.
+                                cp == 0x1D31 ||
+                                cp == 0x24A0 ||
+                                cp == 0x24D4 ->
                                 append('e')
                             cp > 0xFFFF ->
                                 appendCodePoint(cp)
@@ -2373,7 +2415,12 @@ object LocalDataSync {
             root,
             listOf(
                 "version", "dataVersion",
-                "fileVersion", "ver"
+                "fileVersion", "ver",
+                // Round 59 Area C (F6):
+                // versionNumber /
+                // version_number / revision.
+                "versionNumber",
+                "version_number", "revision"
             ),
             0
         ) ?: return null
@@ -2393,7 +2440,14 @@ object LocalDataSync {
                 obj,
                 listOf(
                     "url", "link", "downloadUrl",
-                    "href"
+                    "href",
+                    // Round 59 Area C (F6):
+                    // fileUrl / download_link /
+                    // sourceUrl and twins.
+                    "fileUrl", "file_url",
+                    "download_link",
+                    "downloadLink",
+                    "sourceUrl", "source_url"
                 )
             ).trim()
             // The bundled manifest has no URL (the file is an asset);
@@ -2419,7 +2473,11 @@ object LocalDataSync {
             ) return reject()
             val entries = listOf(
                 "entries", "counts",
-                "entryCounts"
+                "entryCounts",
+                // Round 59 Area C (F6):
+                // entryCount names the
+                // counts object too.
+                "entryCount"
             ).firstNotNullOfOrNull { alias ->
                 if (obj.has(alias)) {
                     // First present wins, even
@@ -2437,7 +2495,13 @@ object LocalDataSync {
                 obj,
                 listOf(
                     "bytes", "size", "sizeBytes",
-                    "byteCount"
+                    "byteCount",
+                    // Round 59 Area C (F6):
+                    // fileSize / file_size /
+                    // contentLength.
+                    "fileSize", "file_size",
+                    "contentLength",
+                    "content_length"
                 ),
                 0
             ) ?: return reject()
@@ -2445,7 +2509,11 @@ object LocalDataSync {
                 obj,
                 listOf(
                     "sha256", "sha", "hash",
-                    "checksum"
+                    "checksum",
+                    // Round 59 Area C (F6):
+                    // digest / sha_256.
+                    "digest", "sha_256",
+                    "sha-256"
                 )
             )
             if (declaredBytes !in 1..MAX_DATA_FILE_BYTES) return reject()
@@ -2459,7 +2527,10 @@ object LocalDataSync {
                 obj,
                 listOf(
                     "version", "dataVersion",
-                    "fileVersion", "ver"
+                    "fileVersion", "ver",
+                    // Round 59 Area C (F6).
+                    "versionNumber",
+                    "version_number", "revision"
                 ),
                 version
             ) ?: return reject()
@@ -2471,15 +2542,16 @@ object LocalDataSync {
             // wins at each level.
             fun countOf(
                 name: String,
-                alias: String
+                aliases: List<String>
             ): Int {
+                val keys = listOf(name) + aliases
                 val inEntries = entries?.let {
-                    if (it.has(name) ||
-                        it.has(alias)
+                    if (keys.any { key ->
+                            it.has(key)
+                        }
                     ) {
                         manifestIntAlias(
-                            it,
-                            listOf(name, alias), 0
+                            it, keys, 0
                         )
                     } else {
                         null
@@ -2489,32 +2561,59 @@ object LocalDataSync {
                     return inEntries
                 }
                 if (entries != null &&
-                    (entries.has(name) ||
-                        entries.has(alias))
+                    keys.any { entries.has(it) }
                 ) {
                     return -1
                 }
-                if (obj.has(alias)) {
+                if (aliases.any { obj.has(it) }) {
                     return manifestIntAlias(
-                        obj, listOf(alias), 0
+                        obj, aliases, 0
                     ) ?: -1
                 }
-                return if (entries == null) {
-                    0
-                } else {
-                    // Present entries with no
-                    // count for this kind reads
-                    // 0, as before; the required-
-                    // count gate below rejects a
-                    // zero where it matters.
-                    0
-                }
+                return 0
             }
+            // Round 59 Area C (F6):
+            // qaTotal / notesTotal /
+            // booksTotal / duroodTotal
+            // (and snake twins) name the
+            // counts, first present wins
+            // inside entries, then at
+            // file level.
             val counts = listOf(
-                countOf("qa", "qaCount"),
-                countOf("notes", "notesCount"),
-                countOf("books", "booksCount"),
-                countOf("durood", "duroodCount")
+                countOf(
+                    "qa",
+                    listOf(
+                        "qaCount", "qaTotal",
+                        "qa_count", "qa_total"
+                    )
+                ),
+                countOf(
+                    "notes",
+                    listOf(
+                        "notesCount",
+                        "notesTotal",
+                        "notes_count",
+                        "notes_total"
+                    )
+                ),
+                countOf(
+                    "books",
+                    listOf(
+                        "booksCount",
+                        "booksTotal",
+                        "books_count",
+                        "books_total"
+                    )
+                ),
+                countOf(
+                    "durood",
+                    listOf(
+                        "duroodCount",
+                        "duroodTotal",
+                        "durood_count",
+                        "durood_total"
+                    )
+                )
             )
             // A fractional count reads as the -1
             // sentinel and rejects here, like a
@@ -3417,13 +3516,41 @@ object LocalDataSync {
                     // are seconds by name.
                     "epochSeconds",
                     "epoch_seconds", "unix",
-                    "epoch", "timestampSeconds"
+                    "epoch", "timestampSeconds",
+                    // Round 59 Area C (F7):
+                    // unixSeconds / epoch_sec
+                    // are seconds by name.
+                    "unixSeconds", "epoch_sec",
+                    "unix_seconds"
                 )) {
                     val parsed = secondsMillis(
                         wrappedNumeric(raw.opt(key)),
                         nanos
                     )
                     if (parsed > 0L) return parsed
+                }
+                // Round 59 Area C (F7): a
+                // nested {micros: ...} /
+                // {microseconds: ...} is
+                // microseconds by name.
+                for (key in listOf(
+                    "micros", "microseconds",
+                    "epochMicros",
+                    "timestampMicros"
+                )) {
+                    val micros =
+                        wrappedNumeric(raw.opt(key))
+                    if (micros != null &&
+                        micros > 0L
+                    ) {
+                        val parsed =
+                            clampBookCreatedAtMillis(
+                                micros / 1_000L
+                            )
+                        if (parsed > 0L) {
+                            return parsed
+                        }
+                    }
                 }
                 // Round 57 Area C (F4): a
                 // nested {millis: ...} /
@@ -3490,7 +3617,12 @@ object LocalDataSync {
                         // the Mongo {$date: ...}
                         // wrappers unwrap too.
                         "doubleValue", "\$date",
-                        "\$numberLong"
+                        "\$numberLong",
+                        // Round 59 Area C (F7):
+                        // the Mongo $numberInt /
+                        // $numberDouble wrappers.
+                        "\$numberInt",
+                        "\$numberDouble"
                     )) {
                         if (raw.has(wrapper) &&
                             !raw.isNull(wrapper)
@@ -3557,6 +3689,11 @@ object LocalDataSync {
             // magnitude like createdAt.
             "epoch_millis" to true,
             "createdMillis" to true,
+            // Round 59 Area C (F7):
+            // timestampMs / timeMs are
+            // millis by name.
+            "timestampMs" to true,
+            "timeMs" to true,
             "createdAt" to false,
             "creation_time" to false,
             "created_time" to false,
@@ -3594,6 +3731,23 @@ object LocalDataSync {
             "createdOn" to false,
             "dateAdded" to false,
             "date_added" to false,
+            // Round 59 Area C (F7):
+            // editedAt / creationDate /
+            // createdDate / date_created /
+            // unixTime / epochTime judge
+            // by magnitude, above the
+            // generic timestamp/date/time.
+            "editedAt" to false,
+            "edited_at" to false,
+            "creationDate" to false,
+            "creation_date" to false,
+            "createdDate" to false,
+            "created_date" to false,
+            "date_created" to false,
+            "unixTime" to false,
+            "unix_time" to false,
+            "epochTime" to false,
+            "epoch_time" to false,
             "timestamp" to false,
             "date" to false,
             "time" to false
@@ -3632,7 +3786,16 @@ object LocalDataSync {
                     // y / t / enable / show /
                     // visible read true.
                     "y", "t", "enable", "show",
-                    "visible" -> true
+                    "visible",
+                    // Round 59 Area C (F7):
+                    // ok / online / public /
+                    // live (and the status
+                    // kin) read true.
+                    "ok", "online", "public",
+                    "live", "available",
+                    "open", "ready",
+                    "confirmed",
+                    "verified" -> true
                     "false", "0", "no", "off",
                     "inactive", "disabled",
                     "paused",
@@ -3661,7 +3824,14 @@ object LocalDataSync {
         // active, so presence with no
         // recognised false form is judged
         // here directly.
-        for (key in listOf("disabled", "hidden")) {
+        for (key in listOf(
+            "disabled", "hidden",
+            // Round 59 Area C (F7):
+            // isHidden / isDisabled and
+            // snake twins invert too.
+            "isHidden", "is_hidden",
+            "isDisabled", "is_disabled"
+        )) {
             if (!obj.has(key) || obj.isNull(key)) {
                 continue
             }
@@ -3693,7 +3863,15 @@ object LocalDataSync {
                 "enabled",
                 // Round 58 Area C (F7):
                 // visible / approved are live.
-                "visible", "approved" -> Unit
+                "visible", "approved",
+                // Round 59 Area C (F7):
+                // online / available / open /
+                // public / ready / confirmed /
+                // verified are live.
+                "online", "available",
+                "open", "public", "ready",
+                "confirmed", "verified",
+                "ok" -> Unit
                 "paused", "deleted", "retracted",
                 "removed", "draft", "archived",
                 "inactive", "disabled",
@@ -3716,7 +3894,15 @@ object LocalDataSync {
             // isEnabled / visible /
             // isPublished read like active.
             "isEnabled", "visible",
-            "isPublished"
+            "isPublished",
+            // Round 59 Area C (F7):
+            // isVisible / is-active /
+            // is-enabled / is-published
+            // and snake twins.
+            "isVisible", "is_visible",
+            "is-active", "is-enabled",
+            "is-published",
+            "is_enabled", "is_published"
         )) {
             flagValue(key)?.let { return it }
         }

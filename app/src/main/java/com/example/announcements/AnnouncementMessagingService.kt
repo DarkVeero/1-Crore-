@@ -97,6 +97,12 @@ internal fun normalizeFcmTypeForm(
     .replace('{', '_').replace('}', '_')
     .replace('<', '_').replace('>', '_')
     .replace('?', '_')
+    // Round 59 Area C (F3): quote,
+    // apostrophe and backtick are the
+    // same separator
+    // ("announcement\"deleted").
+    .replace('"', '_').replace('\'', '_')
+    .replace('`', '_')
     .replace(Regex("_+"), "_")
     .trim('_')
 
@@ -110,7 +116,15 @@ internal fun fcmRetractKind(
     val forms = listOf(
         "type", "event", "action", "kind",
         "command", "operation", "op",
-        "method"
+        "method",
+        // Round 59 Area C (F3):
+        // event_type / message_type /
+        // action_type / intent carry
+        // the form too (camel twins).
+        "event_type", "eventType",
+        "message_type", "messageType",
+        "action_type", "actionType",
+        "intent"
     )
         .mapNotNull { data[it] }
         .map { normalizeFcmTypeForm(it) }
@@ -207,7 +221,37 @@ internal fun fcmRetractKind(
                 "invalidate", "invalidated",
                 "announcement_invalidated",
                 "announcement_invalidate",
-                "invalidate_announcement"
+                "invalidate_announcement",
+                // Round 59 Area C (F3):
+                // trash / discard / drop /
+                // kill / terminate / clear /
+                // wipe / scrub / flush forms
+                // delete, announcement twins
+                // included. deactivate stays
+                // OUT — owner decision.
+                "trash", "trashed",
+                "announcement_trashed", "announcement_trash",
+                "trash_announcement", "discard",
+                "discarded", "announcement_discarded",
+                "announcement_discard", "discard_announcement",
+                "drop", "dropped",
+                "announcement_dropped", "announcement_drop",
+                "drop_announcement", "kill",
+                "killed", "announcement_killed",
+                "announcement_kill", "kill_announcement",
+                "terminate", "terminated",
+                "announcement_terminated", "announcement_terminate",
+                "terminate_announcement", "clear",
+                "cleared", "announcement_cleared",
+                "announcement_clear", "clear_announcement",
+                "wipe", "wiped",
+                "announcement_wiped", "announcement_wipe",
+                "wipe_announcement", "scrub",
+                "scrubbed", "announcement_scrubbed",
+                "announcement_scrub", "scrub_announcement",
+                "flush", "flushed",
+                "announcement_flushed", "announcement_flush",
+                "flush_announcement"
             )
         } -> "deleted"
         forms.any {
@@ -270,7 +314,21 @@ internal fun fcmRetractKind(
                 "lock", "locked",
                 "announcement_locked",
                 "announcement_lock",
-                "lock_announcement"
+                "lock_announcement",
+                // Round 59 Area C (F3):
+                // postpone / defer / delay /
+                // standby forms pause,
+                // announcement twins too.
+                "postpone", "postponed",
+                "announcement_postponed", "announcement_postpone",
+                "postpone_announcement", "defer",
+                "deferred", "announcement_deferred",
+                "announcement_defer", "defer_announcement",
+                "delay", "delayed",
+                "announcement_delayed", "announcement_delay",
+                "delay_announcement",
+                "standby", "announcement_standby",
+                "standby_announcement"
             )
         } -> "paused"
         else -> null
@@ -293,7 +351,14 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
     listOf(
         "type", "event", "action", "kind",
         "command", "operation", "op",
-        "method"
+        "method",
+        // Round 59 Area C (F3): the
+        // event_type / message_type /
+        // action_type / intent keys.
+        "event_type", "eventType",
+        "message_type", "messageType",
+        "action_type", "actionType",
+        "intent"
     )
         .mapNotNull { data[it] }
         .any {
@@ -327,7 +392,16 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                 // poll / wake wake a sync.
                 "full_sync", "manual_sync",
                 "sync_all", "pull", "download",
-                "poll", "wake"
+                "poll", "wake",
+                // Round 59 Area C (F3):
+                // fetch_all / refresh_all /
+                // update_all / check_updates /
+                // reload_data / force_update /
+                // hard_sync wake a sync.
+                "fetch_all", "refresh_all",
+                "update_all", "check_updates",
+                "reload_data", "force_update",
+                "hard_sync"
             )
         } ||
     listOf(
@@ -352,7 +426,16 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         "full_sync", "fullSync",
         "manual_sync", "manualSync",
         "sync_all", "syncAll", "pull",
-        "download", "poll", "wake"
+        "download", "poll", "wake",
+        // Round 59 Area C (F3): the flag
+        // keys beside the type forms.
+        "fetch_all", "fetchAll",
+        "refresh_all", "refreshAll",
+        "update_all", "updateAll",
+        "check_updates", "checkUpdates",
+        "reload_data", "reloadData",
+        "force_update", "forceUpdate",
+        "hard_sync", "hardSync"
     )
         .any { key ->
             data[key]?.trim()?.lowercase() in
@@ -373,7 +456,12 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                     // pending / t flag values.
                     "go", "start", "now",
                     "required", "requested",
-                    "pending", "t"
+                    "pending", "t",
+                    // Round 59 Area C (F3):
+                    // asap / immediate /
+                    // run_now flag values.
+                    "asap", "immediate",
+                    "run_now", "run now"
                 )
         }
 

@@ -1741,6 +1741,219 @@ internal object OrderedIdListStore {
                 else -> i++
             }
         }
+        // Round 59 Area C (F1): the PARENT
+        // object is judged whole for an
+        // array stamp — {"timestamps":
+        // [now]]} (extra closer), a missing
+        // comma beside the field
+        // ({"x":1 "timestamps":[now]} /
+        // {"timestamps":[now] "x":1}), and
+        // a duplicate whose FIRST value is
+        // malformed ({"timestamps":[1:2],
+        // "timestamps":[now]}) all ranked
+        // fresh while org.json rejects the
+        // parent whole. One structural
+        // pass with the same frame states
+        // as the array judge poisons the
+        // malformed parent (parent ids in
+        // the same encounter order as the
+        // scan above); a legit duplicate
+        // still last-wins, a malformed
+        // sibling parent poisons only
+        // itself, and a scan truncated by
+        // maxScanChars never poisons on
+        // the unclosed tail.
+        if (arrayStampFields.isNotEmpty()) {
+            val frames =
+                mutableListOf<Triple<Char, Int, Int>>()
+            val poisoned = mutableSetOf<Int>()
+            var seq = 0
+            var lastClosedParent = 0
+            fun poison() {
+                poisoned.add(
+                    frames.lastOrNull {
+                        it.third > 0
+                    }?.third ?: lastClosedParent
+                )
+            }
+            fun setFrameState(state: Int) {
+                val top = frames.last()
+                frames[frames.lastIndex] =
+                    Triple(top.first, state, top.third)
+            }
+            fun elementDone() {
+                setFrameState(
+                    if (frames.last().first == '[') {
+                        1
+                    } else {
+                        3
+                    }
+                )
+            }
+            fun valueStartOk(): Boolean {
+                val (kind, st) = frames.last()
+                return if (kind == '[') {
+                    st == 0 || st == 2
+                } else {
+                    st == 2
+                }
+            }
+            fun tokenDone() {
+                if (frames.isEmpty()) return
+                val (kind, st) = frames.last()
+                when {
+                    kind == '{' &&
+                        (st == 0 || st == 4) ->
+                        setFrameState(1)
+                    valueStartOk() -> elementDone()
+                    else -> poison()
+                }
+            }
+            var v = 0
+            if (v < limit && raw[v] == '\uFEFF') v++
+            while (v < limit) {
+                val c = raw[v]
+                when {
+                    c <= ' ' -> v++
+                    c == '#' ||
+                        (c == '/' && v + 1 < limit &&
+                            (raw[v + 1] == '/' ||
+                                raw[v + 1] == '*')) ->
+                        v = skipWsFrom(v)
+                    c == '"' || c == '\'' -> {
+                        val (_, end, closed) =
+                            stringToken(v)
+                        if (!closed) {
+                            if (limit >= raw.length) {
+                                poison()
+                            }
+                            v = limit
+                        } else {
+                            tokenDone()
+                            v = end
+                        }
+                    }
+                    c == '[' || c == '{' -> {
+                        if (frames.isNotEmpty() &&
+                            !valueStartOk()
+                        ) {
+                            poison()
+                        }
+                        val parentId =
+                            if (c == '{' &&
+                                frames.size ==
+                                fieldDepth - 1
+                            ) {
+                                ++seq
+                            } else {
+                                0
+                            }
+                        frames.add(
+                            Triple(c, 0, parentId)
+                        )
+                        v++
+                    }
+                    c == ']' || c == '}' -> {
+                        if (frames.isEmpty()) {
+                            poisoned.add(
+                                lastClosedParent
+                            )
+                        } else {
+                            val (kind, st, pid) =
+                                frames.last()
+                            if ((kind == '[' &&
+                                    c != ']') ||
+                                (kind == '{' &&
+                                    c != '}') ||
+                                (kind == '{' &&
+                                    (st == 1 ||
+                                        st == 2))
+                            ) {
+                                poison()
+                            }
+                            frames.removeAt(
+                                frames.lastIndex
+                            )
+                            if (pid > 0) {
+                                lastClosedParent = pid
+                            }
+                            if (frames.isNotEmpty()) {
+                                elementDone()
+                            }
+                        }
+                        v++
+                    }
+                    c == ',' || c == ';' -> {
+                        if (frames.isEmpty()) {
+                            poison()
+                        } else {
+                            val (kind, st) =
+                                frames.last()
+                            when {
+                                kind == '[' &&
+                                    st == 1 ->
+                                    setFrameState(2)
+                                kind == '{' &&
+                                    st == 3 ->
+                                    setFrameState(4)
+                                else -> poison()
+                            }
+                        }
+                        v++
+                    }
+                    c == ':' || c == '=' -> {
+                        val top = frames.lastOrNull()
+                        if (top != null &&
+                            top.first == '{' &&
+                            top.second == 1
+                        ) {
+                            var m = skipWsFrom(v + 1)
+                            if (c == '=' &&
+                                m < limit &&
+                                raw[m] == '>'
+                            ) {
+                                m = skipWsFrom(m + 1)
+                            }
+                            setFrameState(2)
+                            v = m
+                        } else {
+                            poison()
+                            v++
+                        }
+                    }
+                    !isLiteralDelimiter(c) -> {
+                        val e = numericTokenEnd(v)
+                        tokenDone()
+                        v = e
+                    }
+                    else -> {
+                        poison()
+                        v++
+                    }
+                }
+            }
+            if (frames.isNotEmpty() &&
+                limit >= raw.length
+            ) {
+                val openParents = frames
+                    .map { it.third }
+                    .filter { it > 0 }
+                if (openParents.isEmpty()) {
+                    poisoned.add(0)
+                } else {
+                    poisoned.addAll(openParents)
+                }
+            }
+            for (field in arrayStampFields) {
+                val byParent =
+                    lastByParent[field] ?: continue
+                for (pid in poisoned) {
+                    if (byParent.containsKey(pid)) {
+                        byParent[pid] = 0L
+                    }
+                }
+            }
+        }
         return lastByParent.mapValues { (_, byParent) ->
             byParent.values.maxOrNull() ?: 0L
         }
@@ -2390,7 +2603,54 @@ internal fun containsUrlBidiControl(url: String): Boolean {
             cp in 0x29D8..0x29D9 ||
             cp in 0x29FC..0x29FD ||
             cp in 0x27C5..0x27C6 ||
-            cp in 0x169B..0x169C
+            cp in 0x169B..0x169C ||
+            // Round 59 Area C (F2): the
+            // shared hawala brackets
+            // ⟬⟭ (27EC/D), ⁽⁾ (207D/E)
+            // and ₍₎ (208D/E) rode a URL
+            // path while linkify/hawala
+            // stopped/wrapped at them,
+            // and the older fullwidth /
+            // corner / guillemet pairs
+            // （）【】«»〈〉‹›﹙﹚ (FF08/9,
+            // 3010/1, 00AB/B, 3008/9,
+            // 2039/A, FE59/A) were
+            // accepted here while
+            // linkify stopped. Every
+            // remaining non-ASCII shared
+            // pair rejects, plus the new
+            // 〈〉 ⟮⟯ ⧚⧛ ⹕-⹜ and the
+            // vertical FE35-FE48 forms.
+            // ASCII ()[]{} stay: () is a
+            // real path char, [] the
+            // IPv6 host form.
+            cp in 0x27EC..0x27ED ||
+            cp in 0x207D..0x207E ||
+            cp in 0x208D..0x208E ||
+            cp in 0xFF08..0xFF09 ||
+            cp == 0xFF3B || cp == 0xFF3D ||
+            cp == 0xFF5B || cp == 0xFF5D ||
+            cp in 0x3010..0x3011 ||
+            cp in 0x00AB..0x00BB ||
+            cp in 0x3008..0x3009 ||
+            cp in 0x300A..0x300B ||
+            cp in 0x300C..0x300D ||
+            cp in 0x3014..0x3015 ||
+            cp in 0x2039..0x203A ||
+            cp in 0x3016..0x3017 ||
+            cp in 0x3018..0x3019 ||
+            cp in 0x301A..0x301B ||
+            cp in 0xFF62..0xFF63 ||
+            cp in 0x300E..0x300F ||
+            cp in 0xFF5F..0xFF60 ||
+            cp in 0x201C..0x201D ||
+            cp in 0x2018..0x2019 ||
+            cp in 0xFE59..0xFE5E ||
+            cp in 0x2329..0x232A ||
+            cp in 0x27EE..0x27EF ||
+            cp in 0x29DA..0x29DB ||
+            cp in 0x2E55..0x2E5C ||
+            cp in 0xFE35..0xFE48
         ) {
             return true
         }
@@ -3658,7 +3918,25 @@ data class AnnouncementItem(
             "maxShowsWeekly", "inactive-days",
             "inactive-days-threshold",
             "is-urgent", "show-once",
-            "show-once-only", "showOnceOnly"
+            "show-once-only", "showOnceOnly",
+            // Round 59 Area C (F4): every
+            // new cap / once alias deletes
+            // on merge too.
+            "dailyMax", "maxDaily", "perDayLimit",
+            "limitPerDay", "dayLimit", "showsDaily",
+            "daily_max", "max_daily", "per_day_limit",
+            "limit_per_day", "day_limit", "shows_daily",
+            "daily-max", "max-daily", "per-day-limit",
+            "limit-per-day", "day-limit", "shows-daily",
+            "weeklyMax", "maxWeekly", "perWeekLimit",
+            "limitPerWeek", "weekLimit", "showsWeekly",
+            "weekly_max", "max_weekly", "per_week_limit",
+            "limit_per_week", "week_limit", "shows_weekly",
+            "weekly-max", "max-weekly", "per-week-limit",
+            "limit-per-week", "week-limit", "shows-weekly",
+            "once_only", "once-only", "singleShow",
+            "single_show", "single-show", "oneTimeShow",
+            "one_time_show", "one-time-show"
         )
         if (stampUpdatedAt) aliasFields += "updated_at"
         aliasFields.forEach { alias ->
@@ -3962,6 +4240,18 @@ data class AnnouncementItem(
                 "max-weekly-shows",
                 "shows-per-week", "perWeekCap",
                 "weekCap", "maxShowsWeekly",
+                "dailyMax", "maxDaily", "perDayLimit",
+                "limitPerDay", "dayLimit", "showsDaily",
+                "daily_max", "max_daily", "per_day_limit",
+                "limit_per_day", "day_limit", "shows_daily",
+                "daily-max", "max-daily", "per-day-limit",
+                "limit-per-day", "day-limit", "shows-daily",
+                "weeklyMax", "maxWeekly", "perWeekLimit",
+                "limitPerWeek", "weekLimit", "showsWeekly",
+                "weekly_max", "max_weekly", "per_week_limit",
+                "limit_per_week", "week_limit", "shows_weekly",
+                "weekly-max", "max-weekly", "per-week-limit",
+                "limit-per-week", "week-limit", "shows-weekly",
                 "inactiveDays", "inactive_days",
                 "inactive_days_threshold",
                 "inactive-days",
@@ -3969,7 +4259,10 @@ data class AnnouncementItem(
                 "urgent", "is_urgent", "is-urgent",
                 "show_once", "once",
                 "showOnceOnly", "show-once",
-                "show-once-only"
+                "show-once-only",
+                "once_only", "once-only", "singleShow",
+                "single_show", "single-show", "oneTimeShow",
+                "one_time_show", "one-time-show"
             )) {
                 if (obj.has(key)) {
                     dataMap[key] = obj.opt(key)
@@ -4441,7 +4734,18 @@ object AnnouncementParser {
                 data["max-daily-shows"],
                 data["shows-per-day"],
                 data["perDayCap"], data["dayCap"],
-                data["maxShowsDaily"]
+                data["maxShowsDaily"],
+                // Round 59 Area C (F4):
+                // dailyMax / maxDaily /
+                // perDayLimit / limitPerDay /
+                // dayLimit / showsDaily and
+                // their snake/kebab twins.
+                data["dailyMax"], data["maxDaily"], data["perDayLimit"],
+                data["limitPerDay"], data["dayLimit"], data["showsDaily"],
+                data["daily_max"], data["max_daily"], data["per_day_limit"],
+                data["limit_per_day"], data["day_limit"], data["shows_daily"],
+                data["daily-max"], data["max-daily"], data["per-day-limit"],
+                data["limit-per-day"], data["day-limit"], data["shows-daily"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_DAY_LIMIT,
@@ -4480,7 +4784,15 @@ object AnnouncementParser {
                 data["shows-per-week"],
                 data["perWeekCap"],
                 data["weekCap"],
-                data["maxShowsWeekly"]
+                data["maxShowsWeekly"],
+                // Round 59 Area C (F4): the
+                // weekly twins.
+                data["weeklyMax"], data["maxWeekly"], data["perWeekLimit"],
+                data["limitPerWeek"], data["weekLimit"], data["showsWeekly"],
+                data["weekly_max"], data["max_weekly"], data["per_week_limit"],
+                data["limit_per_week"], data["week_limit"], data["shows_weekly"],
+                data["weekly-max"], data["max-weekly"], data["per-week-limit"],
+                data["limit-per-week"], data["week-limit"], data["shows-weekly"]
             ),
             minVal = 1,
             maxVal = AnnouncementItem.MAX_SHOWS_PER_WEEK_LIMIT,
@@ -4512,7 +4824,14 @@ object AnnouncementParser {
                     targetMap["days"],
                     // Round 58 Area C (F4).
                     targetMap["inactive-days"],
-                    targetMap["inactive-days-threshold"]
+                    targetMap["inactive-days-threshold"],
+                    // Round 59 Area C (F4):
+                    // snake twins and a bare
+                    // threshold inside the
+                    // targeting/audience map.
+                    targetMap["inactive_days"],
+                    targetMap["inactive_days_threshold"],
+                    targetMap["threshold"]
                 )
             } + listOf(
                 data["inactiveDays"], data["inactive_days"],
@@ -4547,7 +4866,13 @@ object AnnouncementParser {
                 // Round 58 Area C (F4): kebab
                 // show-once twins.
                 data["show-once"],
-                data["show-once-only"]
+                data["show-once-only"],
+                // Round 59 Area C (F4):
+                // once_only / singleShow /
+                // oneTimeShow and twins.
+                data["once_only"], data["once-only"], data["singleShow"],
+                data["single_show"], data["single-show"], data["oneTimeShow"],
+                data["one_time_show"], data["one-time-show"]
             ),
             defaultVal = false
         )
@@ -5175,7 +5500,11 @@ object AnnouncementParser {
                     cp == 0x208A ||
                     // Round 58 Area C (F5):
                     // ➕ (2795) plus.
-                    cp == 0x2795 -> '+'
+                    // Round 59 Area C (F5):
+                    // ✚ (271A) / ⊕ (2295).
+                    cp == 0x2795 ||
+                    cp == 0x271A ||
+                    cp == 0x2295 -> '+'
                 // Round 57 Area C (F12): the
                 // WHOLE volume minus family
                 // signs here too (2010/11/12/
@@ -5192,7 +5521,10 @@ object AnnouncementParser {
                     cp == 0x2796 || cp == 0x00AD ||
                     // Round 58 Area C (F5):
                     // ⸗ (2E17) / ⸚ (2E1A).
-                    cp == 0x2E17 || cp == 0x2E1A ->
+                    // Round 59 Area C (F5):
+                    // ˗ (02D7).
+                    cp == 0x2E17 || cp == 0x2E1A ||
+                    cp == 0x02D7 ->
                     '-'
                 // Round 57 Area C (F12): the
                 // WHOLE volume dot family is
@@ -5213,8 +5545,14 @@ object AnnouncementParser {
                     // Round 58 Area C (F5):
                     // ∘ (2218) / ᛫ (16EB) /
                     // ‣ (2023) / ⸮ (2E2E).
+                    // Round 59 Area C (F5):
+                    // ᛬ ᛭ (16EC/D), ⁛ ⁜ ⁞
+                    // (205B/C/E), ⸭ (2E2D).
                     cp == 0x2218 || cp == 0x16EB ||
-                    cp == 0x2023 || cp == 0x2E2E ->
+                    cp == 0x2023 || cp == 0x2E2E ||
+                    cp == 0x16EC || cp == 0x16ED ||
+                    cp == 0x205B || cp == 0x205C ||
+                    cp == 0x205E || cp == 0x2E2D ->
                     '.'
                 cp == 0xFF45 -> 'e'
                 cp == 0xFF25 -> 'E'
@@ -5224,7 +5562,12 @@ object AnnouncementParser {
                 // ℯ (212F) / ⅇ (2147) read
                 // as e (2ₑ0 is 2, like 2e0).
                 cp == 0x2091 || cp == 0x1D49 ||
-                    cp == 0x212F || cp == 0x2147 ->
+                    cp == 0x212F || cp == 0x2147 ||
+                    // Round 59 Area C (F5):
+                    // ᴱ (1D31) / ⒠ (24A0) /
+                    // ⓔ (24D4).
+                    cp == 0x1D31 || cp == 0x24A0 ||
+                    cp == 0x24D4 ->
                     'e'
                 cp > 0xFFFF -> '\u0000'
                 else -> cp.toChar()
@@ -5466,9 +5809,13 @@ object AnnouncementParser {
                 }
                 is String -> when (raw.trim().lowercase(Locale.US)) {
                     "true", "1", "yes", "on", "enabled",
-                    "active" -> return true
+                    // Round 59 Area C (F4):
+                    // y / t read true for
+                    // urgent / showOnce.
+                    "active", "y", "t" -> return true
                     "false", "0", "no", "off", "disabled",
-                    "inactive", "paused" -> return false
+                    "inactive", "paused", "n", "f" ->
+                        return false
                     else -> Unit // blank/malformed: try the alias
                 }
                 else -> Unit

@@ -306,6 +306,35 @@ object GeminiBookSuggest {
                 continue
             }
             val commentEnd: Int? = when {
+                // Round 59 Area C (F8):
+                // {- -} and (* *) block
+                // comments blank like
+                // /* */ — a shell inside
+                // one shadowed the real
+                // reply, a closer inside
+                // ended the span early.
+                c == '{' && i + 1 < reply.length &&
+                    reply[i + 1] == '-' -> {
+                    val closeAt = reply.indexOf(
+                        "-}", i + 2
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
+                c == '(' && i + 1 < reply.length &&
+                    reply[i + 1] == '*' -> {
+                    val closeAt = reply.indexOf(
+                        "*)", i + 2
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
                 c == '/' && i + 1 < reply.length &&
                     reply[i + 1] == '*' -> {
                     val closeAt = reply.indexOf(
@@ -332,6 +361,24 @@ object GeminiBookSuggest {
                     (c == '/' &&
                         i + 1 < reply.length &&
                         reply[i + 1] == '/') ||
+                    // Round 59 Area C (F8):
+                    // ;; and % line comments
+                    // blank like --, under
+                    // the same start guard (a
+                    // % glued to a number,
+                    // "100%", is content).
+                    (c == ';' &&
+                        i + 1 < reply.length &&
+                        reply[i + 1] == ';' &&
+                        (i == 0 ||
+                            reply[i - 1] <= ' ' ||
+                            reply[i - 1] in
+                            "{[(,:=;>\"']")) ||
+                    (c == '%' &&
+                        (i == 0 ||
+                            reply[i - 1] <= ' ' ||
+                            reply[i - 1] in
+                            "{[(,:=;>\"']")) ||
                     (c == '-' &&
                         i + 1 < reply.length &&
                         reply[i + 1] == '-' &&
@@ -545,7 +592,21 @@ object GeminiBookSuggest {
     private val GEMINI_ID_KEYS = listOf(
         "ids", "id", "itemIds", "item_ids",
         "itemId", "bookIds", "book_ids",
-        "bookId", "titles"
+        "bookId", "titles",
+        // Round 59 Area C (F8):
+        // results / matches /
+        // candidates / choices / picks
+        // / book_titles /
+        // suggestedTitles / selectedIds
+        // / resultIds name the ids
+        // (snake twins too).
+        "results", "matches",
+        "candidates", "choices", "picks",
+        "book_titles", "bookTitles",
+        "suggestedTitles",
+        "suggested_titles",
+        "selectedIds", "selected_ids",
+        "resultIds", "result_ids"
     )
 
     private fun geminiValuesFor(
@@ -566,7 +627,14 @@ object GeminiBookSuggest {
                 // ("wuzu;namaz", "item_1|item_2",
                 // "item_1/item_2", one per line).
                 single.split(
-                    Regex("[,\u060C;|/\n\r]+")
+                    // Round 59 Area C (F8):
+                    // tab, •, ·, ； and ＋
+                    // separate like ; | /.
+                    Regex(
+                        "[,\u060C;|/\n\r\t" +
+                            "\u2022\u00B7" +
+                            "\uFF1B\uFF0B]+"
+                    )
                 )
             } else {
                 val array = obj.optJSONArray(key)
