@@ -111,8 +111,9 @@ class GroupRound45AreaBTest {
             "userA", boundedStoredUidOrNull("\n userA \r\n")
         )
         assertEquals("userA", boundedStoredUidOrNull("  userA  "))
-        // Internal space is no separator: unchanged.
-        assertEquals("a b", boundedStoredUidOrNull(" a b "))
+        // Round 50 Area B F3: internal space is
+        // outside the one uid shape — no uid.
+        assertNull(boundedStoredUidOrNull(" a b "))
         assertEquals("", boundedStoredUidOrNull("   "))
         assertEquals(
             "u".repeat(128),

@@ -261,16 +261,43 @@ internal const val CORRUPT_BOUND_SENTINEL =
 internal const val CORRUPT_OWNER_SENTINEL =
     "\u0000corrupt-owner"
 
+/**
+ * Round 50 Area B F3: one uid shape for every
+ * Area B judge — the trimmed value must be
+ * 1..128 of [A-Za-z0-9_-] (the Round 49 Area A
+ * widget shape; a real Firebase uid fits it).
+ * The bound/stored/actor judges below rejected
+ * only '|' / newline / CR / NUL, so a phantom
+ * uid like "a/b", "a@b", "a b" or one carrying
+ * a control character claimed/bound an unbound
+ * pending invite, consumed/cleared a kept
+ * notice and matched a dismissal — an identity
+ * no account owns. Pure for tests.
+ */
+internal fun isBoundedUidShape(trimmed: String): Boolean =
+    trimmed.length in 1..128 && trimmed.all {
+        it in 'a'..'z' || it in 'A'..'Z' ||
+            it in '0'..'9' || it == '_' || it == '-'
+    }
+
 internal fun boundedPendingBoundUid(raw: String): String {
     val trimmed = boundedTrimmedOrNull(
         raw, MAX_PADDED_ID_CHARS
     ) ?: return CORRUPT_BOUND_SENTINEL
-    return if ('\u0000' in trimmed ||
-        (trimmed == "corrupt-bound" && raw != trimmed)
-    ) {
-        CORRUPT_BOUND_SENTINEL
-    } else {
-        trimmed
+    // Round 50 Area B F3: a non-blank bound that
+    // is not uid-shaped is corrupt — sentinel-
+    // hidden until expiry, never claimable by a
+    // phantom actor of the same shape. The NUL
+    // sentinel itself fails the shape and is
+    // preserved; the old padded sentinel shape
+    // migrates; exact "corrupt-bound" fits the
+    // shape and stays a real uid (Round 46).
+    return when {
+        trimmed.isEmpty() -> ""
+        trimmed == "corrupt-bound" && raw != trimmed ->
+            CORRUPT_BOUND_SENTINEL
+        isBoundedUidShape(trimmed) -> trimmed
+        else -> CORRUPT_BOUND_SENTINEL
     }
 }
 
@@ -296,15 +323,15 @@ internal fun boundedPendingActorUid(raw: String): String {
     // consume/clear and dismissal all agree. A
     // non-blank actor reading blank here is invalid,
     // never signed out (the Round 46 gate checks).
-    return if (trimmed.length > 128 ||
-        trimmed.any {
-            it == '|' || it == '\n' || it == '\r' ||
-                it == '\u0000'
-        }
-    ) {
-        ""
-    } else {
+    // Round 50 Area B F3: that shape is the one
+    // uid shape (isBoundedUidShape) — "a/b",
+    // "a@b", "a b" and control-carrying actors
+    // read blank-invalid exactly like the
+    // separator actors above.
+    return if (isBoundedUidShape(trimmed)) {
         trimmed
+    } else {
+        ""
     }
 }
 
@@ -428,8 +455,12 @@ internal fun boundedStoredUidOrNull(raw: String): String? {
         val c = raw[i]
         // Round 46 Area B F1: a NUL in the span is the
         // sentinel shape, never a stored real uid.
-        if (c == '|' || c == '\n' || c == '\r' ||
-            c == '\u0000'
+        // Round 50 Area B F3: the span must be the
+        // one uid shape — "a/b", "a@b", "a b" and
+        // control-carrying spans are no stored uid
+        // (blank span stays the unbound owner "").
+        if (!(c in 'a'..'z' || c in 'A'..'Z' ||
+                c in '0'..'9' || c == '_' || c == '-')
         ) {
             return null
         }
@@ -815,15 +846,19 @@ object PendingInviteStore {
             // removes the legacy keys) — sentinel-
             // hidden until expiry, never claimable
             // as an unbound notice.
+            // Round 50 Area B F3: any non-blank
+            // legacy owner outside the one uid
+            // shape ("a/b", "a@b", "a b", control)
+            // is the same doomed encode — the set
+            // read's stored judge would drop it —
+            // so it sentinel-hides like the
+            // separator owner above.
             val legacyOwner = if ((rawOwner != null &&
                     rawOwner !is String &&
                     recoveredOwner.isBlank()) ||
                 recoveredOwnerRaw.length > MAX_PADDED_ID_CHARS ||
-                recoveredOwner.length > 128 ||
-                recoveredOwner.any {
-                    it == '|' || it == '\n' || it == '\r' ||
-                        it == '\u0000'
-                } ||
+                (recoveredOwner.isNotEmpty() &&
+                    !isBoundedUidShape(recoveredOwner)) ||
                 // Round 46 Area B F1: the old padded
                 // sentinel shape migrates; an exact
                 // "corrupt-owner" legacy owner is real.
@@ -1440,15 +1475,12 @@ object PendingInviteStore {
         // Round 42 Area B N2: only a well-formed code
         // for a real (bounded) uid is ever stored —
         // a mega code/uid stored garbage entries.
-        if (!InviteLink.isValidInviteCode(code) ||
-            userId.length > MAX_PADDED_ID_CHARS
-        ) {
+        if (!InviteLink.isValidInviteCode(code)) {
             return
         }
         val normalized = boundedTrimmedOrNull(
             code, InviteLink.MAX_PADDED_CODE_CHARS
         ).orEmpty().uppercase(java.util.Locale.US)
-        val uid = userId.trim()
         // Round 44 Area B audit: a trimmed uid past
         // the real-uid bound (128) can never survive
         // the prune/read gates — storing it wrote a
@@ -1459,11 +1491,14 @@ object PendingInviteStore {
         // "CODE|a|b|now" splits in 4, is never
         // active, and the prune drops it. Store
         // nothing, touch nothing.
-        if (uid.length > 128 ||
-            uid.any {
-                it == '|' || it == '\n' || it == '\r' ||
-                    it == '\u0000'
-            }
+        // Round 50 Area B F3: the writer judges by
+        // the one actor judge — a phantom-shaped
+        // uid ("a/b", "a@b", "a b", control) stores
+        // nothing, and only a truly signed-out
+        // actor stores the unbound dismissal.
+        val uid = boundedPendingActorUid(userId)
+        if (!boundedActorIsSignedOut(userId) &&
+            uid.isEmpty()
         ) {
             return
         }

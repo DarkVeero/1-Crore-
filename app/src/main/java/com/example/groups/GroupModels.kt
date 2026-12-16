@@ -794,46 +794,129 @@ object GroupLogic {
     // still swallows whole. The join route
     // likewise takes repeated slashes and a
     // ?/# code param among &/; params.
-    private val INVITE_CODE_TOKEN_CORE =
-        """[a-z0-9](?:(?:%[0-9a-f]{2}|[^a-z0-9])*""" +
-            """[a-z0-9]){5}"""
+    // Round 50 Area B F1/F2: the token unit is
+    // one ASCII alphanumeric OR its %XX encoding
+    // (%41 = A, %46 = F, %31 = 1) — a percent-
+    // encoded letter inside the code segment
+    // ("evil.com/join/F%41KE12") decoded back to
+    // FAKE12 on the landing page yet survived.
+    // Encodings of non-alphanumerics stay mere
+    // separators, as before.
+    private val INVITE_CODE_UNIT =
+        """(?:[a-z0-9]|%(?:3[0-9]|[46][1-9a-f]|[57][0-9a]))"""
 
+    private val INVITE_CODE_TOKEN_CORE =
+        INVITE_CODE_UNIT +
+            """(?:(?:%[0-9a-f]{2}|[^a-z0-9])*""" +
+            INVITE_CODE_UNIT + """){5}"""
+
+    // Round 50 Area B F2: a structural suffix
+    // after the URL code swallows whole — any
+    // .ext (".json", ".txt", ".tar.gz", not
+    // only .html/.php/.aspx/.jsp), a ;matrix
+    // param ("FAKE12;param") and a %XX form
+    // ("FAKE12%2Fextra") all rode the name as
+    // one linkified fake invite. A numeric
+    // suffix ("FAKE12.34") is another separated
+    // segment, not an extension, and stays.
     private val INVITE_URL_CODE_TOKEN =
         INVITE_CODE_TOKEN_CORE +
-            """(?:\.(?:html?|php|aspx|jsp))?""" +
+            """(?:\.[a-z][a-z0-9]*)*""" +
             """(?![a-z0-9])""" +
-            """(?![^a-z0-9\s/?#&=]+[a-z0-9])"""
+            """(?![^a-z0-9\s/?#&=%;]+[a-z0-9])"""
 
     private val INVITE_LABEL_CODE_TOKEN =
         INVITE_CODE_TOKEN_CORE +
             """(?![a-z0-9])""" +
             """(?![^a-z0-9\s]+[a-z0-9])"""
 
+    // Round 50 Area B F1: a bare "Invite/Join"
+    // (or bare "Code") + token strips only
+    // when the token is exactly code-shaped
+    // [A-Z0-9]{6} (separators / uppercase %XX
+    // encodings allowed) — "Invite FAKE12",
+    // "Join: FAKE12" and "Code FAKE12" go,
+    // while legit "Join Durood Group",
+    // "Invite circle" and "Durood Code
+    // Circle" stay byte-identical.
+    private val INVITE_UPPER_CODE_UNIT =
+        """(?:[A-Z0-9]|%(?:3[0-9]|4[1-9A-Fa-f]|5[0-9Aa]))"""
+
+    private val INVITE_UPPER_CODE_TOKEN =
+        """(?-i:""" + INVITE_UPPER_CODE_UNIT +
+            """(?:(?:%[0-9A-Fa-f]{2}|[^A-Za-z0-9])*""" +
+            INVITE_UPPER_CODE_UNIT + """){5})""" +
+            """(?![A-Za-z0-9])""" +
+            """(?![^A-Za-z0-9\s]+[A-Za-z0-9])"""
+
+    // Round 50 Area B F2: the join route segment
+    // and the code param name take %XX-encoded
+    // letters ("evil.com/%6aoin/FAKE12",
+    // "?%63ode=FAKE12"), and dot segments ride
+    // the route ("evil.com/./join/FAKE12",
+    // "/join/./FAKE12") — browsers normalize
+    // both back to the plain join route.
+    private val INVITE_JOIN_SEGMENT =
+        """(?:j|%6a|%4a)(?:o|%6f|%4f)""" +
+            """(?:i|%69|%49)(?:n|%6e|%4e)"""
+
+    private val INVITE_CODE_PARAM =
+        """(?:c|%63|%43)(?:o|%6f|%4f)""" +
+            """(?:d|%64|%44)(?:e|%65|%45)"""
+
+    private val INVITE_SLASH_DOT =
+        """/+(?:\.\.?/+)*"""
+
+    private val INVITE_QUERY_SLASH =
+        """(?:/+(?:\.\.?/+)*\.*)?"""
+
+    private val INVITE_JOIN_LABEL_PREFIX =
+        """(?:(?<![a-z0-9])join""" +
+            """(?:[^a-z0-9]*\bis\b)?\s*:?\s*)?"""
+
+    private val INVITE_URL_ROUTE_PATH =
+        INVITE_SLASH_DOT + INVITE_JOIN_SEGMENT +
+            INVITE_SLASH_DOT + INVITE_URL_CODE_TOKEN +
+            """(?:\S*)?"""
+
+    private val INVITE_URL_ROUTE_QUERY =
+        INVITE_SLASH_DOT + INVITE_JOIN_SEGMENT +
+            INVITE_QUERY_SLASH +
+            """[?#](?:\S*?[&;])?""" + INVITE_CODE_PARAM +
+            """=""" + INVITE_URL_CODE_TOKEN +
+            """(?:\S*)?"""
+
+    // Round 50 Area B F2: a bare host takes a
+    // trailing dot ("evil.com./join/FAKE12")
+    // and a path prefix before the join route
+    // ("evil.com/foo/join/FAKE12"), like the
+    // scheme form always did; a non-join path
+    // ("example.com/about?code=FAKE12") stays.
     private val INVITE_URL_IN_NAME = Regex(
-        """(?i)(?:(?<![a-z0-9])join\s*:?\s*)?""" +
+        """(?i)""" + INVITE_JOIN_LABEL_PREFIX +
             """(?:https?://|onecrore://)?""" +
             """(?:[a-z0-9-]+\.)*""" +
-            """gen-lang-client-0318050933\.firebaseapp\.com""" +
+            """gen-lang-client-0318050933\.firebaseapp\.com\.?""" +
             """(?:/\S*)?""" +
-            """|(?:(?<![a-z0-9])join\s*:?\s*)?""" +
+            """|""" + INVITE_JOIN_LABEL_PREFIX +
             """(?:https?://|onecrore://)\S*?""" +
-            """(?:/+join/+""" + INVITE_URL_CODE_TOKEN +
-            """(?:\S*)?""" +
-            """|/+join/*[?#](?:\S*?[&;])?code=""" +
+            """(?:""" +
+            INVITE_URL_ROUTE_PATH +
+            """|""" + INVITE_URL_ROUTE_QUERY +
+            """|(?<=onecrore://)""" +
+            INVITE_JOIN_SEGMENT + INVITE_SLASH_DOT +
             INVITE_URL_CODE_TOKEN + """(?:\S*)?""" +
-            """|(?<=onecrore://)join/+""" +
-            INVITE_URL_CODE_TOKEN + """(?:\S*)?""" +
-            """|(?<=onecrore://)join/*[?#]""" +
-            """(?:\S*?[&;])?code=""" +
-            INVITE_URL_CODE_TOKEN +
+            """|(?<=onecrore://)""" +
+            INVITE_JOIN_SEGMENT + INVITE_QUERY_SLASH +
+            """[?#](?:\S*?[&;])?""" + INVITE_CODE_PARAM +
+            """=""" + INVITE_URL_CODE_TOKEN +
             """(?:\S*)?)""" +
-            """|(?:(?<![a-z0-9])join\s*:?\s*)?""" +
-            """\S+\.[a-z]{2,}""" +
-            """(?::\d+)?""" +
-            """(?:/+join/+""" + INVITE_URL_CODE_TOKEN +
-            """(?:\S*)?""" +
-            """|/+join/*[?#](?:\S*?[&;])?code=""" +
-            INVITE_URL_CODE_TOKEN + """(?:\S*)?)"""
+            """|""" + INVITE_JOIN_LABEL_PREFIX +
+            """\S+\.[a-z]{2,}\.?(?::\d+)?""" +
+            """(?:/\S*?)?""" +
+            """(?:""" +
+            INVITE_URL_ROUTE_PATH +
+            """|""" + INVITE_URL_ROUTE_QUERY + """)"""
     )
 
     // Round 46 Area B F4: an "Invite Code" label
@@ -876,14 +959,47 @@ object GroupLogic {
     // so a query "?code=FAKE12", a word like
     // "decode:", and a legit "Durood Code
     // Circle" all stay.
+    // Round 50 Area B F1: the bare code(s)
+    // delimiter is now any non-alphanumeric
+    // run carrying at least one punctuation
+    // mark — tight "Code=FAKE12" / "Code|FAKE12"
+    // / "Code-FAKE12" / "Code, FAKE12" /
+    // "Code/FAKE12" / "Code:: FAKE12" and
+    // "Codes=FAKE12" survived before. A
+    // space-only delimiter still stays ("Durood
+    // Code Circle"), a tight "=" glued to a
+    // query/fragment/path mark stays a param,
+    // not a label ("?code=FAKE12", "&code=",
+    // "#code=", ";code=", "/code="), and
+    // "decode:" stays (the code word may not
+    // be glued to a letter). Natural forms
+    // strip too: optional "is" after
+    // invite/join + code(s) and after a bare
+    // code(s) ("Invite code is FAKE12",
+    // "Code is FAKE12", "Code: is FAKE12"),
+    // and a bare invite/join/code + exactly
+    // [A-Z0-9]{6} token ("Invite FAKE12",
+    // "Join: FAKE12") — legit "Join Durood
+    // Group" is no code shape and stays.
     private val INVITE_CODE_LABEL_IN_NAME = Regex(
         """(?i)(?<![a-z0-9])(?:invite|join)""" +
-            """[^a-z0-9]*codes?[^a-z0-9]*""" +
+            """[^a-z0-9]*codes?""" +
+            """(?:[^a-z0-9]*\bis\b)?[^a-z0-9]*""" +
             INVITE_LABEL_CODE_TOKEN +
+            """|(?<![a-z0-9])(?:invite|join)""" +
+            """(?:[^a-z0-9]*\bis\b)?[^a-z0-9]+""" +
+            INVITE_UPPER_CODE_TOKEN +
             """|(?<![a-z0-9])codes?""" +
-            """(?:\s*[:：]\s*""" +
-            """|\s+[:：=|•·\-–—−]\s+)""" +
-            INVITE_LABEL_CODE_TOKEN
+            """[^a-z0-9]*\bis\b[^a-z0-9]*""" +
+            INVITE_LABEL_CODE_TOKEN +
+            """|(?<![a-z0-9?&#;/])codes?=""" +
+            """[^a-z0-9]*""" + INVITE_LABEL_CODE_TOKEN +
+            """|(?<![a-z0-9])codes?""" +
+            """(?:\s*[^\sa-z0-9=][^a-z0-9]*""" +
+            """|\s+=[^a-z0-9]*)""" +
+            INVITE_LABEL_CODE_TOKEN +
+            """|(?<![a-z0-9])codes?\s+""" +
+            INVITE_UPPER_CODE_TOKEN
     )
 
     /**

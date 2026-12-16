@@ -313,7 +313,9 @@ class GroupRound44AreaBTest {
     fun f2_storedUidSpanJudge_boundedParity() {
         assertEquals("userA", boundedStoredUidOrNull("  userA  "))
         assertEquals("", boundedStoredUidOrNull("   "))
-        assertEquals("a b", boundedStoredUidOrNull(" a b "))
+        // Round 50 Area B F3: internal space is
+        // outside the one uid shape — no uid.
+        assertNull(boundedStoredUidOrNull(" a b "))
         assertEquals(
             "u".repeat(29),
             boundedStoredUidOrNull(
