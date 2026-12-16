@@ -428,9 +428,11 @@ class GroupRound57AreaBTest {
                 )
             }
         }
+        // Round 58: plural subdomains
+        // (chats.evil.com) strip now;
+        // about.evil.com still stays.
         for (name in listOf(
-            "about.evil.com/FAKE12",
-            "chats.evil.com/FAKE12"
+            "about.evil.com/FAKE12"
         )) {
             assertEquals(
                 name,

@@ -1986,11 +1986,25 @@ service cloud.firestore {
       // the old code. A plain member may NOT:
       // any member deleting the live invite
       // would sabotage joining for everyone.
+      // Round 58 Area B F7 (DEPLOY PENDING):
+      // the stored-creator arm had no
+      // membership check, so a DEPARTED creator
+      // could still delete the live invite and
+      // sabotage joining — while a departed
+      // owner was already denied by the
+      // publisher arm. The creator arm now
+      // also requires current membership (a
+      // member stored creator is already
+      // covered by the publisher arm's
+      // effective-creator check, so no legit
+      // delete loses its arm).
       allow delete: if isSignedIn() &&
                        (!(code.size() == 6 && code.matches('^[A-Z0-9]{6}$')) ||
                         !isValidId(resource.data.get('groupId', '')) ||
                         !exists(/databases/$(database)/documents/groups/$(resource.data.groupId)) ||
-                        get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.creatorUserId == request.auth.uid ||
+                        (get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.creatorUserId == request.auth.uid &&
+                         get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.get('memberIds', []) is list &&
+                         request.auth.uid in get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.get('memberIds', [])) ||
                         isInvitePublisher(inviteGroupData(resource.data.groupId)));
     }
   }

@@ -905,6 +905,53 @@ test("Group invites R57: owner deletes creator-gone stale invite, plain member c
   await assertSucceeds(bobDb.collection("group_invites").doc(INVITE_CODE).delete());
 });
 
+// Round 58 Area B F7 (DEPLOY PENDING): the stored-creator
+// delete arm had no membership check, so a departed creator
+// could delete the live invite and sabotage joining, while
+// a departed owner was already denied. Departed creator
+// denied; member creator / publisher owner still delete;
+// plain member still cannot.
+// Written, not run (per task instruction).
+test("Group invites R58: departed creator cannot delete live invite, member creator can", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const carolDb = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const seedInvite = async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await ctx.firestore().collection("group_invites").doc(INVITE_CODE).set({
+        groupId: GROUP_ID,
+        creatorUserId: ALICE_UID,
+      });
+    });
+  };
+
+  // Alice is the stored creator but no longer a member;
+  // Bob owns the group now, Carol is a plain member.
+  // Alice (departed creator) and Carol (plain member)
+  // cannot kill the live invite; Bob (publisher) can.
+  await seedGroup(validGroup({
+    creatorUserId: ALICE_UID,
+    ownerUserIds: [BOB_UID],
+    memberIds: [BOB_UID, CAROL_UID],
+    members: [memberRow(BOB_UID), memberRow(CAROL_UID)],
+  }));
+  await seedInvite();
+  await assertFails(aliceDb.collection("group_invites").doc(INVITE_CODE).delete());
+  await assertFails(carolDb.collection("group_invites").doc(INVITE_CODE).delete());
+  await assertSucceeds(bobDb.collection("group_invites").doc(INVITE_CODE).delete());
+
+  // Alice the member creator still deletes her invite.
+  await seedGroup(validGroup({
+    creatorUserId: ALICE_UID,
+    ownerUserIds: [ALICE_UID, BOB_UID],
+    memberIds: [ALICE_UID, BOB_UID, CAROL_UID],
+    members: [memberRow(ALICE_UID), memberRow(BOB_UID), memberRow(CAROL_UID)],
+  }));
+  await seedInvite();
+  await assertFails(carolDb.collection("group_invites").doc(INVITE_CODE).delete());
+  await assertSucceeds(aliceDb.collection("group_invites").doc(INVITE_CODE).delete());
+});
+
 // Round 57 Area B: member_history days values are bounded
 // client-side (boundedHistoryDays: integral, 0..100000000,
 // valid non-future keys, at most 4000) because rules cannot
