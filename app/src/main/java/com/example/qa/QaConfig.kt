@@ -380,10 +380,36 @@ internal fun boundedConfigSpanOrNull(
     BackupCodec.boundedTrimmedSpan(it, maxLength)
 }?.takeIf { it.isNotEmpty() }
 
-internal fun boundedWebsiteButtonText(raw: String?): String =
-    boundedConfigSpanOrNull(
-        raw, MAX_WEBSITE_BUTTON_TEXT_LENGTH
-    ) ?: DEFAULT_WEBSITE_BUTTON_TEXT
+// Round 51 Area A (P4): the pill text was the one
+// cloud display string that bypassed the
+// boundedConfigString strip — a bidi/format control
+// in websiteButtonText rendered spoofed in the pill
+// and reached TalkBack through its
+// contentDescription, and a punctuation-only value
+// ("...") left the clickable pill with an empty
+// spoken name once HomeScreen trimmed the trailing
+// dots. Route through the same strip as every
+// other config string, re-trim padding the stripped
+// controls had shielded from the span trim, and
+// fall back to the default when nothing speakable
+// (a letter or digit, any script) remains. Legit
+// text — Urdu/Arabic script, a trailing period —
+// is preserved exactly.
+internal fun boundedWebsiteButtonText(raw: String?): String {
+    val cleaned = boundedConfigString(
+        raw, DEFAULT_WEBSITE_BUTTON_TEXT,
+        MAX_WEBSITE_BUTTON_TEXT_LENGTH
+    ).trim()
+    var i = 0
+    while (i < cleaned.length) {
+        val cp = Character.codePointAt(cleaned, i)
+        if (Character.isLetterOrDigit(cp)) {
+            return cleaned
+        }
+        i += Character.charCount(cp)
+    }
+    return DEFAULT_WEBSITE_BUTTON_TEXT
+}
 
 // Round 13 Area C (P3-2): every cloud string is bounded — a
 // hostile/accidental mega-value in qa_config must not be held
