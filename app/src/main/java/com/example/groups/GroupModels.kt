@@ -476,17 +476,55 @@ object GroupLogic {
     // path and &param / #frag on a query stay
     // legit suffixes, exactly as both parsers
     // judge them.
+    // Round 59 Area B F6: the boundary set
+    // was still short — unicode / fullwidth
+    // punctuation after the six chars
+    // (ABC234§extra, ABC234！extra,
+    // ABC234【extra】, ABC234．json and kin)
+    // extracted the ABC234 prefix in the
+    // join box. Same context-split as
+    // Round 58: value-internal marks (§ ¶ †
+    // ‡ ‰ ※ ⁄ ‖ ‐ ‑ ‒ and the opening
+    // brackets 【 〔 〈 《 「 『, fullwidth
+    // ＄ ％ ＊ ＋ － ． ／ ： ； ＝ ＠ ［ ＼ ＾
+    // ＿ ｀ ｛ ｜ ～ （) reject outright;
+    // sentence / closing marks (′ ″ ‹ › ‼
+    // ⁇ ⁉ « » ¡ ¿ „ “ ” ‘ ’ ‚ ― and the
+    // closing brackets 】 〕 〉 》 」 』,
+    // fullwidth ！ ＂ ＇ ） ， ＜ ＞ ｝ ］)
+    // reject only when another alphanumeric
+    // segment (ASCII or fullwidth) rides
+    // straight after them, so "【link】" or
+    // a trailing ！ still extracts. The
+    // fullwidth ＃ ？ ＆ keep the ASCII
+    // context: ＃frag / ？query on a path
+    // and ＆param / ＃frag on a query stay
+    // legit suffixes, ＆ on a path and ？
+    // in a query value reject, and all
+    // three reject before a segment after
+    // a label.
+    private val INVITE_EXTRACT_SOFT_MARKS =
+        """!'"<>`,)\]}。·•–—…′″‹›‼⁇⁉«»¡¿""" +
+            """„“”‘’‚―】〕〉》」』！＂＇），＜＞｝］"""
+    private val INVITE_EXTRACT_HARD_MARKS =
+        """§¶†‡‰※⁄‖‐‑‒【〔〈《「『""" +
+            """＄％＊＋－．／：；＝＠［＼＾＿｀｛｜～（"""
     private val INVITE_EXTRACT_SOFT_BOUNDARY =
-        """(?![!'"<>`,)\]}。·•–—…]+[A-Za-z0-9])"""
+        """(?![${INVITE_EXTRACT_SOFT_MARKS}]+""" +
+            """[A-Za-z0-9Ａ-Ｚａ-ｚ０-９])"""
     private val INVITE_EXTRACT_PATH_BOUNDARY =
-        """(?![A-Za-z0-9\-/%;+._~:@|\\^$*(\[={&])""" +
+        """(?![A-Za-z0-9\-/%;+._~:@|\\^$*(\[={&＆""" +
+            INVITE_EXTRACT_HARD_MARKS + """])""" +
             INVITE_EXTRACT_SOFT_BOUNDARY
     private val INVITE_EXTRACT_QUERY_BOUNDARY =
-        """(?![A-Za-z0-9\-/%;+._~:@|\\^$*(\[={?])""" +
+        """(?![A-Za-z0-9\-/%;+._~:@|\\^$*(\[={?？""" +
+            INVITE_EXTRACT_HARD_MARKS + """])""" +
             INVITE_EXTRACT_SOFT_BOUNDARY
     private val INVITE_EXTRACT_LABEL_BOUNDARY =
-        """(?![A-Za-z0-9\-/%;+._~:@|\\^$*(\[={])""" +
-            """(?![!'"<>`,)\]}。·•–—…?#&]+[A-Za-z0-9])"""
+        """(?![A-Za-z0-9\-/%;+._~:@|\\^$*(\[={""" +
+            INVITE_EXTRACT_HARD_MARKS + """])""" +
+            """(?![${INVITE_EXTRACT_SOFT_MARKS}?#&？＃＆]+""" +
+            """[A-Za-z0-9Ａ-Ｚａ-ｚ０-９])"""
     private val HTTPS_JOIN_LINK =
         Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/([A-Za-z0-9]{6})""" +
             INVITE_EXTRACT_PATH_BOUNDARY)
@@ -550,8 +588,27 @@ object GroupLogic {
     // is no label (param-guarded lookbehind),
     // a glued word ("decode:") is no label,
     // and a hyphen-split ABC-234 still rejects.
+    // Round 59 Area B F6: the neighbouring
+    // legit labels extract too — "Link:
+    // ABC234", "Token: ABC234", "URL:
+    // ABC234" and "Key: ABC234" normalized
+    // to LINKABC234 garbage and the join
+    // failed. Same boundary, same
+    // last-match competition, same guards:
+    // a tight "?link=" param is no label,
+    // a glued word ("blink:") is no label,
+    // and the space form stays upper-only.
     private val INVITE_LABEL_EXTRACT =
         Regex("""(?i)(?<![A-Za-z0-9?&#;/])(?:(?:invite|join|group)\s*(?:code|kod|link)|code|kod|join)(?:\s*[:=\-]\s*([A-Za-z0-9]{6})|\s+(?-i:([A-Z0-9]{6})))""" +
+            INVITE_EXTRACT_LABEL_BOUNDARY)
+    // The bare Link / Token / URL / Key
+    // labels carry the param guard too:
+    // "?auth-token=ABC234" and
+    // "?invite-link=ABC234" are params,
+    // not labels, so a hyphen / underscore
+    // glued in front refuses the match.
+    private val INVITE_BARE_LABEL_EXTRACT =
+        Regex("""(?i)(?<![A-Za-z0-9?&#;/_\-])(?:links?|token|url|key)(?:\s*[:=\-]\s*([A-Za-z0-9]{6})|\s+(?-i:([A-Z0-9]{6})))""" +
             INVITE_EXTRACT_LABEL_BOUNDARY)
 
     // Round 42 Area B N1/N3: a real code is 6 chars;
@@ -678,7 +735,8 @@ object GroupLogic {
         val candidates = listOf(
             HTTPS_JOIN_LINK, SCHEME_JOIN_LINK,
             HTTPS_JOIN_QUERY_LINK, SCHEME_JOIN_QUERY_LINK,
-            INVITE_CODE_LABEL, INVITE_LABEL_EXTRACT
+            INVITE_CODE_LABEL, INVITE_LABEL_EXTRACT,
+            INVITE_BARE_LABEL_EXTRACT
         ).flatMap { it.findAll(trimmed) }
             .mapNotNull { match ->
                 match.groupValues.drop(1)
@@ -903,8 +961,79 @@ object GroupLogic {
             }
             i += width
         }
-        val matches = INVITE_CODE_LABEL_IN_NAME
-            .findAll(folded.toString()).toList()
+        // Round 59 Area B F4: a lookalike
+        // glyph can impersonate more than
+        // one Latin letter (Coptic ⲃ reads
+        // b in member and v in voucher, ⲏ
+        // reads h / e / n, Cherokee Ꮑ reads
+        // H / N, a Canadian ᐌ reads w / e).
+        // One folded view cannot carry both
+        // readings, so every ambiguous glyph
+        // type present also rides variant
+        // views with its other readings —
+        // base, each single-type flip and
+        // each pair, capped — and the match
+        // spans union. Same length, same
+        // origin map; a name with no
+        // ambiguous glyph scans exactly as
+        // before, and a legit foreign name
+        // with no label match stays
+        // byte-identical.
+        val foldedText = folded.toString()
+        val ambiguous =
+            linkedMapOf<Char, List<Char>>()
+        for (pos in 0 until foldedLength) {
+            if (originEnd[pos] - origin[pos] == 1) {
+                val original = text[origin[pos]]
+                foldInviteLabelAlternatives(original)
+                    ?.let { ambiguous[original] = it }
+            }
+        }
+        val views = linkedSetOf(foldedText)
+        if (ambiguous.isNotEmpty()) {
+            val types = ambiguous.keys.toList()
+            fun addView(
+                choices: Map<Char, Char>
+            ) {
+                if (views.size >= 256) return
+                val chars = foldedText.toCharArray()
+                for (pos in 0 until foldedLength) {
+                    if (originEnd[pos] -
+                        origin[pos] == 1
+                    ) {
+                        choices[text[origin[pos]]]
+                            ?.let { chars[pos] = it }
+                    }
+                }
+                views.add(String(chars))
+            }
+            for (type in types) {
+                for (choice in ambiguous.getValue(type)) {
+                    addView(mapOf(type to choice))
+                }
+            }
+            for (a in types.indices) {
+                for (b in a + 1 until types.size) {
+                    for (choiceA in
+                        ambiguous.getValue(types[a])) {
+                        for (choiceB in
+                            ambiguous.getValue(types[b])) {
+                            addView(
+                                mapOf(
+                                    types[a] to choiceA,
+                                    types[b] to choiceB
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        val matches = views.flatMap { view ->
+            INVITE_CODE_LABEL_IN_NAME
+                .findAll(view).toList()
+        }.distinctBy { it.range }
+            .sortedBy { it.range.first }
         if (matches.isEmpty()) return null
         val out = StringBuilder(text.length)
         var cursor = 0
@@ -1211,6 +1340,30 @@ object GroupLogic {
                 }
             }
         }
+        // Round 59 Area B F4: Canadian
+        // syllabics ᐃ-ᐧ fold to the vowel /
+        // w they carry (ᐃ i, ᐅ o, ᐈ e, ᐊ a,
+        // ᐌ-ᐛ w, finals to their mark);
+        // the other readings ride the
+        // variant views below.
+        if (code in 0x1403..0x1427) {
+            return when (code) {
+                0x1403, 0x1404, 0x1409 -> 'i'
+                0x1405, 0x1406, 0x1407 -> 'o'
+                0x1408 -> 'e'
+                0x140A, 0x140B, 0x141C -> 'a'
+                in 0x140C..0x141B, 0x141D -> 'w'
+                0x141E, 0x141F -> '\''
+                0x1420 -> '`'
+                0x1421 -> 'u'
+                0x1422 -> '^'
+                0x1423 -> 'c'
+                0x1424 -> 'o'
+                0x1425 -> '"'
+                0x1426 -> 'h'
+                else -> '·'
+            }
+        }
         if (code in 0xFF10..0xFF19 ||
             code in 0xFF21..0xFF3A ||
             code in 0xFF41..0xFF5A ||
@@ -1463,8 +1616,238 @@ object GroupLogic {
             'ⲭ' -> 'x'
             'Ⲭ' -> 'X'
             'Ꮯ' -> 'C'
+            // Round 59 Area B F4: Coptic /
+            // Armenian / Cherokee / Georgian
+            // lookalikes fold to the Latin
+            // letter they impersonate in this
+            // view only (lⲓnk, joiⲛ, ⲗink,
+            // ⲅroup, coⲇe, ⲙagic, groⲩp;
+            // lինk, լink, liնk, linկ, գroup,
+            // tickeտ, gրoup, սhare, վoucher,
+            // eխclusive, aցcess, memբer,
+            // մagic, պortal, sհare, ջoin,
+            // ֆree, securitյ, doւnload;
+            // codᎬ, Ꮝhare, Ꮭink, linᏦ,
+            // Ꭻoin, Ꮐroup, gᏒoup, doᏬnload;
+            // cოde, lიnk, mაgic, ლink, joiნ,
+            // linკ, გroup, tickeტ, gრoup,
+            // სhare, ვoucher, eხclusive,
+            // aცcess, aწcess, aჭcess, ღroup,
+            // ყr, შhare, ჩhat, ჯoin, sჰare).
+            // Ambiguous glyphs (ⲃ b/v, ⲏ
+            // h/e/n, ⲅ g/r, Ꮑ H/N, ძ d/z,
+            // ჟ z/j and kin) carry their
+            // other readings in the variant
+            // views; capitals fold uppercase.
+            'ⲓ' -> 'i'
+            'Ⲓ' -> 'I'
+            'ⲛ' -> 'n'
+            'Ⲛ' -> 'N'
+            'ⲗ' -> 'l'
+            'Ⲗ' -> 'L'
+            'ⲅ' -> 'g'
+            'Ⲅ' -> 'G'
+            'ⲇ' -> 'd'
+            'Ⲇ' -> 'D'
+            'ⲏ' -> 'h'
+            'Ⲏ' -> 'H'
+            'ⲙ' -> 'm'
+            'Ⲙ' -> 'M'
+            'ⲃ' -> 'b'
+            'Ⲃ' -> 'B'
+            'ⲩ' -> 'u'
+            'Ⲩ' -> 'U'
+            'ի' -> 'i'
+            'Ի' -> 'I'
+            'լ' -> 'l'
+            'Լ' -> 'L'
+            'ն' -> 'n'
+            'Ն' -> 'N'
+            'կ' -> 'k'
+            'Կ' -> 'K'
+            'գ' -> 'g'
+            'Գ' -> 'G'
+            'տ' -> 't'
+            'Տ' -> 'T'
+            'ր' -> 'r'
+            'Ր' -> 'R'
+            'ս' -> 's'
+            'Ս' -> 'S'
+            'վ' -> 'v'
+            'Վ' -> 'V'
+            'խ' -> 'x'
+            'Խ' -> 'X'
+            'ց' -> 'c'
+            'Ց' -> 'C'
+            'զ' -> 'z'
+            'Զ' -> 'Z'
+            'բ' -> 'b'
+            'Բ' -> 'B'
+            'մ' -> 'm'
+            'Մ' -> 'M'
+            'պ' -> 'p'
+            'Պ' -> 'P'
+            'հ' -> 'h'
+            'Հ' -> 'H'
+            'ջ' -> 'j'
+            'Ջ' -> 'J'
+            'ֆ' -> 'f'
+            'Ֆ' -> 'F'
+            'յ' -> 'y'
+            'Յ' -> 'Y'
+            'ւ' -> 'w'
+            'Ւ' -> 'W'
+            'Ꭼ' -> 'E'
+            'Ꭵ' -> 'I'
+            'Ꮑ' -> 'H'
+            'Ꮙ' -> 'O'
+            'Ꮦ' -> 'T'
+            'Ꭷ' -> 'K'
+            'Ꮻ' -> 'O'
+            'Ꮝ' -> 'S'
+            'Ꮭ' -> 'L'
+            'Ꮶ' -> 'K'
+            'Ꭻ' -> 'J'
+            'Ꮐ' -> 'G'
+            'Ꮢ' -> 'R'
+            'Ꮼ' -> 'W'
+            'Ꮲ' -> 'B'
+            'ო' -> 'o'
+            'ი' -> 'i'
+            'ა' -> 'a'
+            'ლ' -> 'l'
+            'ნ' -> 'n'
+            'კ' -> 'k'
+            'გ' -> 'g'
+            'ტ' -> 't'
+            'რ' -> 'r'
+            'ს' -> 's'
+            'ვ' -> 'v'
+            'ხ' -> 'x'
+            'ც' -> 'c'
+            'ძ' -> 'd'
+            'წ' -> 'c'
+            'ჭ' -> 'c'
+            'ჟ' -> 'z'
+            'ღ' -> 'g'
+            'ყ' -> 'q'
+            'შ' -> 's'
+            'ჩ' -> 'c'
+            'ჯ' -> 'j'
+            'ჰ' -> 'h'
             else -> ch
         }
+    }
+
+    /**
+     * Round 59 Area B F4: the other Latin
+     * readings of an ambiguous lookalike
+     * glyph, base reading first — the
+     * variant views in [stripInviteCodeLabels]
+     * judge each reading whole, so ⲃoucher
+     * and memⲃer, liⲏk and sⲏare and codⲏ,
+     * ⲅroup and gⲅoup, Ꮑ in link and share,
+     * a Canadian ᐌ in welcome and secret
+     * all read as the plain label they
+     * impersonate. Case twins ride too, so
+     * a disguised token letter keeps the
+     * space-only uppercase guard honest.
+     * Null for an unambiguous glyph.
+     */
+    private fun foldInviteLabelAlternatives(
+        ch: Char
+    ): List<Char>? = when (ch) {
+        'ⲓ' -> listOf('i', 'I')
+        'ⲛ' -> listOf('n', 'N')
+        'ⲗ' -> listOf('l', 'L')
+        'ⲅ' -> listOf('g', 'G', 'r', 'R')
+        'ⲇ' -> listOf('d', 'D')
+        'ⲏ' -> listOf('h', 'H', 'e', 'E', 'n', 'N')
+        'ⲙ' -> listOf('m', 'M')
+        'ⲃ' -> listOf('b', 'B', 'v', 'V')
+        'ⲩ' -> listOf('u', 'U', 'y', 'Y', 'v', 'V')
+        'ի' -> listOf('i', 'I', 'h', 'H')
+        'լ' -> listOf('l', 'L')
+        'ն' -> listOf('n', 'N', 'u', 'U')
+        'կ' -> listOf('k', 'K')
+        'գ' -> listOf('g', 'G', 'q', 'Q')
+        'տ' -> listOf('t', 'T', 'u', 'U')
+        'ր' -> listOf('r', 'R', 'p', 'P')
+        'ս' -> listOf('s', 'S', 'u', 'U')
+        'վ' -> listOf('v', 'V', 'q', 'Q')
+        'խ' -> listOf('x', 'X')
+        'ց' -> listOf('c', 'C', 'g', 'G')
+        'զ' -> listOf('z', 'Z')
+        'բ' -> listOf('b', 'B')
+        'մ' -> listOf('m', 'M')
+        'պ' -> listOf('p', 'P')
+        'հ' -> listOf('h', 'H')
+        'ջ' -> listOf('j', 'J')
+        'ֆ' -> listOf('f', 'F')
+        'յ' -> listOf('y', 'Y', 'j', 'J')
+        'ւ' -> listOf('w', 'W', 'v', 'V')
+        'Ꭼ' -> listOf('E', 'e', 'G', 'g', 'V', 'v')
+        'Ꭵ' -> listOf('I', 'i', 'V', 'v')
+        'Ꮑ' -> listOf('H', 'h', 'N', 'n')
+        'Ꮙ' -> listOf('O', 'o', 'Q', 'q', 'V', 'v')
+        'Ꮦ' -> listOf('T', 't', 'E', 'e')
+        'Ꭷ' -> listOf('K', 'k', 'D', 'd')
+        'Ꮻ' -> listOf('O', 'o', 'W', 'w', 'I', 'i')
+        'Ꮝ' -> listOf('S', 's')
+        'Ꮭ' -> listOf('L', 'l', 'T', 't')
+        'Ꮶ' -> listOf('K', 'k', 'T', 't')
+        'Ꭻ' -> listOf('J', 'j', 'G', 'g', 'U', 'u')
+        'Ꮐ' -> listOf('G', 'g', 'N', 'n', 'H', 'h')
+        'Ꮢ' -> listOf('R', 'r', 'S', 's', 'V', 'v')
+        'Ꮼ' -> listOf('W', 'w', 'O', 'o')
+        'Ꮲ' -> listOf('B', 'b', 'P', 'p', 'L', 'l')
+        'ო' -> listOf('o', 'O')
+        'ი' -> listOf('i', 'I')
+        'ა' -> listOf('a', 'A')
+        'ლ' -> listOf('l', 'L')
+        'ნ' -> listOf('n', 'N')
+        'კ' -> listOf('k', 'K')
+        'გ' -> listOf('g', 'G')
+        'ტ' -> listOf('t', 'T')
+        'რ' -> listOf('r', 'R')
+        'ს' -> listOf('s', 'S')
+        'ვ' -> listOf('v', 'V')
+        'ხ' -> listOf('x', 'X', 'h', 'H')
+        'ც' -> listOf('c', 'C')
+        'ძ' -> listOf('d', 'D', 'z', 'Z', 'j', 'J')
+        'წ' -> listOf('c', 'C', 't', 'T')
+        'ჭ' -> listOf('c', 'C', 'h', 'H')
+        'ჟ' -> listOf('z', 'Z', 'j', 'J')
+        'ღ' -> listOf('g', 'G')
+        'ყ' -> listOf('q', 'Q')
+        'შ' -> listOf('s', 'S', 'h', 'H')
+        'ჩ' -> listOf('c', 'C', 'h', 'H')
+        'ჯ' -> listOf('j', 'J')
+        'ჰ' -> listOf('h', 'H')
+        'ᐃ', 'ᐄ', 'ᐉ' -> listOf('i', 'I')
+        'ᐅ', 'ᐆ' -> listOf('o', 'O')
+        'ᐇ' -> listOf('o', 'O', 'e', 'E')
+        'ᐈ' -> listOf('e', 'E', 'i', 'I')
+        'ᐊ', 'ᐋ' -> listOf('a', 'A')
+        'ᐌ', 'ᐍ' -> listOf('w', 'W', 'e', 'E')
+        'ᐎ', 'ᐏ', 'ᐐ', 'ᐑ' ->
+            listOf('w', 'W', 'i', 'I')
+        'ᐒ', 'ᐓ', 'ᐔ', 'ᐕ', 'ᐖ' ->
+            listOf('w', 'W', 'o', 'O')
+        'ᐗ', 'ᐘ', 'ᐙ', 'ᐚ', 'ᐛ' ->
+            listOf('w', 'W', 'a', 'A')
+        'ᐜ' -> listOf('a', 'A', 'i', 'I')
+        'ᐝ' -> listOf('w', 'W')
+        'ᐞ', 'ᐟ' -> listOf('\'', '`')
+        'ᐠ' -> listOf('`', '\'')
+        'ᐡ' -> listOf('u', 'U', 'c', 'C')
+        'ᐢ' -> listOf('^', 'A')
+        'ᐣ' -> listOf('c', 'C')
+        'ᐤ' -> listOf('o', 'O', '0')
+        'ᐥ' -> listOf('"', '\'')
+        'ᐦ' -> listOf('h', 'H', '1')
+        'ᐧ' -> listOf('·', '.')
+        else -> null
     }
 
     // Round 46 Area B F4: an invite URL in a name —
@@ -1760,7 +2143,57 @@ object GroupLogic {
             """|scan|live|new|app|tap|vip|qr""" +
             """|sign[-]?in|get[-_]started""" +
             """|invite[-_]me|join[-_]team""" +
-            """|join(?:us|me)|""" +
+            """|join(?:us|me)""" +
+            // Round 59 Area B F3: link / url /
+            // token / key / id / go / in /
+            // portal / door / shortcut / short
+            // / redirect / forward / goto /
+            // add / addme / add-me / letmein /
+            // come / come-in / getin / get-in
+            // / inside / enter-now / signupnow
+            // / register-now / become /
+            // member-now / golden / super /
+            // best / top / first / prime /
+            // elite / royal / shared / common
+            // / general / regular / standard /
+            // basic / gift / reward / bonus /
+            // prize / offer / deal / promotion
+            // / discount / free / click /
+            // press / begin / launch / follow
+            // / follow-me / get / getlink /
+            // get-link / getcode / shortlink /
+            // short-link / mehfil / sangat /
+            // family / friends rode the same
+            // route whole, host and bare.
+            // Long forms ride before the
+            // prefixes they start with;
+            // about / home / page / site /
+            // help / info routes, a bare
+            // lowercase token and a FAKE123
+            // tail still stay.
+            """|promotion|discount|shortcut""" +
+            """|credentials|credential""" +
+            """|session|address|handle""" +
+            """|number""" +
+            """|redirect|letmein|shortlink""" +
+            """|register[-_]now|member[-_]now""" +
+            """|enter[-_]now|follow[-_]me""" +
+            """|get[-_]link|short[-_]link""" +
+            """|come[-_]in|get[-_]in""" +
+            """|add[-_]me|signupnow|inside""" +
+            """|portal|forward|shared|common""" +
+            """|general|regular|standard""" +
+            """|golden|reward|prize|offer""" +
+            """|family|friends|mehfil|sangat""" +
+            """|links|token|super|elite""" +
+            """|royal|basic|bonus|click""" +
+            """|press|begin|launch|follow""" +
+            """|getlink|getcode|become""" +
+            """|link|urls|door|short|goto""" +
+            """|addme|come|getin|best|free""" +
+            """|deal|gift|prime|first""" +
+            """|url|key|add|get|top""" +
+            """|id|go|in|""" +
             INVITE_JOIN_BASE +
             """(?:[-_](?:group|us)|now""" +
             """|[-_]now)?|g|i|r)"""
@@ -1896,6 +2329,27 @@ object GroupLogic {
             """|sign[-_]?in|get[-_]started""" +
             """|invite[-_]me|join[-_]team""" +
             """|join(?:us|me)""" +
+            // Round 59 Area B F3: the param
+            // name is also link / url / go /
+            // in / portal / shortcut /
+            // redirect / add-me / get-in /
+            // golden / best / free / click /
+            // follow / get / mehfil / sangat
+            // / family / friends, and every
+            // *-link name (invite-link /
+            // group-link / join-link /
+            // magic-link / deep-link /
+            // short-link / direct-link and
+            // kin). The equals must follow
+            // the name whole, so a paramx=
+            // name, a non-code value and a
+            // FAKE123 value still stay.
+            """|shortcut|redirect|portal""" +
+            """|golden|mehfil|sangat|family""" +
+            """|friends|follow|click|link""" +
+            """|best|free|url|get|go|in""" +
+            """|add[-_]me|get[-_]in""" +
+            """|[a-z][a-z0-9]*[-_]link""" +
             """|t|k|v|g|i|r""" +
             """|(?:c|%63|%43|С|с))""" +
             """(?:=|%3d)(?:=|%3d)*"""
@@ -2192,6 +2646,36 @@ object GroupLogic {
             """|scan|live|gift|main|refs""" +
             """|code|token|new|app|tap|vip""" +
             """|qr|otp|kod|pin|key|id""" +
+            // Round 59 Area B F3: link / url /
+            // go / in / portal / shortcut /
+            // forward / goto / add / add-me /
+            // come-in / get-in / inside /
+            // joinnow / golden / best / top /
+            // first / prime / elite / royal /
+            // shared / common / general /
+            // standard / basic / prize / deal
+            // / free / click / press / begin
+            // / launch / follow / get /
+            // get-link / mehfil / sangat /
+            // family / friends and every
+            // *-link label ride as the
+            // subdomain too, under the same
+            // guards: about / home / page /
+            // site / help / info subdomains,
+            // a non-code tail and FAKE123
+            // still stay.
+            """|shortcut|forward|joinnow""" +
+            """|portal|inside|shared|common""" +
+            """|general|standard|golden""" +
+            """|family|friends|mehfil|sangat""" +
+            """|follow|launch|elite|royal""" +
+            """|basic|prize|click|press""" +
+            """|begin|link|come[-_]in""" +
+            """|get[-_]in|add[-_]me""" +
+            """|best|free|deal|prime""" +
+            """|first|url|goto|add|get""" +
+            """|top|go|in""" +
+            """|[a-z][a-z0-9]*-link""" +
             """|sign[-]?in|get[-_]started""" +
             """|invite[-_]me|join[-_]team""" +
             """|join(?:us|me)|""" +
@@ -2492,7 +2976,17 @@ object GroupLogic {
             """|enclosed|ready|for|share""" +
             """|forward|send|save|wala""" +
             """|yahi|yehi|sirf|bas|lagana""" +
-            """|likhna|daalna|jayega)""" +
+            """|likhna|daalna|jayega""" +
+            // Round 59 Area B: the new
+            // bridge heads judge an -e-
+            // qualifier whole too.
+            """|this|here|type|padh|yaad""" +
+            """|rakh|le|lagaa|dena|gayi|gya""" +
+            """|sab|aap|tayyar|ban|aa|bata""" +
+            """|sun|suno|dekho|isko|click""" +
+            """|tap|press|open|kholo|khol""" +
+            """|join|shamil|ajao|chalo""" +
+            """|karna|lena|de)""" +
             """(?![a-z0-9])[^\p{L}\p{N}]+""" +
             """(?:[a-z]+[^\p{L}\p{N}]+)*""" +
             INVITE_LABEL_CODE_TOKEN + """)""" +
@@ -2790,6 +3284,32 @@ object GroupLogic {
             """|other|open|main|real|live""" +
             """|plus|free|safe|fast|easy""" +
             """|temp|pro""" +
+            // Round 59 Area B F1: Golden /
+            // Super / Mega / Ultra / Best /
+            // Top / First / Royal / Diamond /
+            // Elite / Prime / Grand / Shared /
+            // Common / General / Regular /
+            // Standard / Basic / Short /
+            // Shortcut / Rapid / Swift /
+            // Express / Urgent / Original /
+            // Genuine / Ultimate / Bonus /
+            // Gift / Reward / Prize / Offer /
+            // Deal / Promo link rode whole.
+            // The prefixes join the one
+            // matrix under the same guard: no
+            // token, a space-only lowercase
+            // token, a glued longer word and
+            // a ?label= param all stay.
+            """|shortcut""" +
+            """|original|ultimate|diamond""" +
+            """|regular|standard|express""" +
+            """|genuine|general|shared""" +
+            """|common|golden|urgent|reward""" +
+            """|super|mega|ultra|royal""" +
+            """|elite|prime|grand|basic""" +
+            """|short|rapid|swift|bonus""" +
+            """|prize|offer|best|first""" +
+            """|gift|deal|promo|top""" +
             """|one[^\p{L}\p{N}]*time)""" +
             """[^\p{L}\p{N}]*""" +
             """(?:pass[^\p{L}\p{N}]*code""" +
@@ -2823,6 +3343,69 @@ object GroupLogic {
             """|circle|halqa|majlis|jamaat""" +
             """|mehfil|sangat|durood|zikr""" +
             """|salam)[^\p{L}\p{N}]*links?""" +
+            // Round 59 Area B F1: the bare
+            // nouns rode whole — Link / Links
+            // / URL / Token / Key / Secret /
+            // Pass / Voucher / Ticket / Coupon
+            // / Number / ID / Entry / Access /
+            // Membership / Joining / Group /
+            // Scan / QR / Credential / Auth /
+            // Session / Gate / Room / Chat /
+            // Channel / Community / Welcome /
+            // Connect / Share / Referral /
+            // Registration / Activation /
+            // Security / Magic / Portal / Door
+            // / Shortcut / Redirect / Address /
+            // Handle / App / Download / Open /
+            // Tap / Click / Press / Enter /
+            // Start / Go / Come and the
+            // phrases Add me / Let me in /
+            // Join us, each with a code token
+            // ("Link: FAKE12"). Same guard as
+            // every label: no token, a
+            // space-only lowercase token, a
+            // glued longer word (linkage /
+            // grouping) and a ?label= param
+            // all stay.
+            """|add[^\p{L}\p{N}]+me""" +
+            """|let[^\p{L}\p{N}]+me""" +
+            """[^\p{L}\p{N}]+in""" +
+            """|join[^\p{L}\p{N}]+us""" +
+            """(?:[^\p{L}\p{N}]+link)?""" +
+            """|aa[^\p{L}\p{N}]+jao|ajao""" +
+            """|shamil[^\p{L}\p{N}]+ho""" +
+            """[^\p{L}\p{N}]+jao""" +
+            // A bare noun glued behind a
+            // hyphen / underscore ("?invite-
+            // link=", "?auth-token=",
+            // "groups_join_button") is a
+            // param / identifier, not a label,
+            // and a slash after it is the
+            // bare route form ("join/fake12",
+            // "group/fake12", "link/fake12"
+            // stay; the route table judges
+            // "link/FAKE12"). Known hyphen
+            // phrases (invite-link, magic-
+            // link, auth-token) still strip
+            // through the matrix above.
+            """|(?<![a-z0-9][-_])(?:links?""" +
+            """|urls?|tokens?""" +
+            """|keys?|secrets?|pass(?:es)?""" +
+            """|vouchers?|tickets?|coupons?""" +
+            """|numbers?|ids?|entries|entry""" +
+            """|access|memberships?|joining""" +
+            """|group|scan|qr|credentials?""" +
+            """|auth|session|gate|room|chat""" +
+            """|channel|community|welcome""" +
+            """|connect|share|referral""" +
+            """|registration|activation""" +
+            """|security|magic|portal|door""" +
+            """|shortcut|redirect|address""" +
+            """|handle|app|download|open""" +
+            """|tap|click|press|enter|start""" +
+            """|go|come|invite|join""" +
+            """|i\.d\.?(?![\p{L}\p{N}]))""" +
+            """(?![/\\])""" +
             """|(?:group[^\p{L}\p{N}]+)?password""" +
             """|pass[^\p{L}\p{N}]*phrase""" +
             """|(?:invite|join|group|dawat""" +
@@ -2999,6 +3582,84 @@ object GroupLogic {
             """|초대[^\p{L}\p{N}]*링크""" +
             """|그룹[^\p{L}\p{N}]*코드""" +
             """|รหัสเชิญ|ลิงก์เชิญ|รหัสกลุ่ม""" +
+            // Round 59 Area B F5: Italian
+            // Codice / Link di invito / del
+            // gruppo, Dutch Uitnodigingslink /
+            // code and Groepslink / code,
+            // Polish Kod zaproszenia / grupy
+            // and Link do grupy, Czech Kód
+            // pozvánky / skupiny and Odkaz na
+            // skupinu, Hungarian Meghívó /
+            // Csoport link / kód, Indonesian
+            // Link undangan / grup, Vietnamese
+            // Link / Mã mời / nhóm, Ukrainian
+            // Код / Посилання запрошення /
+            // групи (folded spellings, case
+            // twins named), Thai ลิงก์กลุ่ม,
+            // Japanese グループリンク, Korean
+            // 그룹 링크, Bengali গ্রুপ কোড,
+            // Punjabi ਗਰੁੱਪ ਲਿੰਕ, Gujarati
+            // ગ્રુપ લિંક, Telugu / Kannada /
+            // Malayalam invite + group link /
+            // code and Sinhala ආරාධනා /
+            // කණ්ඩායම් සබැඳිය / කේතය rode
+            // whole under the same guard as
+            // every label.
+            """|(?:codice|link)""" +
+            """(?:[^\p{L}\p{N}]+(?:di|del))?""" +
+            """[^\p{L}\p{N}]+(?:invito|gruppo)""" +
+            """|codice|odkaz""" +
+            """|uitnodigings(?:link|code)""" +
+            """|groeps(?:link|code)""" +
+            """|kod[^\p{L}\p{N}]+""" +
+            """(?:zaproszenia|grupy)""" +
+            """|link[^\p{L}\p{N}]+""" +
+            """(?:do[^\p{L}\p{N}]+)?""" +
+            """(?:grupy|zaproszenia)""" +
+            """|kod[^\p{L}\p{N}]+""" +
+            """(?:pozvanky|skupiny)""" +
+            """|odkaz[^\p{L}\p{N}]+na""" +
+            """[^\p{L}\p{N}]+(?:skupinu|pozvanku)""" +
+            """|(?:meghivo|csoport)""" +
+            """[^\p{L}\p{N}]*(?:link|kod)""" +
+            """|link[^\p{L}\p{N}]+""" +
+            """(?:undangan|grup)""" +
+            """|(?:link|ma)[^\p{L}\p{N}]+""" +
+            """(?:moi|nhom)""" +
+            """|(?:koд|Koд|KOД)""" +
+            """[^\p{L}\p{N}]+""" +
+            """(?:зaпpoшeння|Зaпpoшeння""" +
+            """|ЗAПPOШEHHЯ|гpuпи|Гpuпи""" +
+            """|ГPУПИ)""" +
+            """|(?:пocилaння|Пocилaння""" +
+            """|ПOCИЛAHHЯ)[^\p{L}\p{N}]+""" +
+            """(?:зaпpoшeння|Зaпpoшeння""" +
+            """|ЗAПPOШEHHЯ|гpuпи|Гpuпи""" +
+            """|ГPУПИ)""" +
+            """|(?:ccылka|Ccылka|CCЫЛKA)""" +
+            """[^\p{L}\p{N}]+""" +
+            """(?:пpиглaшeния|Пpиглaшeния""" +
+            """|ПPИГЛAШEHИЯ|гpuппы|Гpuппы""" +
+            """|ГPУППЫ)""" +
+            """|ลิงก์กลุ่ม|ลิงก์""" +
+            """|(?:グ|ク)ルー(?:プ|フ)リンク""" +
+            """|リンク""" +
+            """|그룹[^\p{L}\p{N}]*링크|링크""" +
+            """|(?:গ্রুপ|আমন্ত্রণ)""" +
+            """[^\p{L}\p{N}]+কোড""" +
+            """|ਗਰੁੱਪ[^\p{L}\p{N}]+""" +
+            """(?:ਲਿੰਕ|ਕੋਡ)""" +
+            """|ગ્રુપ[^\p{L}\p{N}]+""" +
+            """(?:લિંક|કોડ)""" +
+            """|(?:ఆహ్వాన|గ్రూప్)""" +
+            """[^\p{L}\p{N}]+(?:లింక్|కోడ్)""" +
+            """|(?:ಆಹ್ವಾನ|ಗುಂಪು)""" +
+            """[^\p{L}\p{N}]+(?:ಲಿಂಕ್|ಕೋಡ್)""" +
+            """|(?:ക്ഷണ|ഗ്രൂപ്പ്)""" +
+            """[^\p{L}\p{N}]+(?:ലിങ്ക്|കോഡ്)""" +
+            """|(?:ආරාධනා|කණ්ඩායම්)""" +
+            """[^\p{L}\p{N}]+(?:සබැඳිය|කේතය)""" +
+            """|සබැඳිය|කේතය""" +
             """|කෝඩ්|โค้ด)"""
 
     private val INVITE_CODE_LABEL_IN_NAME = Regex(
@@ -3114,7 +3775,168 @@ object GroupLogic {
             // neeche / raha / hai / is).
             // Same guard: a bridge with no
             // code token after it stays.
-            """(?:یہ[^\p{L}\p{N}]+والا""" +
+            // Round 59 Area B F2 bridges:
+            // Code this is / note karna /
+            // note lena / likh kar lo / copy
+            // kar lena / paste kar lo, save /
+            // share / send / forward karna,
+            // bhej do / dena / raha, de raha
+            // hu / de diya / de do / de dena,
+            // mil gayi / gya, lagana, lagaa
+            // lo, daal dena, enter / type /
+            // use / istemal / check kar lo,
+            // dekh / parh / padh lena, yaad
+            // kar lo / yaad rakhna, rakh lo,
+            // le lo, hazir, upar / neeche
+            // diya / likha hai, here is, this
+            // one (is), for all / everybody,
+            // sab / aap ke liye, tayyar (hai)
+            // / ban gaya hai / aa gaya hai,
+            // share / send / forward / copy /
+            // save / note / likh / daal /
+            // laga / enter / use / check kar
+            // diya, dekh / parh liya, bata
+            // raha hu / bata diya, sun lo /
+            // suno / dekho, is ko / isko
+            // lagao / daalo / enter karo /
+            // use karo, click / tap / press
+            // kar do, open kar lo / karo,
+            // kholo / khol lo, join kar lo /
+            // karo / karna, shamil ho jao,
+            // aa jao / ajao, chalo — Kod
+            // twins ride the same branch.
+            // Multi-word bridges ride before
+            // their one-word heads (is / hai /
+            // mil / ye). Same guard: a bridge
+            // with no code token after it
+            // stays.
+            """(?:this[^\p{L}\p{N}]+is""" +
+            """(?![a-z0-9])""" +
+            """|this[^\p{L}\p{N}]+one""" +
+            """(?![a-z0-9])""" +
+            """(?:[^\p{L}\p{N}]+is""" +
+            """(?![a-z0-9]))?""" +
+            """|here[^\p{L}\p{N}]+is""" +
+            """(?![a-z0-9])""" +
+            """|note[^\p{L}\p{N}]+""" +
+            """(?:karna|lena)(?![a-z0-9])""" +
+            """|likh[^\p{L}\p{N}]+kar""" +
+            """[^\p{L}\p{N}]+lo(?![a-z0-9])""" +
+            """|copy[^\p{L}\p{N}]+kar""" +
+            """[^\p{L}\p{N}]+lena""" +
+            """(?![a-z0-9])""" +
+            """|paste[^\p{L}\p{N}]+kar""" +
+            """[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|(?:save|share|send|forward)""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """karna(?![a-z0-9])""" +
+            """|bhej[^\p{L}\p{N}]+""" +
+            """(?:do|dena)(?![a-z0-9])""" +
+            """|bhej[^\p{L}\p{N}]+raha""" +
+            """(?![a-z0-9])""" +
+            """(?:[^\p{L}\p{N}]+""" +
+            """(?:hu|hun|hoon|hai)""" +
+            """(?![a-z0-9]))?""" +
+            """|de[^\p{L}\p{N}]+raha""" +
+            """[^\p{L}\p{N}]+""" +
+            """(?:hu|hun|hoon|hai)""" +
+            """(?![a-z0-9])""" +
+            """|de[^\p{L}\p{N}]+""" +
+            """(?:diya|do|dena)""" +
+            """(?![a-z0-9])""" +
+            """|mil[^\p{L}\p{N}]+""" +
+            """(?:gayi|gya|gai)""" +
+            """(?![a-z0-9])""" +
+            """|lagana(?![a-z0-9])""" +
+            """|(?:lagaa|laga)[^\p{L}\p{N}]+""" +
+            """lo(?![a-z0-9])""" +
+            """|daal[^\p{L}\p{N}]+dena""" +
+            """(?![a-z0-9])""" +
+            """|(?:enter|type|use|istemal""" +
+            """|check)(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+kar""" +
+            """[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|(?:dekh|parh|padh)""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """lena(?![a-z0-9])""" +
+            """|yaad[^\p{L}\p{N}]+kar""" +
+            """[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|yaad[^\p{L}\p{N}]+rakhna""" +
+            """(?![a-z0-9])""" +
+            """|rakh[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|le[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|hazir(?![a-z0-9])""" +
+            """|(?:upar|oopar|neeche)""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """(?:diya|likha)(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+hai""" +
+            """(?![a-z0-9])""" +
+            """|for[^\p{L}\p{N}]+""" +
+            """(?:all|everybody)""" +
+            """(?![a-z0-9])""" +
+            """|(?:sab|aap)[^\p{L}\p{N}]*ke""" +
+            """[^\p{L}\p{N}]+liye""" +
+            """(?![a-z0-9])""" +
+            """|tayyar(?![a-z0-9])""" +
+            """(?:[^\p{L}\p{N}]+hai""" +
+            """(?![a-z0-9]))?""" +
+            """|(?:ban|aa)[^\p{L}\p{N}]+gaya""" +
+            """[^\p{L}\p{N}]+hai""" +
+            """(?![a-z0-9])""" +
+            """|(?:share|send|forward|copy""" +
+            """|save|note|likh|daal|laga""" +
+            """|enter|use|check)""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+kar""" +
+            """[^\p{L}\p{N}]+diya""" +
+            """(?![a-z0-9])""" +
+            """|(?:dekh|parh|padh)""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """liya(?![a-z0-9])""" +
+            """|bata[^\p{L}\p{N}]+raha""" +
+            """[^\p{L}\p{N}]+""" +
+            """(?:hu|hun|hoon|hai)""" +
+            """(?![a-z0-9])""" +
+            """|bata[^\p{L}\p{N}]+diya""" +
+            """(?![a-z0-9])""" +
+            """|sun[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|(?:suno|dekho|kholo|chalo""" +
+            """|ajao)(?![a-z0-9])""" +
+            """|(?:is[^\p{L}\p{N}]+ko|isko)""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """(?:lagao|daalo""" +
+            """|(?:enter|use)[^\p{L}\p{N}]+""" +
+            """karo)(?![a-z0-9])""" +
+            """|(?:click|tap|press)""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+kar""" +
+            """[^\p{L}\p{N}]+do""" +
+            """(?![a-z0-9])""" +
+            """|open[^\p{L}\p{N}]+kar""" +
+            """[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|open[^\p{L}\p{N}]+karo""" +
+            """(?![a-z0-9])""" +
+            """|khol[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|join[^\p{L}\p{N}]+kar""" +
+            """[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|join[^\p{L}\p{N}]+""" +
+            """(?:karo|karna)(?![a-z0-9])""" +
+            """|shamil[^\p{L}\p{N}]+ho""" +
+            """[^\p{L}\p{N}]+jao""" +
+            """(?![a-z0-9])""" +
+            """|aa[^\p{L}\p{N}]+jao""" +
+            """(?![a-z0-9])""" +
+            """|kar[^\p{L}\p{N}]+lo""" +
+            """(?![a-z0-9])""" +
+            """|(?:karo|karna)(?![a-z0-9])""" +
+            """|یہ[^\p{L}\p{N}]+والا""" +
             """[^\p{L}\p{N}]+ہے""" +
             """|یہ[^\p{L}\p{N}]+""" +
             """(?:رہا(?:[^\p{L}\p{N}]+ہے)?""" +
