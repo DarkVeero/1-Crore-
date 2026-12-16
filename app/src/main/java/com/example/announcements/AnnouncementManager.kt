@@ -249,10 +249,26 @@ internal object OrderedIdListStore {
         4_000_000
 
     internal fun parseBoundedStampChars(
+        // Round 51 Area C (F4): [allowHex] is
+        // the UNQUOTED-literal form only —
+        // org.json stringToValue reads a bare
+        // 0x<hex> literal as a Long, while a
+        // quoted "0x<hex>" stays a String and
+        // optLong fails on it. The cheap
+        // scanners pass true for a bare
+        // literal span, never for a string
+        // stamp, so cheap and parser agree.
+        allowHex: Boolean = false,
         next: () -> Char?
     ): Long? {
         var state = 0
         var negative = false
+        var plusSign = false
+        var firstIntAsciiZero = false
+        var hexMode = false
+        var hexDigits = 0
+        val hexSignificant = StringBuilder()
+        var hexOverflow = false
         var intDigits = 0
         val intSignificant = StringBuilder()
         var intOverflow = false
@@ -312,24 +328,50 @@ internal object OrderedIdListStore {
             // their numeric twins parsed. Every
             // stamp path (parser, cheap slot,
             // field scan) reads this judge.
-            val c = when (rawChar) {
-                in '\u06F0'..'\u06F9' ->
-                    '0' + (rawChar - '\u06F0')
-                in '\u0660'..'\u0669' ->
-                    '0' + (rawChar - '\u0660')
-                in '\uFF10'..'\uFF19' ->
-                    '0' + (rawChar - '\uFF10')
+            // Round 51 Area C (F6): EVERY Nd
+            // digit folds (Devanagari
+            // {"seconds":"१७६७२२५६००"},
+            // Gurmukhi, Bengali — the Urdu twin
+            // parsed, these took the default),
+            // plus the fullwidth operators
+            // ＋/．/ｅ/Ｅ ("＋１７６７．５",
+            // fullwidth exponent) and the
+            // Arabic decimal ٫ (U+066B). The
+            // thousands separator ٬ (U+066C)
+            // does NOT fold — its ASCII twin
+            // ',' is no grouping mark in this
+            // judge either, so both stay null.
+            // Supplementary-plane Nd digits
+            // arrive as a BMP Nd carrier char
+            // from the Text/Span suppliers.
+            val c = when {
+                Character.getType(rawChar) ==
+                    Character.DECIMAL_DIGIT_NUMBER
+                        .toInt() ->
+                    '0' + Character.digit(rawChar, 10)
+                rawChar == '\uFF0B' -> '+'
+                rawChar == '\uFF0E' ||
+                    rawChar == '\u066B' -> '.'
+                rawChar == '\uFF45' -> 'e'
+                rawChar == '\uFF25' -> 'E'
                 else -> rawChar
             }
             when (state) {
                 0 -> when {
                     c.isWhitespace() -> Unit
-                    c == '+' -> state = 1
+                    c == '+' -> {
+                        plusSign = true
+                        state = 1
+                    }
                     c == '-' -> {
                         negative = true
                         state = 1
                     }
                     c in '0'..'9' -> {
+                        if (intDigits == 0) {
+                            firstIntAsciiZero =
+                                rawChar == '0'
+                        }
                         intDigit(c)
                         state = 2
                     }
@@ -338,6 +380,10 @@ internal object OrderedIdListStore {
                 }
                 1 -> when {
                     c in '0'..'9' -> {
+                        if (intDigits == 0) {
+                            firstIntAsciiZero =
+                                rawChar == '0'
+                        }
                         intDigit(c)
                         state = 2
                     }
@@ -346,9 +392,46 @@ internal object OrderedIdListStore {
                 }
                 2 -> when {
                     c in '0'..'9' -> intDigit(c)
+                    // Round 51 Area C (F4): bare
+                    // 0x<hex> / -0x<hex> literal
+                    // (org.json Long) — ASCII 0
+                    // only, no '+' sign, bounded
+                    // significant hex digits.
+                    (c == 'x' || c == 'X') &&
+                        allowHex && !plusSign &&
+                        intDigits == 1 &&
+                        firstIntAsciiZero &&
+                        intSignificant.isEmpty() -> {
+                        hexMode = true
+                        state = 8
+                    }
                     c == '.' -> state = 3
                     c == 'e' || c == 'E' -> state = 4
                     c.isWhitespace() -> state = 7
+                    else -> return null
+                }
+                8 -> when {
+                    // ASCII hex only — a folded
+                    // Nd/fullwidth-ｅ digit is no
+                    // org.json hex literal.
+                    rawChar in '0'..'9' ||
+                        rawChar in 'a'..'f' ||
+                        rawChar in 'A'..'F' -> {
+                        hexDigits++
+                        if (hexSignificant.isEmpty() &&
+                            c == '0'
+                        ) {
+                            Unit
+                        } else if (
+                            hexSignificant.length < 16
+                        ) {
+                            hexSignificant.append(c)
+                        } else {
+                            hexOverflow = true
+                        }
+                    }
+                    c.isWhitespace() &&
+                        hexDigits > 0 -> state = 7
                     else -> return null
                 }
                 3 -> when {
@@ -398,6 +481,41 @@ internal object OrderedIdListStore {
                 else -> if (!c.isWhitespace()) {
                     return null
                 }
+            }
+        }
+        if (hexMode) {
+            // Round 51 Area C (F4): hex magnitude
+            // bounded at Long — past it org.json
+            // stringToValue leaves a String and
+            // optLong reads 0, so null here.
+            if (state !in setOf(7, 8) ||
+                hexDigits == 0 || hexOverflow
+            ) {
+                return null
+            }
+            val significant = hexSignificant
+                .toString().uppercase()
+            val limit = if (negative) {
+                "8000000000000000"
+            } else {
+                "7FFFFFFFFFFFFFFF"
+            }
+            if (significant.length == 16 &&
+                significant > limit
+            ) {
+                return null
+            }
+            if (negative &&
+                significant == "8000000000000000"
+            ) {
+                return Long.MIN_VALUE
+            }
+            val magnitude = significant
+                .ifEmpty { "0" }.toLong(16)
+            return if (negative) {
+                -magnitude
+            } else {
+                magnitude
             }
         }
         if (state !in setOf(2, 3, 6, 7) ||
@@ -453,7 +571,10 @@ internal object OrderedIdListStore {
                     }
                 }
     }
-    internal fun parseBoundedStampText(text: String): Long? {
+    internal fun parseBoundedStampText(
+        text: String,
+        allowHex: Boolean = false
+    ): Long? {
         // Round 50 Area C (F6): the shared bound
         // judges here too, so no caller can
         // drift from the cheap judges.
@@ -461,11 +582,32 @@ internal object OrderedIdListStore {
             return null
         }
         var index = 0
-        return parseBoundedStampChars {
-            if (index < text.length) {
-                text[index++]
-            } else {
+        return parseBoundedStampChars(allowHex) {
+            if (index >= text.length) {
                 null
+            } else {
+                // Round 51 Area C (F6): a
+                // supplementary-plane Nd digit
+                // is a surrogate pair — hand the
+                // judge a BMP Nd carrier char
+                // (Devanagari digit) with the
+                // same value; its fold reads it
+                // and the ASCII-0 hex guard
+                // stays honest.
+                val codePoint =
+                    Character.codePointAt(text, index)
+                if (codePoint > 0xFFFF &&
+                    Character.getType(codePoint) ==
+                    Character.DECIMAL_DIGIT_NUMBER
+                        .toInt()
+                ) {
+                    index += 2
+                    '\u0966' + Character.digit(
+                        codePoint, 10
+                    )
+                } else {
+                    text[index++]
+                }
             }
         }
     }
@@ -478,13 +620,14 @@ internal object OrderedIdListStore {
         raw: String,
         start: Int,
         end: Int,
-        decodeEscapes: Boolean
+        decodeEscapes: Boolean,
+        allowHex: Boolean = false
     ): Long? {
         if (end - start > MAX_STAMP_TEXT_CHARS) {
             return null
         }
         var index = start
-        return parseBoundedStampChars {
+        return parseBoundedStampChars(allowHex) {
             if (index >= end) {
                 null
             } else if (decodeEscapes &&
@@ -503,8 +646,52 @@ internal object OrderedIdListStore {
                             } else {
                                 null
                             }
-                        index += 6
-                        code?.toChar() ?: '\u0000'
+                        // Round 51 Area C (F6): an
+                        // escaped surrogate pair
+                        // naming an Nd digit decodes
+                        // to the same carrier the
+                        // literal pair yields, so a
+                        // string stamp judges alike
+                        // however it was written.
+                        val low =
+                            if (code != null &&
+                                code in 0xD800..0xDBFF &&
+                                index + 11 < end &&
+                                raw[index + 6] == '\\' &&
+                                raw[index + 7] == 'u'
+                            ) {
+                                raw.substring(
+                                    index + 8,
+                                    index + 12
+                                ).toIntOrNull(16)
+                            } else {
+                                null
+                            }
+                        val pair = if (code != null &&
+                            low != null &&
+                            low in 0xDC00..0xDFFF
+                        ) {
+                            Character.toCodePoint(
+                                code.toChar(),
+                                low.toChar()
+                            )
+                        } else {
+                            -1
+                        }
+                        if (pair > 0xFFFF &&
+                            Character.getType(pair) ==
+                            Character
+                                .DECIMAL_DIGIT_NUMBER
+                                .toInt()
+                        ) {
+                            index += 12
+                            '\u0966' + Character.digit(
+                                pair, 10
+                            )
+                        } else {
+                            index += 6
+                            code?.toChar() ?: '\u0000'
+                        }
                     }
                     'n' -> {
                         index += 2
@@ -532,7 +719,25 @@ internal object OrderedIdListStore {
                     }
                 }
             } else {
-                raw[index++]
+                // Round 51 Area C (F6): literal
+                // supplementary-plane Nd digit,
+                // same BMP carrier as the text
+                // supplier.
+                val codePoint =
+                    Character.codePointAt(raw, index)
+                if (codePoint > 0xFFFF &&
+                    index + 1 < end &&
+                    Character.getType(codePoint) ==
+                    Character.DECIMAL_DIGIT_NUMBER
+                        .toInt()
+                ) {
+                    index += 2
+                    '\u0966' + Character.digit(
+                        codePoint, 10
+                    )
+                } else {
+                    raw[index++]
+                }
             }
         }
     }
@@ -590,7 +795,8 @@ internal object OrderedIdListStore {
         fun parseStampSpan(
             start: Int,
             end: Int,
-            decodeEscapes: Boolean
+            decodeEscapes: Boolean,
+            allowHex: Boolean = false
         ): Long? =
             // Round 50 Area C (F6): past the
             // shared stamp bound the cheap
@@ -599,9 +805,42 @@ internal object OrderedIdListStore {
                 null
             } else {
                 parseBoundedStampSpan(
-                    raw, start, end, decodeEscapes
+                    raw, start, end, decodeEscapes,
+                    allowHex
                 )
             }
+        // Round 51 Area C (F4): a bare numeric
+        // token's end — a 0x<hex> / -0x<hex>
+        // literal (org.json Long) consumes its
+        // hex digits, anything else the old
+        // decimal charset.
+        fun numericTokenEnd(start: Int): Int {
+            var e = start
+            val hexStart = when {
+                e + 1 < limit && raw[e] == '0' &&
+                    (raw[e + 1] == 'x' ||
+                        raw[e + 1] == 'X') -> e + 2
+                e + 2 < limit && raw[e] == '-' &&
+                    raw[e + 1] == '0' &&
+                    (raw[e + 2] == 'x' ||
+                        raw[e + 2] == 'X') -> e + 3
+                else -> -1
+            }
+            if (hexStart >= 0) {
+                e = hexStart
+                while (e < limit &&
+                    (raw[e] in '0'..'9' ||
+                        raw[e] in 'a'..'f' ||
+                        raw[e] in 'A'..'F')
+                ) e++
+                return e
+            }
+            while (e < limit &&
+                (raw[e] in '0'..'9' ||
+                    raw[e] in "+-.eE")
+            ) e++
+            return e
+        }
         // String token at [start] (a quote): decoded
         // content (null past 64 chars) to end index.
         // Round 46 Area C: cheaper — scan to the
@@ -711,11 +950,28 @@ internal object OrderedIdListStore {
                         while (j < limit &&
                             raw[j].isWhitespace()
                         ) j++
-                        if (j < limit && raw[j] == ':') {
+                        // Round 51 Area C (F4):
+                        // org.json's key separator is
+                        // ':' or '=' with an optional
+                        // '>' ("field"=>123 parses
+                        // there, ranked 0 here).
+                        if (j < limit &&
+                            (raw[j] == ':' ||
+                                raw[j] == '=')
+                        ) {
+                            val equals = raw[j] == '='
                             j++
                             while (j < limit &&
                                 raw[j].isWhitespace()
                             ) j++
+                            if (equals && j < limit &&
+                                raw[j] == '>'
+                            ) {
+                                j++
+                                while (j < limit &&
+                                    raw[j].isWhitespace()
+                                ) j++
+                            }
                             if (j < limit) {
                                 when {
                                     raw[j] == '"' -> {
@@ -810,16 +1066,11 @@ internal object OrderedIdListStore {
                                                     '-') &&
                                                     arrayDepth ==
                                                     1 -> {
-                                                    var e = k
-                                                    while (e <
-                                                        limit &&
-                                                        (raw[e] in
-                                                            '0'..'9' ||
-                                                            raw[e] in
-                                                            "+-.eE")
-                                                    ) e++
+                                                    val e =
+                                                        numericTokenEnd(k)
                                                     parseStampSpan(
-                                                        k, e, false
+                                                        k, e, false,
+                                                        allowHex = true
                                                     )?.let {
                                                         arrayBest =
                                                             maxOf(
@@ -840,15 +1091,13 @@ internal object OrderedIdListStore {
                                         raw[j] == '-') &&
                                         token !in
                                         arrayStampFields -> {
-                                        var e = j
-                                        while (e < limit &&
-                                            (raw[e] in '0'..'9' ||
-                                                raw[e] in "+-.eE")
-                                        ) e++
+                                        val e =
+                                            numericTokenEnd(j)
                                         record(
                                             token,
                                             parseStampSpan(
-                                                j, e, false
+                                                j, e, false,
+                                                allowHex = true
                                             )
                                         )
                                         i = e
@@ -1381,6 +1630,42 @@ internal fun percentEncodeNonAsciiUrlSuffix(
  * outright now; the linkify match stops before
  * them too.
  */
+/**
+ * Round 51 Area C (F7): ONE invisible/format
+ * predicate for the URL validator, the linkify
+ * stop class and the label strip. The Cf class
+ * judges GENERALLY (Character.FORMAT) — tag
+ * characters U+E0001 / U+E0020-U+E007F rode a
+ * URL path through linkify and the validator
+ * and percent-encoded into the opened path
+ * (displayed vs destination differed), and
+ * U+070F / U+0890 / U+0891 / U+08E2 stayed in
+ * QaConfig/Gemini labels, while their Cf kin
+ * already rejected/stripped. ZWNJ/ZWJ are Cf
+ * and already stripped from labels by owner
+ * decision, so the general class changes no
+ * legit label; in a URL every Cf rejects.
+ * The non-Cf invisibles stay enumerated:
+ * Mongolian free variation selectors
+ * U+180B-U+180D, Arabic honorific marks
+ * U+0610-U+0615, the unassigned U+2065,
+ * grapheme joiner, Hangul fillers, specials
+ * and variation selectors.
+ */
+internal fun isInvisibleFormatCodePoint(
+    cp: Int
+): Boolean =
+    Character.getType(cp) ==
+        Character.FORMAT.toInt() ||
+        cp == 0x034F || cp == 0x115F ||
+        cp == 0x1160 || cp == 0x3164 ||
+        cp == 0xFFA0 || cp == 0x2065 ||
+        cp in 0x180B..0x180D ||
+        cp in 0x0610..0x0615 ||
+        cp in 0xFE00..0xFE0F ||
+        cp in 0xFFF0..0xFFFC ||
+        cp in 0xE0100..0xE01EF
+
 internal fun containsUrlBidiControl(url: String): Boolean {
     // Round 42 Area C (F6): the WHOLE invisible /
     // format-control class, not only bidi embeds:
@@ -1396,19 +1681,9 @@ internal fun containsUrlBidiControl(url: String): Boolean {
     var i = 0
     while (i < url.length) {
         val cp = Character.codePointAt(url, i)
-        if (cp == 0x061C || cp == 0x00AD ||
-            cp == 0x034F || cp == 0x115F ||
-            cp == 0x1160 || cp == 0x180E ||
-            cp in 0x200B..0x200F ||
-            cp in 0x202A..0x202E ||
-            cp in 0x2060..0x2064 ||
-            cp in 0x2066..0x206F ||
-            cp == 0x3164 || cp == 0xFEFF ||
-            cp == 0xFFA0 ||
-            cp in 0xFE00..0xFE0F ||
-            cp in 0xFFF0..0xFFFC ||
-            cp in 0xE0100..0xE01EF
-        ) return true
+        if (isInvisibleFormatCodePoint(cp)) {
+            return true
+        }
         i += Character.charCount(cp)
     }
     return false
@@ -1424,10 +1699,9 @@ internal fun stripUrlFormatControls(text: String): String {
     while (i < text.length) {
         val cp = Character.codePointAt(text, i)
         val len = Character.charCount(cp)
-        if (!containsUrlBidiControl(
-                text.substring(i, i + len)
-            )
-        ) out.append(text, i, i + len)
+        if (!isInvisibleFormatCodePoint(cp)) {
+            out.append(text, i, i + len)
+        }
         i += len
     }
     return out.toString()

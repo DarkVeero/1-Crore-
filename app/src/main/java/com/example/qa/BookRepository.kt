@@ -417,7 +417,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // content word beside them
                 // ("unisex knowledge") still
                 // stays raw via the filler rule.
-                "coed", "unisex"
+                "coed", "unisex",
+                // Round 51 Area C (F2): the
+                // remaining natural both-forms —
+                // coeducation / coeducational
+                // (co-educational splits co +
+                // educational, the filler below),
+                // anyone / anybody like everyone.
+                "coeducation", "coeducational",
+                "anyone", "anybody"
             )
             val hasBoth = tokens.any { it in bothWords }
             val boys = audienceWordsMatch(
@@ -472,7 +480,17 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // no filler and stays raw.
                 "class", "co", "ed", "neutral",
                 "har", "kisi", "aam",
-                "ہر", "کسی", "عام"
+                "ہر", "کسی", "عام",
+                // Round 51 Area C (F2): filler
+                // for co-educational, mixed-sex /
+                // both sexes, either gender,
+                // sabhi/sab logon ke liye. A
+                // content word ("general
+                // knowledge", "har teacher")
+                // is still no filler.
+                "educational", "sex", "sexes",
+                "either", "sabhi", "logon", "log",
+                "people"
             )
             // Round 49 Area C: natural both-forms
             // with NO both-word — a quantifier
@@ -495,7 +513,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // "har kisi ke liye", "aam
                 // audience" are both audiences;
                 // "har teacher" stays raw.
-                "har", "aam", "ہر", "عام"
+                "har", "aam", "ہر", "عام",
+                // Round 51 Area C (F2): sabhi
+                // and either quantify like sab /
+                // any — "sabhi ke liye",
+                // "either gender" are both
+                // audiences; "either teacher"
+                // stays raw (content word).
+                "sabhi", "either"
             )
             val naturalBoth =
                 tokens.all {
@@ -516,7 +541,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                         } && tokens.any {
                             it in setOf(
                                 "audience", "gender",
-                                "genders"
+                                "genders",
+                                // Round 51 Area C
+                                // (F2): "public ke
+                                // liye" is both
+                                // audiences like
+                                // "public audience".
+                                "ke", "liye"
                             )
                         }) ||
                         // Round 50 Area C (F3):
@@ -524,8 +555,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                         // "gender neutral" name
                         // both audiences with no
                         // both-word.
+                        // Round 51 Area C (F2):
+                        // "co-educational" likewise.
                         (tokens.any { it == "co" } &&
-                            tokens.any { it == "ed" }) ||
+                            tokens.any {
+                                it == "ed" ||
+                                    it == "educational"
+                            }) ||
                         (tokens.any {
                             it == "gender" ||
                                 it == "genders"
@@ -597,13 +633,24 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // read this table.
             "طالبعلم", "طالب العلم",
             "بوائز", "talaba", "talba", "ladke",
-            "larkay", "larka", "ladka"
+            "larkay", "larka", "ladka",
+            // Round 51 Area C (F2): oblique
+            // plurals, symmetric with the
+            // girls forms below.
+            "ladkon", "larkon"
         )
         internal val GIRLS_AUDIENCE_WORDS = listOf(
             "girls", "girl", "female", "لڑکیوں",
             "لڑکیاں", "لڑکی", "طالبات", "طالبہ",
             "بنات", "خواتین", "گرلز", "talibat",
-            "talibaat", "ladki", "larkiyan", "larki"
+            "talibaat", "ladki", "larkiyan", "larki",
+            // Round 51 Area C (F2): ladkiyan was
+            // missing (only ladki/larkiyan/
+            // larki, and the word boundary
+            // blocks ladki inside it), so
+            // "ladke aur ladkiyan" read
+            // boys-only. Oblique plurals too.
+            "ladkiyan", "ladkiyon", "larkiyon"
         )
 
         // Round 43 Area C: audience words match
@@ -2926,7 +2973,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                         "(?:\\s*(?:" +
                             BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
                             "|,|،)\\s*-?\\d+" +
-                        "(?:\\.\\d+)?)+\\)?"
+                        "(?:\\.\\d+)?)+\\)?" +
+                        // Round 51 Area C (F1): the
+                        // تک postposition strips
+                        // with its range, never
+                        // stranded in the base.
+                        "(?:\\s*تک(?![a-z\\u0600-\\u06FF]))?"
                 ),
                 ""
             ).replace(
@@ -2944,7 +2996,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                         "(?:\\s*(?:" +
                             BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
                             "|,|،)\\s*-?\\d+" +
-                        "(?:\\.\\d+)?)+\\)?[\\s\\-_:]*" +
+                        "(?:\\.\\d+)?)+\\)?" +
+                        // Round 51 Area C (F1):
+                        // reversed تک postposition
+                        // ("3 سے 5 تک جلد") strips
+                        // with its range too.
+                        "(?:\\s*تک(?![a-z\\u0600-\\u06FF]))?" +
+                        "[\\s\\-_:]*" +
                         "(?:$BOOK_VOLUME_REVERSED_WORD_PATTERN)" +
                         "(?![a-z\\u0600-\\u06FF])"
                 ),
@@ -2998,11 +3056,13 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // second" parsed {1,2} but stranded the
         // tail) strip like the parse splits them.
         val sharedSepClassChars =
+            // Round 51 Area C (F5): 、/。 live
+            // in the ONE shared table now, no
+            // private ordinal extra set.
             (SHARED_LABEL_SEPARATOR_CHARS +
                 "\u2212\u2010\u2011\u2012\u2015" +
                 "\uFE63\uFF0D\u2043" +
-                "\u301C\u2053\u223C" +
-                "\u3001\u3002")
+                "\u301C\u2053\u223C")
                 .map { c ->
                     if (c in "\\]^-") "\\$c"
                     else c.toString()
@@ -3048,20 +3108,30 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // operator U+223C) strips like '~'.
             val ordinalSepChars =
                 sharedSepClassChars
+            // Round 51 Area C (F1): strip the
+            // separators the parse now reads —
+            // اور/aur list, سے/se/تک/till/
+            // until/thru/through range — and
+            // the trailing تک postposition
+            // rides in the list span.
+            val ordinalSepWords =
+                "(?:اور|و|تا|سے|تک|wa|and|aur|" +
+                    "ta|to|se|till|until|through|thru)"
             val ordinalSep =
                 "(?:\\s*(?:[$ordinalSepChars]\\s*)+" +
-                    "(?:(?:و|تا|wa|and|ta|to)" +
+                    "(?:$ordinalSepWords" +
                     "(?![a-z\\u0600-\\u06FF])" +
                     "[\\s$ordinalSepChars]*)?" +
-                    "|\\s+(?:(?:و|تا|wa|and|ta|to)" +
+                    "|\\s+(?:$ordinalSepWords" +
                     "(?![a-z\\u0600-\\u06FF])" +
                     "[\\s$ordinalSepChars]*)?" +
-                    "|\\s*(?:و|تا|wa|and|ta|to)" +
+                    "|\\s*$ordinalSepWords" +
                     "(?![a-z\\u0600-\\u06FF])\\s*)"
             val ordinalList =
                 "(?:$BOOK_VOLUME_ORDINAL_PATTERN)" +
                     "(?:$ordinalSep" +
-                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN))*"
+                    "(?:$BOOK_VOLUME_ORDINAL_PATTERN))*" +
+                    "(?:\\s*تک(?![a-z\\u0600-\\u06FF]))?"
             // Round 46 Area C: a parenthesised
             // ordinal list strips whole too —
             // "part (first and second)" /

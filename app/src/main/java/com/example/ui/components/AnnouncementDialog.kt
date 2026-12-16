@@ -141,8 +141,21 @@ import com.example.ui.theme.PureBlack
 // match like the older format ranges, and both
 // https validators reject them outright
 // (containsUrlBidiControl).
+// Round 51 Area C (F7): the stop class mirrors
+// the ONE invisible/format predicate
+// (isInvisibleFormatCodePoint) whole — tag
+// characters U+E0001 / U+E0020-U+E007F rode
+// inside the match, passed the validator and
+// percent-encoded into the opened path;
+// U+180B-U+180D, U+0610-U+0615, U+070F,
+// U+0890/U+0891, U+08E2, U+2065 and the rest
+// of Cf (U+0600-U+0605, U+06DD, supplementary
+// Cf, variation-selector supplement) stop
+// the match too. Stops bite only inside a
+// URL match — legit Urdu announcement text
+// around the link is untouched.
 private val URL_REGEX = Regex(
-    """https://[^\s<>"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\u3001\u3002\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3008-\u3011\u3014-\u301B\u301C\uFE50-\uFE6B\u00B7\u2024\u2025\u2039\u203A\u201A\u201E\u2020\u2021\u2044\u180E\u202A-\u202E\u2066-\u2069\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\uFFF0-\uFFFC]+""",
+    """https://[^\s<>"`\[\]{}|\\^\u060C\u061F\u06D4\u061B\u201C\u201D\u2018\u2019\u00AB\u00BB\u00A0\u1680\u2000-\u200A\u200B-\u200F\u2028\u2029\u202F\u205F\u3000\uFEFF\u2026\u2014\u2013\u2022\u00AD\u061C\u2060-\u2064\u206A-\u206F\u034F\u3001\u3002\uFF01-\uFF0F\uFF1A-\uFF20\uFF3B-\uFF40\uFF5B-\uFF65\u3008-\u3011\u3014-\u301B\u301C\uFE50-\uFE6B\u00B7\u2024\u2025\u2039\u203A\u201A\u201E\u2020\u2021\u2044\u180E\u202A-\u202E\u2066-\u2069\u115F\u1160\u3164\uFFA0\uFE00-\uFE0F\uFFF0-\uFFFC\u0600-\u0605\u0610-\u0615\u06DD\u070F\u0890\u0891\u08E2\u180B-\u180D\u2065\x{110BD}\x{110CD}\x{13430}-\x{1343F}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0001}\x{E0020}-\x{E007F}\x{E0100}-\x{E01EF}]+""",
     RegexOption.IGNORE_CASE
 )
 

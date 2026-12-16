@@ -315,7 +315,20 @@ fun buildAudienceDarjaQuery(
             // (mixed class rides "mixed").
             "coed", "unisex", "neutral",
             "har", "kisi", "aam",
-            "ہر", "کسی", "عام"
+            "ہر", "کسی", "عام",
+            // Round 51 Area C (F2): the new
+            // both-forms must reach the fetch
+            // too — coeducation(al) (the
+            // sequence pattern matches the
+            // hyphenated co-educational),
+            // anyone/anybody, sabhi ke liye,
+            // either gender. mixed-sex rides
+            // "mixed", both sexes rides
+            // "both", public/sab logon ke
+            // liye ride "public"/"sab".
+            "coeducation", "coeducational",
+            "anyone", "anybody", "sabhi",
+            "either"
         )
     )
     val genderClause = sequenceClause(listOf(audience))

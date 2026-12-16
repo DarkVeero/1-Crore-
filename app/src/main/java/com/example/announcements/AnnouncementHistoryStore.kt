@@ -410,7 +410,14 @@ object AnnouncementHistoryStore {
                     // yields zero ids — while this
                     // scan accepted it and ranked
                     // the slot fresh.
-                    c < ' ' -> {
+                    // Round 51 Area C (F4): org.json
+                    // throws ONLY on raw LF/CR in a
+                    // string — a raw tab or other
+                    // control (U+0001) parses and
+                    // yields ids, while this scan
+                    // ranked such a genuine slot
+                    // 0. Only LF/CR are malformed.
+                    c == '\n' || c == '\r' -> {
                         malformed = true
                         onChar(c)
                         index++
@@ -555,17 +562,38 @@ object AnnouncementHistoryStore {
                 if (malformed) return
                 skipWs()
                 if (index >= limit) return
-                if (raw[index] != ':') {
+                // Round 51 Area C (F4): org.json's
+                // key separator is ':' or '=' with
+                // an optional '>' —
+                // {"announcement"={"id":"a1",...}}
+                // parses there and yields ids,
+                // while this scan ranked the slot
+                // malformed/0.
+                if (raw[index] != ':' &&
+                    raw[index] != '='
+                ) {
                     malformed = true
                     return
                 }
+                val equals = raw[index] == '='
                 index++
+                if (equals) {
+                    skipWs()
+                    if (index < limit &&
+                        raw[index] == '>'
+                    ) {
+                        index++
+                    }
+                }
                 onField(key)
                 if (malformed) return
                 skipWs()
                 if (index >= limit) return
                 when (raw[index]) {
-                    ',' -> {
+                    // Round 51 Area C (F4): ';'
+                    // separates fields like ','
+                    // in org.json.
+                    ',', ';' -> {
                         index++
                         skipWs()
                         if (index < limit &&
@@ -629,7 +657,10 @@ object AnnouncementHistoryStore {
                         skipWs()
                         if (index >= limit) return
                         when (raw[index]) {
-                            ',' -> {
+                            // Round 51 Area C (F4):
+                            // ';' separates array
+                            // entries like ','.
+                            ',', ';' -> {
                                 index++
                                 skipWs()
                                 if (index < limit &&
@@ -688,9 +719,17 @@ object AnnouncementHistoryStore {
                 raw[index] in "+-.0123456789" -> {
                     val start = index
                     scanLiteral { }
+                    // Round 51 Area C (F4): a bare
+                    // 0x<hex> literal is a Long in
+                    // org.json (optLong reads the
+                    // millis); the quoted twin
+                    // above stays a String there
+                    // and judges 0, so hex is
+                    // allowed only on this branch.
                     OrderedIdListStore
                         .parseBoundedStampSpan(
-                            raw, start, index, false
+                            raw, start, index, false,
+                            allowHex = true
                         ) ?: 0L
                 }
                 else -> {
@@ -731,8 +770,13 @@ object AnnouncementHistoryStore {
             if (overlong) return null
             val text = sb.toString()
             if (text in setOf("true", "false", "null") ||
+                // Round 51 Area C (F4): a bare
+                // 0x<hex> literal is a Long in
+                // org.json, no String id/title.
                 OrderedIdListStore
-                    .parseBoundedStampText(text) != null
+                    .parseBoundedStampText(
+                        text, allowHex = true
+                    ) != null
             ) {
                 return null
             }
@@ -883,7 +927,9 @@ object AnnouncementHistoryStore {
             skipWs()
             if (index >= limit) break
             when (raw[index]) {
-                ',' -> {
+                // Round 51 Area C (F4): ';'
+                // separates entries like ','.
+                ',', ';' -> {
                     index++
                     skipWs()
                     if (index < limit &&

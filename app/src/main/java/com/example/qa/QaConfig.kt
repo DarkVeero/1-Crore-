@@ -216,19 +216,42 @@ internal fun canonicalLanguageCode(raw: String): String? {
     // on import, and زبان اردو likewise,
     // while اردو زبان already read ur. The
     // prefix drops and the next token judges.
-    val effective =
-        if (tokens.size >= 2 &&
+    val effective = when {
+        // Round 51 Area C (F3): zuban-e-urdu
+        // — the izafat e drops with zuban
+        // (judged before the bare prefix).
+        tokens.size >= 3 &&
+            tokens[0] in setOf("zuban", "zabaan") &&
+            tokens[1] == "e" -> tokens.drop(2)
+        tokens.size >= 2 &&
             tokens[0] in setOf(
                 "\u0627\u0644\u0644\u063a\u06c1",
                 "\u0644\u063a\u06c1",
                 "\u0632\u0628\u0627\u0646",
-                "language", "lang"
-            )
-        ) {
+                // Round 51 Area C (F3): لسان /
+                // اللسان names the language
+                // after it like زبان (لسان اردو
+                // read null).
+                "\u0644\u0633\u0627\u0646",
+                "\u0627\u0644\u0644\u0633\u0627\u0646",
+                "language", "lang",
+                "zuban", "zabaan"
+            ) -> tokens.drop(1)
+        // Round 51 Area C (F3): "medium urdu"
+        // / "in urdu" name the language, but
+        // medium/in are content words — the
+        // prefix drops ONLY in the exact
+        // two-token form, so a longer value
+        // ("in urdu class", "medium english
+        // notes") never canonicalises by a
+        // stray preposition. This judge only
+        // ever sees a language field/config
+        // value, never body text.
+        tokens.size == 2 &&
+            tokens[0] in setOf("medium", "in") ->
             tokens.drop(1)
-        } else {
-            tokens
-        }
+        else -> tokens
+    }
     val base = effective.firstOrNull() ?: return null
     // Round 49 Area C: "Roman Urdu" /
     // رومن اردو is Urdu in Latin script — the
@@ -246,18 +269,33 @@ internal fun canonicalLanguageCode(raw: String): String? {
     }
     return when (base) {
         "ur", "urd", "urdu", "romanurdu",
-        "\u0627\u0631\u062f\u0648" -> "ur"
+        "\u0627\u0631\u062f\u0648",
+        // Round 51 Area C (F3): Arabic names
+        // — اللغة الأردية (folded الاردیہ),
+        // bare أردية (اردیہ) and الأردو
+        // (الاردو) read null while اللغة
+        // العربية already read ar.
+        "\u0627\u0644\u0627\u0631\u062f\u06cc\u06c1",
+        "\u0627\u0631\u062f\u06cc\u06c1",
+        "\u0627\u0644\u0627\u0631\u062f\u0648" -> "ur"
         "en", "eng", "english",
         // Round 49 Area C: angrezi spelling.
         "angrezi", "angreezi",
-        "\u0627\u0646\u06af\u0631\u06cc\u0632\u06cc" -> "en"
+        "\u0627\u0646\u06af\u0631\u06cc\u0632\u06cc",
+        // Round 51 Area C (F3): اللغة
+        // الإنجليزية (folded الانجلیزیہ,
+        // with ج) and bare إنجليزية.
+        "\u0627\u0644\u0627\u0646\u062c\u0644\u06cc\u0632\u06cc\u06c1",
+        "\u0627\u0646\u062c\u0644\u06cc\u0632\u06cc\u06c1" -> "en"
         "ar", "ara", "arabic",
         "\u0639\u0631\u0628\u06cc",
         // Round 49 Area C: العربية (folded
         // العربیہ), with or without a region
         // tail ("العربية (Arabic)").
         "\u0627\u0644\u0639\u0631\u0628\u06cc\u06c1" -> "ar"
-        "ps", "pashto", "pushto",
+        // Round 51 Area C (F3): pashtu
+        // spelling beside pashto/pushto.
+        "ps", "pashto", "pushto", "pashtu",
         // Round 50 Area C (F5): pakhto/pukhto
         // spellings and پختو beside پشتو
         // (Urdu spelling) / پښتو (own script).
@@ -268,7 +306,12 @@ internal fun canonicalLanguageCode(raw: String): String? {
         // own script (ښ, not ش).
         "\u067e\u069a\u062a\u0648" -> "ps"
         "fa", "farsi", "persian",
-        "\u0641\u0627\u0631\u0633\u06cc" -> "fa"
+        "\u0641\u0627\u0631\u0633\u06cc",
+        // Round 51 Area C (F3): Arabic
+        // adjective الفارسية / فارسية,
+        // like the en/ur/ar forms.
+        "\u0627\u0644\u0641\u0627\u0631\u0633\u06cc\u06c1",
+        "\u0641\u0627\u0631\u0633\u06cc\u06c1" -> "fa"
         else -> null
     }
 }

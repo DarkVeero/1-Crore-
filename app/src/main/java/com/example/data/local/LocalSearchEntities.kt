@@ -134,9 +134,25 @@ internal const val MAX_KEYWORD_FOLD_CHARS = 512
 // U+1DC0-U+1DFF, U+0488/U+0489, U+06DE/U+06E9
 // and U+FFFD — طالب\u180Bہ split exactly like
 // the variation selectors before it.
+// Round 51 Area C (F5): the Mn class drops
+// GENERALLY, not range by range — طالب\u08D3ہ
+// (U+08D3-U+08E1 / U+08E3-U+0902), the Cyrillic
+// U+0483-U+0487 and Vedic U+1CD0-U+1CF9 marks
+// split/kept the label exactly like the ranges
+// before them. Safe for Urdu/Arabic text: the
+// fold is search-only (display never touched),
+// airaab already drops, ZWNJ is Cf (dropped on
+// its own rule), and a census of starter v12
+// shows every Mn it carries already sat inside
+// the enumerated ranges below — no shipped
+// word changes fold, only novel marks stop
+// splitting words. The enumerated ranges stay
+// for the non-Mn marks (Me/Cf/letters) in them.
 internal fun isSharedFoldMark(ch: Char): Boolean {
     val code = ch.code
-    return code in 0x064B..0x065F ||
+    return Character.getType(ch) ==
+        Character.NON_SPACING_MARK.toInt() ||
+        code in 0x064B..0x065F ||
         code == 0x0670 || code == 0x0640 ||
         code in 0x06D6..0x06DC ||
         code in 0x06DF..0x06E4 ||
@@ -174,6 +190,11 @@ internal fun isSharedFoldMark(ch: Char): Boolean {
 // wraps a hawala label or an ordinal volume —
 // 〖〗 (U+3016/17), 〘〙, 〚〛, ｢｣ and ⟪⟫ join
 // the pairs Rounds 47-49 landed one at a time.
+// Round 51 Area C (F5): 『』 (U+300E/F), ｟｠
+// (U+FF5F/60), ⟦⟧ (U+27E6/7), ⟨⟩ (U+27E8/9)
+// and the ornate ﴿﴾ (U+FD3F/FD3E — the fold
+// spaces them, the raw hawala wraps in them)
+// join the same one table.
 internal val SHARED_BRACKET_PAIRS:
     List<Pair<Char, Char>> = listOf(
         '(' to ')', '[' to ']', '{' to '}',
@@ -191,7 +212,12 @@ internal val SHARED_BRACKET_PAIRS:
         '\u3018' to '\u3019',
         '\u301A' to '\u301B',
         '\uFF62' to '\uFF63',
-        '\u27EA' to '\u27EB'
+        '\u27EA' to '\u27EB',
+        '\u300E' to '\u300F',
+        '\uFF5F' to '\uFF60',
+        '\u27E6' to '\u27E7',
+        '\u27E8' to '\u27E9',
+        '\uFD3F' to '\uFD3E'
     )
 
 // Round 50 Area C (F4): every separator char
@@ -201,13 +227,23 @@ internal val SHARED_BRACKET_PAIRS:
 // asterisk and backslash (حوالہ/کتاب kept its
 // label, حوالہ / کتاب stranded "/ کتاب") and
 // * # @ % ^ join the colon family.
+// Round 51 Area C (F5): ؟ (U+061F) and its
+// ? / fullwidth twins, ! / ！, • (U+2022),
+// · (U+00B7) and 、/。 (U+3001/2 — the ordinal
+// dedup's private extra set, now shared) join
+// the one table: حوالہ؟کتاب kept its label,
+// حوالہ ؟ کتاب stranded "? کتاب", and a
+// 、/。 hawala never stripped while the ordinal
+// twin did.
 internal const val SHARED_LABEL_SEPARATOR_CHARS =
     ":\uFF1A\uFE55\u06D4.-\u2013\u2014" +
         "\u061B;\uFF1B\u060C,\uFF0C" +
         "=\uFF1D|\uFF5C~\uFF5E" +
         "/\uFF0F_\uFF3F+\uFF0B*\uFF0A" +
         "\\\uFF3C&\uFF06#\uFF03@\uFF20" +
-        "%\uFF05^\uFF3E"
+        "%\uFF05^\uFF3E" +
+        "\u061F?\uFF1F!\uFF01\u2022\u00B7" +
+        "\u3001\u3002"
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -346,6 +382,12 @@ internal fun stripArabicDiacritics(text: String): String =
                 // girls, طالب\u200Bان boys).
                 Character.getType(codePoint) ==
                     Character.FORMAT.toInt() ||
+                    // Round 51 Area C (F5): Mn drops
+                    // generally, supplementary plane
+                    // too (a surrogate pair judged
+                    // Char-wise is Cs, never Mn).
+                    Character.getType(codePoint) ==
+                    Character.NON_SPACING_MARK.toInt() ||
                     codePoint in 0xE0100..0xE01EF ||
                     // Round 50 Area C (F2): the ONE
                     // shared mark predicate (see
@@ -1142,11 +1184,34 @@ internal fun ordinalPairBookVolumeNumbers(
                 // separators — "jild awwal wa doum",
                 // "part first and second" read only
                 // the first ordinal before.
-                word in setOf("و", "wa", "and") &&
-                    values.isNotEmpty() ->
+                // Round 51 Area C (F1): ordinal
+                // parity with the digit side —
+                // حصہ اول اور دوم / "hissa awwal
+                // aur doum" list like and/و, and
+                // حصہ اول سے سوم / اول تک سوم /
+                // "first till/until/thru third"
+                // range like تا/to (the ordinal
+                // side never got سے/اور when the
+                // digit side did). A trailing تک
+                // (اول سے سوم تک) simply ends the
+                // collect, values already ranged.
+                // Round 51 Area C (F1): reversed
+                // collect meets the تک
+                // postposition first (اول سے سوم
+                // تک حصہ) — skip it, the range
+                // behind it still collects.
+                word == "تک" && step < 0 &&
+                    values.isEmpty() ->
                     i += step
-                word in setOf("تا", "ta", "to") &&
-                    values.isNotEmpty() -> {
+                word in setOf(
+                    "و", "wa", "and", "اور", "aur"
+                ) && values.isNotEmpty() ->
+                    i += step
+                word in setOf(
+                    "تا", "ta", "to", "سے", "se",
+                    "تک", "till", "until", "thru",
+                    "through"
+                ) && values.isNotEmpty() -> {
                     rangePending = true
                     i += step
                 }
@@ -1171,20 +1236,46 @@ internal fun ordinalPairBookVolumeNumbers(
  * form — a lone "۵" never equalled the stored "5", and an
  * out-of-range "۹۹۹۹" slipped past looksNumeric (Java \\d is
  * ASCII-only) and displayed as a raw volume label.
+ * Round 29 Area C (P3): fullwidth digits fold too — the
+ * schedule day fields admitted them via Char.isDigit() and
+ * then failed toIntOrNull() with a misleading error.
+ * Round 51 Area C (F6): EVERY Unicode decimal digit (Nd
+ * category) folds, not the three enumerated blocks —
+ * جلد ३ (Devanagari) was no volume 3 while جلد ۳ was, and
+ * Gurmukhi/Bengali/supplementary-plane digits likewise.
+ * The name stays (callers everywhere); the semantics are
+ * now all-Nd. The Arabic decimal separator ٫ (U+066B) and
+ * fullwidth ． fold to '.' so a decimal volume
+ * (جلد ۲٫۵ / ２．５) is judged whole, never truncated to
+ * its integer part. The thousands separator ٬ (U+066C)
+ * deliberately does NOT fold — its ASCII twin ',' is an
+ * unsafe combined separator, never a grouping mark here.
  */
 internal fun normalizeUrduDigits(raw: String): String =
-    raw.map { ch ->
-        when (ch) {
-            in '۰'..'۹' -> ('0' + (ch - '۰'))
-            in '٠'..'٩' -> ('0' + (ch - '٠'))
-            // Round 29 Area C (P3): fullwidth digits fold
-            // too — the schedule day fields admitted them
-            // via Char.isDigit() and then failed
-            // toIntOrNull() with a misleading error.
-            in '０'..'９' -> ('0' + (ch - '０'))
-            else -> ch
+    buildString(raw.length) {
+        var index = 0
+        while (index < raw.length) {
+            val codePoint =
+                Character.codePointAt(raw, index)
+            index += Character.charCount(codePoint)
+            when {
+                Character.getType(codePoint) ==
+                    Character.DECIMAL_DIGIT_NUMBER
+                        .toInt() ->
+                    append(
+                        '0' + Character.digit(
+                            codePoint, 10
+                        )
+                    )
+                codePoint == 0x066B ||
+                    codePoint == 0xFF0E ->
+                    append('.')
+                codePoint > 0xFFFF ->
+                    appendCodePoint(codePoint)
+                else -> append(codePoint.toChar())
+            }
         }
-    }.joinToString("")
+    }
 
 // Round 34 Area C (F3): the whole field is one ordinal
 // word ("دوم" / "doum" / "الأول") — that volume. Two
@@ -1243,13 +1334,29 @@ private fun bareOrdinalVolumeField(clean: String): Int? {
 // a volume range; a digit must follow the
 // separator, so "jild 3 and counting" and
 // "jild 3 today 5" stay single volume 3.
+// Round 51 Area C (F1): تک is a range
+// separator between digits (جلد 3 تک 5) and a
+// postposition after one (جلد 3 سے 5 تک, the
+// trailing strip in combinedVolumeBody);
+// till/until/thru/through range like to;
+// اور/aur/و list like and (جلد 3 اور 4,
+// "jild 3 aur 4" collapsed to volume 3 and
+// import canonicalised the list away); the
+// semicolon family ;/؛/； lists in volume
+// context (جلد 3;4 — unambiguous, unlike the
+// comma, which stays unsafe). The same
+// guards hold: volume word names the phrase
+// in a title/query, a digit must follow the
+// separator ("jild 3 and counting", "jild 3
+// till further notice" stay single).
 internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
     "-|–|—|~|\\uFF5E|\\u301C|\\u2053|\\u223C|" +
         "\\u2212|\\u2010|\\u2011|\\u2012|\\u2015|" +
-        "\\uFE63|\\uFF0D|\\u2043|تا|سے|" +
-        "(?i:to|ta|se)"
+        "\\uFE63|\\uFF0D|\\u2043|تا|سے|تک|" +
+        "(?i:to|ta|se|till|until|through|thru)"
 internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =
-    "/|&|\\+|\\uFF06|\\uFF0B|(?i:and)"
+    "/|&|\\+|\\uFF06|\\uFF0B|;|\\u061B|\\uFF1B|" +
+        "اور|و|(?i:and|aur)"
 internal const val BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN =
     BOOK_VOLUME_LIST_SEPARATOR_PATTERN + "|" +
         BOOK_VOLUME_RANGE_SEPARATOR_PATTERN
@@ -1285,6 +1392,18 @@ private fun combinedVolumeBody(clean: String): String {
         ),
         ""
     ).trim().removeSurrounding("(", ")").trim()
+    // Round 51 Area C (F1): the تک postposition
+    // trails a range ("3 سے 5 تک", "(3 سے 5) تک",
+    // "(3 سے 5 تک)") — strip it (digit/paren
+    // before it only, so a bare تک label keeps
+    // its text) and any parens it was hiding,
+    // or the anchored body match fails and the
+    // prefix capture collapses the range to 3.
+    body = body.replace(
+        Regex("(?<=[\\d)])\\s*تک$"), ""
+    ).trim().removeSurrounding("(", ")").trim()
+        .replace(Regex("(?<=[\\d)])\\s*تک$"), "")
+        .trim()
     return body
 }
 
@@ -1313,7 +1432,11 @@ internal fun combinedBookVolumeNumbers(raw: String?): Set<Int> {
     // single range separator spans; mixed
     // list+range stays unsafe, like slash+hyphen.
     val listSeparators = setOf(
-        "/", "&", "+", "\uFF06", "\uFF0B", "and"
+        "/", "&", "+", "\uFF06", "\uFF0B", "and",
+        // Round 51 Area C (F1): اور/aur/و and
+        // the semicolon family list exactly
+        // their numbers, like and/slash.
+        ";", "\u061B", "\uFF1B", "اور", "و", "aur"
     )
     return when {
         separators.all {
@@ -1456,12 +1579,20 @@ internal fun combinedLikePhraseBody(text: String?): String? {
         "(?:\\s*(?:" +
         BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
         "|,|،)\\s*-?\\d+(?:\\.\\d+)?)+"
+    // Round 51 Area C (F1): the تک postposition
+    // rides in the capture ("جلد 3 سے 5 تک" /
+    // "3 سے 5 تک جلد") — combinedVolumeBody
+    // strips it there, and the dedup strip
+    // consuming the same tail keeps تک out of
+    // the base. A letter after تک (تکلیف) is
+    // content, never the postposition.
+    val takTail = "(?:\\s*تک(?![a-z\\u0600-\\u06FF]))?"
     Regex(
         // Round 39 Area C (F6): جلد نمبر 3/4 extracts
         // like جلد 3/4 (paren stays in the capture).
         "(?i)(?:$BOOK_VOLUME_WORD_PATTERN)" +
             BOOK_VOLUME_WORD_NUMBER_GAP +
-            "(\\(?\\s*(?:$body)\\s*\\)?)"
+            "(\\(?\\s*(?:$body)\\s*\\)?$takTail)"
     ).find(normalized)?.let {
         return it.groupValues.getOrNull(1)?.trim()
     }
@@ -1474,7 +1605,8 @@ internal fun combinedLikePhraseBody(text: String?): String? {
     // (bounded glued: "3/4jild", "(3/4)جلد"), like
     // the word-first colon/glued forms.
     return Regex(
-        "(?i)(\\(?\\s*(?:$body)\\s*\\)?)[\\s\\-_:]*" +
+        "(?i)(\\(?\\s*(?:$body)\\s*\\)?$takTail)" +
+            "[\\s\\-_:]*" +
             "(?:$BOOK_VOLUME_REVERSED_WORD_PATTERN)" +
             "(?![a-z\\u0600-\\u06FF])"
     ).find(normalized)?.groupValues?.getOrNull(1)?.trim()
