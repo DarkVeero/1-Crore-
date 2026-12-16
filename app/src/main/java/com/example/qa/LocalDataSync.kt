@@ -1736,6 +1736,23 @@ object LocalDataSync {
                     "list of references",
                     "فہرست حوالہ جات",
                     "مآخذ", "منابع",
+                    // Round 62 Area C (F12):
+                    // Suggested / Recommended
+                    // reading, Selected /
+                    // Additional references,
+                    // Cited works and the
+                    // Urdu/Arabic kin strip
+                    // like the rest (longer
+                    // forms before their
+                    // prefixes).
+                    "suggested reading",
+                    "recommended reading",
+                    "selected references",
+                    "additional references",
+                    "cited works",
+                    "المآخذ", "المنابع",
+                    "فہرست مراجع",
+                    "قائمة المراجع",
                     "refs", "cited", "see",
                     "vide", "foot-note",
                     "end-note", "source list",
@@ -1822,7 +1839,11 @@ object LocalDataSync {
                     "ملاحظہ",
                     // Round 61 Area C (F12).
                     "فہرست حوالہ جات",
-                    "مآخذ", "منابع" ->
+                    "مآخذ", "منابع",
+                    // Round 62 Area C (F12).
+                    "المآخذ", "المنابع",
+                    "فہرست مراجع",
+                    "قائمة المراجع" ->
                     listOf(
                         listOf("رقم"),
                         listOf("نمبر")
@@ -1851,7 +1872,13 @@ object LocalDataSync {
                     "further references",
                     "works consulted",
                     "select bibliography",
-                    "list of references" ->
+                    "list of references",
+                    // Round 62 Area C (F12).
+                    "suggested reading",
+                    "recommended reading",
+                    "selected references",
+                    "additional references",
+                    "cited works" ->
                         listOf(
                             listOf("number"),
                             listOf("no")
@@ -1894,7 +1921,14 @@ object LocalDataSync {
                         "further references",
                         "works consulted",
                         "select bibliography",
-                        "list of references"
+                        "list of references",
+                        // Round 62 Area C
+                        // (F12).
+                        "suggested reading",
+                        "recommended reading",
+                        "selected references",
+                        "additional references",
+                        "cited works"
                     )
                 ) {
                     at = skipMarks(at + 1)
@@ -2369,7 +2403,12 @@ object LocalDataSync {
                                 // \u2214 / \u2A22
                                 // plus.
                                 cp == 0x2214 ||
-                                cp == 0x2A22 ->
+                                cp == 0x2A22 ||
+                                // Round 62 (F5):
+                                // \u2A23-\u2A28
+                                // plus.
+                                cp in
+                                0x2A23..0x2A28 ->
                                 append('+')
                             cp == 0xFF0D ||
                                 cp == 0x2212 ||
@@ -2403,7 +2442,10 @@ object LocalDataSync {
                                 cp == 0x229D ||
                                 // Round 61 (F5):
                                 // \u2A2A minus.
-                                cp == 0x2A2A ->
+                                cp == 0x2A2A ||
+                                // Round 62 (F5):
+                                // \u2A29 minus.
+                                cp == 0x2A29 ->
                                 append('-')
                             cp == 0xFF0E ||
                                 cp == 0x066B ||
@@ -2577,7 +2619,19 @@ object LocalDataSync {
                 "packageVersion", "release_number", "revision_number",
                 "content_version", "package_version", "release-number",
                 "revision-number", "content-version", "package-version",
-                "manifest_number", "manifest-number"
+                "manifest_number", "manifest-number",
+                // Round 62 Area C (F6):
+                // manifestNumber /
+                // releaseVersion /
+                // buildVersion /
+                // datasetVersion /
+                // bundleVersion and twins,
+                // first present wins.
+                "manifestNumber", "releaseVersion", "buildVersion",
+                "datasetVersion", "bundleVersion", "manifest_number",
+                "release_version", "build_version", "dataset_version",
+                "bundle_version", "manifest-number", "release-version",
+                "build-version", "dataset-version", "bundle-version"
             ),
             0
         ) ?: return null
@@ -2618,7 +2672,13 @@ object LocalDataSync {
                     "asset_url", "asset-url",
                     // Round 61 Area C (F6):
                     // directUrl and twins.
-                    "directUrl", "direct_url", "direct-url"
+                    "directUrl", "direct_url", "direct-url",
+                    // Round 62 Area C (F6):
+                    // contentUrl / bundleUrl /
+                    // packageUrl and twins.
+                    "contentUrl", "bundleUrl", "packageUrl",
+                    "content_url", "bundle_url", "package_url",
+                    "content-url", "bundle-url", "package-url"
                 )
             ).trim()
             // The bundled manifest has no URL (the file is an asset);
@@ -2700,7 +2760,14 @@ object LocalDataSync {
                     "fileSizeBytes", "totalSize", "payloadSize",
                     "octetLength", "file_size_bytes", "total_size",
                     "payload_size", "octet_length", "file-size-bytes",
-                    "total-size", "payload-size", "octet-length"
+                    "total-size", "payload-size", "octet-length",
+                    // Round 62 Area C (F6):
+                    // payloadBytes /
+                    // byteLength /
+                    // downloadSize and twins.
+                    "payloadBytes", "byteLength", "downloadSize",
+                    "payload_bytes", "byte_length", "download_size",
+                    "payload-bytes", "byte-length", "download-size"
                 ),
                 0
             ) ?: return reject()
@@ -2724,7 +2791,16 @@ object LocalDataSync {
                     // sha256Checksum /
                     // contentHash and twins.
                     "sha256Checksum", "contentHash", "sha256_checksum",
-                    "content_hash", "sha256-checksum", "content-hash"
+                    "content_hash", "sha256-checksum", "content-hash",
+                    // Round 62 Area C (F6):
+                    // fileHash /
+                    // checksumSha256 /
+                    // hashSha256 /
+                    // digestSha256 and twins.
+                    "fileHash", "checksumSha256", "hashSha256",
+                    "digestSha256", "file_hash", "checksum_sha256",
+                    "hash_sha256", "digest_sha256", "file-hash",
+                    "checksum-sha256", "hash-sha256", "digest-sha256"
                 )
             )
             if (declaredBytes !in 1..MAX_DATA_FILE_BYTES) return reject()
@@ -2761,7 +2837,13 @@ object LocalDataSync {
                     "packageVersion", "release_number", "revision_number",
                     "content_version", "package_version", "release-number",
                     "revision-number", "content-version", "package-version",
-                    "manifest_number", "manifest-number"
+                    "manifest_number", "manifest-number",
+                    // Round 62 Area C (F6).
+                    "manifestNumber", "releaseVersion", "buildVersion",
+                    "datasetVersion", "bundleVersion", "manifest_number",
+                    "release_version", "build_version", "dataset_version",
+                    "bundle_version", "manifest-number", "release-version",
+                    "build-version", "dataset-version", "bundle-version"
                 ),
                 version
             ) ?: return reject()
@@ -3772,7 +3854,11 @@ object LocalDataSync {
                     // unixSeconds / epoch_sec
                     // are seconds by name.
                     "unixSeconds", "epoch_sec",
-                    "unix_seconds"
+                    "unix_seconds",
+                    // Round 62 Area C (F7):
+                    // timestamp_seconds is
+                    // seconds by name.
+                    "timestamp_seconds"
                 )) {
                     val parsed = secondsMillis(
                         wrappedNumeric(raw.opt(key)),
@@ -3792,7 +3878,12 @@ object LocalDataSync {
                     // epoch_micros /
                     // timestamp_micros snake.
                     "epoch_micros",
-                    "timestamp_micros"
+                    "timestamp_micros",
+                    // Round 62 Area C (F7):
+                    // unixMicros / unix_micros
+                    // are microseconds by
+                    // name.
+                    "unixMicros", "unix_micros"
                 )) {
                     val micros =
                         wrappedNumeric(raw.opt(key))
@@ -4073,6 +4164,12 @@ object LocalDataSync {
             "originated_at" to false,
             "timeCreated" to false,
             "time_created" to false,
+            // Round 62 Area C (F7):
+            // createdTime judges by
+            // magnitude (kebab twin too;
+            // created_time already read).
+            "createdTime" to false,
+            "created-time" to false,
             "timestamp" to false,
             "date" to false,
             "time" to false
@@ -4136,7 +4233,12 @@ object LocalDataSync {
                     // nominal read true.
                     "in_service", "in_effect",
                     "serving", "healthy",
-                    "nominal" -> true
+                    "nominal",
+                    // Round 62 Area C (F7):
+                    // in_operation / on_air /
+                    // functioning read true.
+                    "in_operation", "on_air",
+                    "functioning" -> true
                     "false", "0", "no", "off",
                     "inactive", "disabled",
                     "paused",
@@ -4206,7 +4308,15 @@ object LocalDataSync {
             "isExpired", "is_expired",
             "isRevoked", "is_revoked",
             "isSuspended", "is_suspended",
-            "isPaused", "is_paused"
+            "isPaused", "is_paused",
+            // Round 62 Area C (F7):
+            // isRemoved / isBanned /
+            // isOffline / isDraft invert
+            // too (snake twins too).
+            "isRemoved", "is_removed",
+            "isBanned", "is_banned",
+            "isOffline", "is_offline",
+            "isDraft", "is_draft"
         )) {
             if (!obj.has(key) || obj.isNull(key)) {
                 continue
@@ -4263,7 +4373,12 @@ object LocalDataSync {
                 // nominal are live.
                 "in_service", "in_effect",
                 "serving", "healthy",
-                "nominal" -> Unit
+                "nominal",
+                // Round 62 Area C (F7):
+                // in_operation / on_air /
+                // functioning are live.
+                "in_operation", "on_air",
+                "functioning" -> Unit
                 "paused", "deleted", "retracted",
                 "removed", "draft", "archived",
                 "inactive", "disabled",
@@ -4324,7 +4439,18 @@ object LocalDataSync {
             // (twins too).
             "isAvailable", "is_available",
             "isLive", "is_live",
-            "is_open", "isOpen"
+            "is_open", "isOpen",
+            // Round 62 Area C (F7):
+            // enabledFlag / liveFlag /
+            // availableFlag /
+            // currentlyActive read like
+            // active (twins too).
+            "enabledFlag", "enabled_flag",
+            "liveFlag", "live_flag",
+            "availableFlag",
+            "available_flag",
+            "currentlyActive",
+            "currently_active"
         )) {
             flagValue(key)?.let { return it }
         }

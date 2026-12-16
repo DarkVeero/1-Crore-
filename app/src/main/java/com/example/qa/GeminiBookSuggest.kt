@@ -290,6 +290,41 @@ object GeminiBookSuggest {
                 }
             }
         }
+        // Round 62 Area C (F8): nested
+        // block comments — Julia
+        // #= #= =# =#, Haskell
+        // {- {- -} -}, OCaml
+        // (* (* *) *), D /+ /+ +/ +/
+        // (and Nim #[ #[ ]# ]#,
+        // Racket #| #| |# |#) blank
+        // whole; the first closer
+        // alone ended the mask early
+        // and the shell behind the
+        // inner closer shadowed the
+        // real reply.
+        fun nestedBlockEnd(
+            open: String,
+            close: String,
+            from: Int
+        ): Int {
+            var depth = 1
+            var j = from + open.length
+            while (j < reply.length) {
+                when {
+                    reply.startsWith(open, j) -> {
+                        depth++
+                        j += open.length
+                    }
+                    reply.startsWith(close, j) -> {
+                        depth--
+                        j += close.length
+                        if (depth == 0) return j
+                    }
+                    else -> j++
+                }
+            }
+            return reply.length
+        }
         while (i < reply.length) {
             val c = reply[i]
             val active = quote
@@ -321,16 +356,8 @@ object GeminiBookSuggest {
                 // /* */ — a shell inside one
                 // shadowed the real reply.
                 c == '/' && i + 1 < reply.length &&
-                    reply[i + 1] == '+' -> {
-                    val closeAt = reply.indexOf(
-                        "+/", i + 2
-                    )
-                    if (closeAt < 0) {
-                        reply.length
-                    } else {
-                        closeAt + 2
-                    }
-                }
+                    reply[i + 1] == '+' ->
+                    nestedBlockEnd("/+", "+/", i)
                 c == '{' && i + 1 < reply.length &&
                     reply[i + 1] == '#' -> {
                     val closeAt = reply.indexOf(
@@ -386,9 +413,59 @@ object GeminiBookSuggest {
                 // line form below, which
                 // would eat their openers.
                 c == '#' &&
-                    reply.startsWith("#=", i) -> {
+                    reply.startsWith("#=", i) ->
+                    nestedBlockEnd("#=", "=#", i)
+                // Round 62 Area C (F8):
+                // #[ ]# (Nim), #| |#
+                // (Racket), {{-- --}}
+                // (Blade), {* *} (Smarty)
+                // and %{ %} (MATLAB) block
+                // comments blank like
+                // /* */ — a shell inside
+                // one shadowed the real
+                // reply. Before the #
+                // line form and the {-
+                // Haskell form below,
+                // which would eat their
+                // openers.
+                // CMake #[[ ]] below keeps
+                // its opener — Nim #[ never
+                // claims a #[[ start.
+                c == '#' &&
+                    reply.startsWith("#[", i) &&
+                    !reply.startsWith("#[[", i) ->
+                    nestedBlockEnd("#[", "]#", i)
+                c == '#' &&
+                    reply.startsWith("#|", i) ->
+                    nestedBlockEnd("#|", "|#", i)
+                c == '{' &&
+                    reply.startsWith(
+                        "{{--", i
+                    ) -> {
                     val closeAt = reply.indexOf(
-                        "=#", i + 2
+                        "--}}", i + 4
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 4
+                    }
+                }
+                c == '{' &&
+                    reply.startsWith("{*", i) -> {
+                    val closeAt = reply.indexOf(
+                        "*}", i + 2
+                    )
+                    if (closeAt < 0) {
+                        reply.length
+                    } else {
+                        closeAt + 2
+                    }
+                }
+                c == '%' &&
+                    reply.startsWith("%{", i) -> {
+                    val closeAt = reply.indexOf(
+                        "%}", i + 2
                     )
                     if (closeAt < 0) {
                         reply.length
@@ -467,27 +544,11 @@ object GeminiBookSuggest {
                     }
                 }
                 c == '{' && i + 1 < reply.length &&
-                    reply[i + 1] == '-' -> {
-                    val closeAt = reply.indexOf(
-                        "-}", i + 2
-                    )
-                    if (closeAt < 0) {
-                        reply.length
-                    } else {
-                        closeAt + 2
-                    }
-                }
+                    reply[i + 1] == '-' ->
+                    nestedBlockEnd("{-", "-}", i)
                 c == '(' && i + 1 < reply.length &&
-                    reply[i + 1] == '*' -> {
-                    val closeAt = reply.indexOf(
-                        "*)", i + 2
-                    )
-                    if (closeAt < 0) {
-                        reply.length
-                    } else {
-                        closeAt + 2
-                    }
-                }
+                    reply[i + 1] == '*' ->
+                    nestedBlockEnd("(*", "*)", i)
                 c == '/' && i + 1 < reply.length &&
                     reply[i + 1] == '*' -> {
                     val closeAt = reply.indexOf(
@@ -765,7 +826,14 @@ object GeminiBookSuggest {
         // queryKeywords / concepts name
         // the terms (snake twins too).
         "queryKeywords",
-        "query_keywords", "concepts"
+        "query_keywords", "concepts",
+        // Round 62 Area C (F8):
+        // searchPhrases / keyTerms /
+        // themes name the terms
+        // (snake twins too).
+        "searchPhrases",
+        "search_phrases", "keyTerms",
+        "key_terms", "themes"
     )
     private val GEMINI_ID_KEYS = listOf(
         "ids", "id", "itemIds", "item_ids",
@@ -807,7 +875,30 @@ object GeminiBookSuggest {
         // twins too).
         "titleIds", "title_ids",
         "chosenTitles", "chosen_titles",
-        "hitIds", "hit_ids"
+        "hitIds", "hit_ids",
+        // Round 62 Area C (F8):
+        // suggestedIds /
+        // recommendedIds /
+        // rankedTitles /
+        // orderedTitles / topIds /
+        // relevantIds /
+        // relevantTitles /
+        // matchingIds / finalIds /
+        // outputIds name the ids
+        // (snake twins too).
+        "suggestedIds", "suggested_ids",
+        "recommendedIds",
+        "recommended_ids",
+        "rankedTitles", "ranked_titles",
+        "orderedTitles",
+        "ordered_titles", "topIds",
+        "top_ids", "relevantIds",
+        "relevant_ids",
+        "relevantTitles",
+        "relevant_titles",
+        "matchingIds", "matching_ids",
+        "finalIds", "final_ids",
+        "outputIds", "output_ids"
     )
 
     private fun geminiValuesFor(
@@ -845,7 +936,23 @@ object GeminiBookSuggest {
                             // Round 61 Area C
                             // (F8): ! ? $ % @ # =
                             // separate too.
-                            "!?$%@#=]+"
+                            "!?$%@#=" +
+                            // Round 62 Area C
+                            // (F8): \u061F \u061B,
+                            // the fullwidth
+                            // twins of ! ? $ %
+                            // @ # =, and \u3001
+                            // \u3002 separate
+                            // too. The ASCII dot
+                            // stays OUT — a
+                            // dotted id/title is
+                            // one value.
+                            "\u061F\u061B" +
+                            "\uFF01\uFF1F" +
+                            "\uFF04\uFF05" +
+                            "\uFF20\uFF03" +
+                            "\uFF1D\u3001" +
+                            "\u3002]+"
                     )
                 )
             } else {

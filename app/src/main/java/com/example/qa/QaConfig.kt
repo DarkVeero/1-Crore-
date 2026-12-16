@@ -509,6 +509,25 @@ internal fun canonicalLanguageCode(raw: String): String? {
             (tokens[1] == "zuban" ||
                 tokens[1] == "zabaan") ->
             tokens.drop(2)
+        // Round 62 Area C (F11):
+        // تعلیمی زبان <language> drops
+        // its exact two-word prefix
+        // (roman urdu / رومن اردو tail
+        // too); content after still
+        // null.
+        (tokens.size == 3 ||
+            (tokens.size == 4 &&
+                ((tokens[2] == "roman" &&
+                    tokens[3] == "urdu") ||
+                    (tokens[2] ==
+                        "\u0631\u0648\u0645\u0646" &&
+                        tokens[3] ==
+                        "\u0627\u0631\u062f\u0648")))) &&
+            tokens[0] ==
+            "\u062a\u0639\u0644\u06cc\u0645\u06cc" &&
+            tokens[1] ==
+            "\u0632\u0628\u0627\u0646" ->
+            tokens.drop(2)
         // Round 60 Area C (F11):
         // taleem ki zuban <language>
         // drops its exact three-word
@@ -740,6 +759,9 @@ internal fun canonicalLanguageCode(raw: String): String? {
         // Round 61 Area C (F11):
         // pakhtoo.
         "pakhtoo",
+        // Round 62 Area C (F11):
+        // pukhtoo.
+        "pukhtoo",
         // Round 50 Area C (F5): pakhto/pukhto
         // spellings and پختو beside پشتو
         // (Urdu spelling) / پښتو (own script).
@@ -882,7 +904,19 @@ internal fun parseConfigLanguages(
         "picker_languages",
         "picker-languages",
         "uiLanguages", "ui_languages",
-        "ui-languages"
+        "ui-languages",
+        // Round 62 Area C (F11):
+        // allowedLocales /
+        // permittedLocales read too
+        // (twins too, first present
+        // wins, unrecognised fails
+        // closed).
+        "allowedLocales",
+        "allowed_locales",
+        "allowed-locales",
+        "permittedLocales",
+        "permitted_locales",
+        "permitted-locales"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             raw = data[key]

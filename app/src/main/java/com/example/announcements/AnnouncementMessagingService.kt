@@ -125,6 +125,39 @@ internal fun normalizeFcmTypeForm(
     .replace('\u2013', '_')
     .replace('\u2014', '_')
     .replace('\u2015', '_')
+    // Round 62 Area C (F3): the
+    // unicode spaces 2000-200A /
+    // 202F / 2007 / 205F, soft
+    // hyphen (00AD), minus (2212),
+    // fullwidth hyphen/slash/dot
+    // (FF0D/FF0F/FF0E), fraction
+    // slash (2044), division slash
+    // (2215), one dot leader (2024)
+    // and ideographic full stop
+    // (3002) are the same separator
+    // ("announcement\u202Fdeleted").
+    .replace('\u2000', '_')
+    .replace('\u2001', '_')
+    .replace('\u2002', '_')
+    .replace('\u2003', '_')
+    .replace('\u2004', '_')
+    .replace('\u2005', '_')
+    .replace('\u2006', '_')
+    .replace('\u2007', '_')
+    .replace('\u2008', '_')
+    .replace('\u2009', '_')
+    .replace('\u200A', '_')
+    .replace('\u202F', '_')
+    .replace('\u205F', '_')
+    .replace('\u00AD', '_')
+    .replace('\u2212', '_')
+    .replace('\uFF0D', '_')
+    .replace('\uFF0F', '_')
+    .replace('\u2044', '_')
+    .replace('\u2215', '_')
+    .replace('\u2024', '_')
+    .replace('\uFF0E', '_')
+    .replace('\u3002', '_')
     .replace(Regex("_+"), "_")
     .trim('_')
 
@@ -164,7 +197,16 @@ internal fun fcmRetractKind(
         // too (camel twins).
         "command_type", "commandType",
         "op_type", "opType",
-        "payload_type", "payloadType"
+        "payload_type", "payloadType",
+        // Round 62 Area C (F3):
+        // operation_type /
+        // instruction_type / task_type
+        // carry the form too (camel
+        // twins).
+        "operation_type", "operationType",
+        "instruction_type",
+        "instructionType", "task_type",
+        "taskType"
     )
         .mapNotNull { data[it] }
         .map { normalizeFcmTypeForm(it) }
@@ -330,7 +372,23 @@ internal fun fcmRetractKind(
                 "demolish_announcement", "raze", "razed",
                 "announcement_razed", "announcement_raze", "raze_announcement",
                 "efface", "effaced", "announcement_effaced",
-                "announcement_efface", "efface_announcement"
+                "announcement_efface", "efface_announcement",
+                // Round 62 Area C (F3):
+                // eradicate / exterminate /
+                // vaporize / scrap / nuke
+                // forms delete, announcement
+                // twins too. deactivate
+                // stays OUT — owner
+                // decision.
+                "eradicate", "eradicated", "announcement_eradicated",
+                "announcement_eradicate", "eradicate_announcement", "exterminate",
+                "exterminated", "announcement_exterminated", "announcement_exterminate",
+                "exterminate_announcement", "vaporize", "vaporized",
+                "announcement_vaporized", "announcement_vaporize", "vaporize_announcement",
+                "scrap", "scrapped", "announcement_scrapped",
+                "announcement_scrap", "scrap_announcement", "nuke",
+                "nuked", "announcement_nuked", "announcement_nuke",
+                "nuke_announcement"
             )
         } -> "deleted"
         forms.any {
@@ -427,7 +485,12 @@ internal fun fcmRetractKind(
                 "announcement_hibernate", "hibernate_announcement", "cease",
                 "ceased", "announcement_ceased", "announcement_cease",
                 "cease_announcement", "inactive", "announcement_inactive",
-                "inactive_announcement"
+                "inactive_announcement",
+                // Round 62 Area C (F3):
+                // mothball forms pause,
+                // announcement twins too.
+                "mothball", "mothballed", "announcement_mothballed",
+                "announcement_mothball", "mothball_announcement"
             )
         } -> "paused"
         else -> null
@@ -475,7 +538,16 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         // too (camel twins).
         "command_type", "commandType",
         "op_type", "opType",
-        "payload_type", "payloadType"
+        "payload_type", "payloadType",
+        // Round 62 Area C (F3):
+        // operation_type /
+        // instruction_type / task_type
+        // carry the form too (camel
+        // twins).
+        "operation_type", "operationType",
+        "instruction_type",
+        "instructionType", "task_type",
+        "taskType"
     )
         .mapNotNull { data[it] }
         .any {
@@ -535,7 +607,17 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
                 // get_updates / hard_refresh
                 // wake a sync.
                 "reload_all", "pull_updates",
-                "get_updates", "hard_refresh"
+                "get_updates", "hard_refresh",
+                // Round 62 Area C (F3):
+                // sync_latest / pull_latest /
+                // refresh_latest /
+                // fetch_latest /
+                // check_for_updates wake a
+                // sync.
+                "sync_latest", "pull_latest",
+                "refresh_latest",
+                "fetch_latest",
+                "check_for_updates"
             )
         } ||
     listOf(
@@ -586,7 +668,15 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         "reload_all", "reloadAll",
         "pull_updates", "pullUpdates",
         "get_updates", "getUpdates",
-        "hard_refresh", "hardRefresh"
+        "hard_refresh", "hardRefresh",
+        // Round 62 Area C (F3): the flag
+        // keys beside the type forms.
+        "sync_latest", "syncLatest",
+        "pull_latest", "pullLatest",
+        "refresh_latest", "refreshLatest",
+        "fetch_latest", "fetchLatest",
+        "check_for_updates",
+        "checkForUpdates"
     )
         .any { key ->
             data[key]?.trim()?.lowercase() in
