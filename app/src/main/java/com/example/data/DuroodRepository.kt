@@ -1322,6 +1322,14 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             ),
             invalidIdentityWarning(
                 "counter", outcome.skippedInvalidCounters
+            ),
+            // Round 63 Area A F11: negative
+            // group-ledger days skipped at
+            // encode warn like the other
+            // invalid-identity skips.
+            invalidIdentityWarning(
+                "group history day",
+                outcome.skippedInvalidLedgerDays
             )
         )
         return ExportOutcome(outcome.json, warnings)
@@ -10164,9 +10172,41 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             if (data.containsKey("deletedAtMillis")) {
                 val deletedAt =
                     data["deletedAtMillis"] as? Long
-                if (deletedAt == null || deletedAt < 0L) {
+                // Round 63 Area A F2: an ancient
+                // (1..pre-2000) or far-future
+                // deletedAtMillis is millis poison
+                // like every sibling stamp — it
+                // passed the old null/negative
+                // judge, the rules accepted it
+                // (>= 0 only), and the tombstone
+                // stamp stayed nonsense forever.
+                // A real tombstone (deleted ==
+                // true) heals to the bounded
+                // salvage (ancient reads 0 =
+                // unknown, future caps at now+7d)
+                // so the deletion itself is never
+                // guessed away; without a
+                // tombstone the poison field
+                // deletes, exactly as a negative
+                // one did. 0 stays legit unknown.
+                val poisoned = deletedAt == null ||
+                    deletedAt < 0L ||
+                    deletedAt in
+                    1L until 946_684_800_000L ||
+                    deletedAt > BackupCodec
+                        .maxAllowedMillis(nowMillis)
+                if (poisoned) {
                     fields["deletedAtMillis"] =
-                        FieldValue.delete()
+                        if (data["deleted"] == true &&
+                            deletedAt != null &&
+                            deletedAt > 0L
+                        ) {
+                            boundedCloudMillis(
+                                deletedAt, nowMillis
+                            )
+                        } else {
+                            FieldValue.delete()
+                        }
                 }
             }
             if (cloudTimestampNeedsRepair(

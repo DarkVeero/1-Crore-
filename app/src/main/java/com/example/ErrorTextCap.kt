@@ -252,7 +252,13 @@ internal fun isBoundaryInvisibleNameCodePoint(
         cp in 0x0610..0x0615 ||
         cp in 0xFE00..0xFE0F ||
         cp in 0xFFF0..0xFFFC ||
-        cp in 0xE0100..0xE01EF
+        cp in 0xE0100..0xE01EF ||
+        // Round 63 Area A F7: the whole tag
+        // plane U+E0000-U+E0FFF is boundary
+        // class, not only its variation-
+        // selector subset — "Ali<tag>Rza"
+        // stripped and joined the words.
+        cp in 0xE0000..0xE0FFF
 
 /** A code point that makes a name speakable: not
  *  whitespace, not invisible, not a joiner, and
@@ -355,9 +361,43 @@ internal fun stripInvisibleNameChars(text: String): String {
         // (airaab, variation selectors,
         // honorifics — Mn, not in this class)
         // still strip/ride exactly as before.
+        // Round 63 Area A F7: the previous
+        // base judges by code point, past
+        // any combining marks riding it —
+        // the old last-Char test missed a
+        // supplementary letter (low
+        // surrogate is not letterOrDigit)
+        // and a base carrying airaab
+        // ("Ali<airaab><invisible>Rza"
+        // joined), so no boundary space
+        // landed either way.
+        val prevBaseIsLetterOrDigit = run {
+            var end = out.length
+            var result = false
+            while (end > 0) {
+                val prevCp =
+                    Character.codePointBefore(out, end)
+                val prevType =
+                    Character.getType(prevCp)
+                if (prevType == Character
+                        .NON_SPACING_MARK.toInt() ||
+                    prevType == Character
+                        .ENCLOSING_MARK.toInt() ||
+                    prevType == Character
+                        .COMBINING_SPACING_MARK.toInt()
+                ) {
+                    end -= Character.charCount(prevCp)
+                    continue
+                }
+                result = Character
+                    .isLetterOrDigit(prevCp)
+                break
+            }
+            result
+        }
         if (isBoundaryInvisibleNameCodePoint(cp) &&
             out.isNotEmpty() &&
-            out[out.length - 1].isLetterOrDigit() &&
+            prevBaseIsLetterOrDigit &&
             i + len < text.length &&
             Character.isLetterOrDigit(
                 Character.codePointAt(text, i + len)

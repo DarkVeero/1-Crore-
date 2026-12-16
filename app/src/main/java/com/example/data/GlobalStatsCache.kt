@@ -535,11 +535,39 @@ object GlobalStatsCache {
                 // default locale folded "DISABLED"
                 // to a dotless-i form that matched
                 // no status word.
-                val normalized = span
-                    .filter { ch ->
-                        Character.getType(ch) !=
-                            Character.FORMAT.toInt()
+                // Round 63 Area A F3: Cf / Mn /
+                // tag (U+E0000-U+E0FFF, surrogate
+                // pairs the Char filter missed)
+                // strip ANYWHERE, and fullwidth
+                // letters/punctuation fold to
+                // ASCII — "fal\u0301se", a tag-
+                // split "not sent" and the
+                // fullwidth spelling all read as
+                // SENT. Code-point loop.
+                val normalized = buildString {
+                    var idx = 0
+                    while (idx < span.length) {
+                        val cp = Character
+                            .codePointAt(span, idx)
+                        idx += Character.charCount(cp)
+                        val type = Character.getType(cp)
+                        if (type ==
+                            Character.FORMAT.toInt() ||
+                            type == Character
+                                .NON_SPACING_MARK.toInt() ||
+                            cp in 0xE0000..0xE0FFF
+                        ) {
+                            continue
+                        }
+                        appendCodePoint(
+                            if (cp in 0xFF01..0xFF5E) {
+                                cp - 0xFEE0
+                            } else {
+                                cp
+                            }
+                        )
                     }
+                }
                     .lowercase(Locale.ROOT)
                     // Round 61 Area A F6: collapse
                     // whitespace runs — "never  sent"
@@ -652,6 +680,22 @@ object GlobalStatsCache {
                     "not_posted", "not-posted",
                     "awaiting", "undelivered",
                     "bounced",
+                    // Round 63 Area A F3: the
+                    // remaining not-sent words
+                    // (snake/kebab twins where
+                    // the phrase has one).
+                    "never posted", "never_posted",
+                    "never-posted", "not delivered",
+                    "not_delivered", "not-delivered",
+                    "not yet sent", "not_yet_sent",
+                    "not-yet-sent", "in progress",
+                    "in_progress", "in-progress",
+                    "scheduled", "processing",
+                    "delivery failed",
+                    "delivery_failed",
+                    "delivery-failed", "returned",
+                    "refused", "superseded",
+                    "wiped",
                     "inf", "+inf", "-inf",
                     "infinity", "+infinity",
                     "-infinity"
@@ -672,28 +716,48 @@ object GlobalStatsCache {
     private fun boundedFalseValueSpan(
         raw: String
     ): String? {
+        // Round 63 Area A F3: padding is
+        // Unicode spaces (NBSP / em / ogham /
+        // ideographic and kin — Char
+        // .isWhitespace misses NBSP and the
+        // narrow spaces) plus Cf / Mn / tag
+        // invisibles at the edges — a status
+        // word padded with them never crossed
+        // to its span and read as SENT. The
+        // window bound is unchanged; the scan
+        // is code-point based so a tag
+        // surrogate pair crosses whole.
+        fun isPadding(cp: Int): Boolean {
+            val type = Character.getType(cp)
+            return Character.isWhitespace(cp) ||
+                Character.isSpaceChar(cp) ||
+                type == Character.FORMAT.toInt() ||
+                type ==
+                Character.NON_SPACING_MARK.toInt() ||
+                cp in 0xE0000..0xE0FFF
+        }
         val window = 4_096
         var first = 0
         val firstLimit = minOf(raw.length, window)
-        while (first < firstLimit &&
-            raw[first].isWhitespace()
-        ) {
-            first++
+        while (first < firstLimit) {
+            val cp = Character.codePointAt(raw, first)
+            if (!isPadding(cp)) break
+            first += Character.charCount(cp)
         }
         if (first >= raw.length) return ""
         if (first >= firstLimit) return null
-        var last = raw.length - 1
+        var last = raw.length
         val lastLimit = maxOf(first, raw.length - window)
-        while (last > lastLimit &&
-            raw[last].isWhitespace()
-        ) {
-            last--
+        while (last > lastLimit) {
+            val cp = Character.codePointBefore(raw, last)
+            if (!isPadding(cp)) break
+            last -= Character.charCount(cp)
         }
-        if (raw[last].isWhitespace()) return null
-        if (last - first + 1 > MAX_RAW_NUMERIC_CHARS) {
+        if (last <= first) return null
+        if (last - first > MAX_RAW_NUMERIC_CHARS) {
             return null
         }
-        return raw.substring(first, last + 1)
+        return raw.substring(first, last)
     }
 
     internal fun parseMilestoneAliases(
@@ -704,7 +768,15 @@ object GlobalStatsCache {
             // Round 62 Area A F2: snake/kebab
             // twins of the canonical key.
             "sent_milestones", "sent-milestones",
-            "milestones_sent", "milestones-sent"
+            "milestones_sent", "milestones-sent",
+            // Round 63 Area A F1:
+            // announcedMilestones /
+            // sent_milestone name the same set
+            // (snake/kebab twins too).
+            "announcedMilestones",
+            "announced_milestones",
+            "announced-milestones",
+            "sent_milestone", "sent-milestone"
         )) {
             val raw = data[key] ?: continue
             // Round 56 Area A F7: a string/number
@@ -823,7 +895,11 @@ object GlobalStatsCache {
         } ?: return null
         val userCount = listOf(
             "userCount", "user_count",
-            "user-count"
+            "user-count",
+            // Round 63 Area A F1: totalUsers
+            // names the same count.
+            "totalUsers", "total_users",
+            "total-users"
         ).firstNotNullOfOrNull { key ->
             parseNonNegativeLong(
                 data[key], MAX_GLOBAL_USER_COUNT
@@ -839,20 +915,33 @@ object GlobalStatsCache {
         // now instead of against the poison value.
         val plausibleFetchedAt = fetchedAtMillis
             .takeIf { isPlausibleFetchedAt(it) } ?: 0L
-        val serverUpdatedAtMillis = boundedServerUpdatedAtMillis(
-            listOf(
-                "updatedAtMillis",
-                "updated_at_millis",
-                "updated-at-millis"
-            ).firstNotNullOfOrNull { key ->
-                parseNonNegativeLong(data[key])
-            } ?: 0L,
+        // Round 63 Area A F1: first BOUNDED-
+        // valid updated alias wins — the old
+        // first-parseable chain let an ancient
+        // (1) or far-future canonical parse,
+        // bound to unknown (0), and shadow a
+        // good updated_at beside it, so the
+        // subtitle fell back to fetch age and
+        // hid a dead aggregate. updated_at /
+        // updated-at name the same stamp.
+        val updatedBoundBase =
             if (plausibleFetchedAt > 0L) {
                 plausibleFetchedAt
             } else {
                 System.currentTimeMillis()
             }
-        )
+        val serverUpdatedAtMillis = listOf(
+            "updatedAtMillis",
+            "updated_at_millis",
+            "updated-at-millis",
+            "updated_at", "updated-at"
+        ).firstNotNullOfOrNull { key ->
+            parseNonNegativeLong(data[key])?.let {
+                boundedServerUpdatedAtMillis(
+                    it, updatedBoundBase
+                )
+            }?.takeIf { it > 0L }
+        } ?: 0L
         return GlobalCounterStats(
             totalCount = totalCount,
             userCount = userCount,

@@ -2642,6 +2642,49 @@ internal fun normalizeYearsInputOrNull(
             codePoint == 0x00B3 ||
             codePoint == 0x00B9 ||
             codePoint in 0x2070..0x2079 ||
+            // Round 63 Area A F6: the
+            // remaining operator / numeral
+            // pastes refuse whole like the
+            // sign/slash class — each dropped
+            // silently and invented a plan:
+            // ^ | < > & (fullwidth twins),
+            // subscript digits, circled
+            // digits, Roman numerals,
+            // permille / per-ten-thousand,
+            // small percent, vertical bars,
+            // small semicolon, primes,
+            // multiply / solidus twins.
+            codePoint == '^'.code ||
+            codePoint == 0xFF3E ||
+            codePoint == '|'.code ||
+            codePoint == 0xFF5C ||
+            codePoint == '<'.code ||
+            codePoint == 0xFF1C ||
+            codePoint == '>'.code ||
+            codePoint == 0xFF1E ||
+            codePoint == '&'.code ||
+            codePoint == 0xFF06 ||
+            codePoint in 0x2080..0x209C ||
+            codePoint in 0x2460..0x24FF ||
+            codePoint in 0x2776..0x2793 ||
+            codePoint in 0x1F100..0x1F10A ||
+            codePoint in 0x2160..0x2188 ||
+            codePoint == 0x2030 ||
+            codePoint == 0x2031 ||
+            codePoint == 0xFE6A ||
+            codePoint == 0x00A6 ||
+            codePoint == 0x2016 ||
+            codePoint in 0xFE31..0xFE34 ||
+            codePoint == 0xFE54 ||
+            codePoint in 0x2032..0x2037 ||
+            codePoint == 0x2057 ||
+            codePoint == 0x22C5 ||
+            codePoint == 0x2219 ||
+            codePoint == 0x2A2F ||
+            codePoint == 0x29F8 ||
+            codePoint == 0x29F5 ||
+            codePoint == 0x29F6 ||
+            codePoint == 0x2571 ||
             Character.isLetter(codePoint)
         ) {
             return null

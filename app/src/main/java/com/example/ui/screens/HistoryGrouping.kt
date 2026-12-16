@@ -26,6 +26,8 @@ import com.example.boundedDisplayCount
 import com.example.boundedDisplayDailyTarget
 import com.example.boundedDisplayTotal
 import com.example.parseDateKeyOrNull
+import com.example.saturatingAddLong
+import com.example.data.BackupCodec
 import com.example.data.local.DailyCountEntity
 import com.example.ui.components.formatNumber
 import com.example.ui.theme.AppThemeColors
@@ -45,12 +47,21 @@ import java.util.Locale
 data class HistoryWeekKey(val yearMonth: YearMonth, val week: Int)
 
 /** Week of the month for a date: 1–7 → 1, 8–14 → 2, 15–21 → 3, 22–28 → 4, 29–31 → 5. */
-fun weekOfMonth(date: LocalDate): Int = ((date.dayOfMonth - 1) / 7 + 1).coerceAtMost(5)
+fun weekOfMonth(date: LocalDate): Int =
+    ((date.dayOfMonth - 1) / 7 + 1).coerceIn(1, 5)
 
 /** Short range label for a week block, e.g. "1–7 Dec", "29–31 Dec". */
 fun weekRangeLabel(yearMonth: YearMonth, week: Int): String {
-    val startDay = (week - 1) * 7 + 1
-    val endDay = minOf(week * 7, yearMonth.lengthOfMonth())
+    // Round 63 Area A F10: week label guard
+    // — a corrupt week 0 / 6 / negative
+    // labelled "-6–0 Dec" / "36–31 Dec".
+    // The label clamps to the real 1..5
+    // week blocks, like weekOfMonth.
+    val safeWeek = week.coerceIn(1, 5)
+    val startDay = (safeWeek - 1) * 7 + 1
+    val endDay = minOf(
+        safeWeek * 7, yearMonth.lengthOfMonth()
+    )
     val monthShort = yearMonth.format(DateTimeFormatter.ofPattern("MMM", Locale.US))
     return "$startDay–$endDay $monthShort"
 }
@@ -70,19 +81,50 @@ sealed interface HistoryListItem {
  * Same grouping HistoryScreen has used since Fix 243.
  */
 fun groupHistoryDays(
-    days: List<DailyCountEntity>
+    days: List<DailyCountEntity>,
+    today: LocalDate = LocalDate.now()
 ): Pair<LinkedHashMap<YearMonth, MutableList<DailyCountEntity>>, List<DailyCountEntity>> {
     val months = linkedMapOf<YearMonth, MutableList<DailyCountEntity>>()
     val ungrouped = mutableListOf<DailyCountEntity>()
     for (day in days) {
         // Round 42 Area A F3: length-10 judge before
         // parse; mega keys fall to the flat rows.
-        val yearMonth = parseDateKeyOrNull(day.dateKey)
+        // Round 63 Area A F10: the stats
+        // window (2000-01-01..today+2, the
+        // BackupCodec / validStatsDays
+        // window) judges grouping too — a
+        // future (2999) or ancient (0001)
+        // day grouped into its own year /
+        // month / week headers and fed
+        // their totals, while Stats excluded
+        // it. Out-of-window days trail as
+        // flat rows (never lost, never in a
+        // header total), like unparseable
+        // keys.
+        val yearMonth = day.dateKey
+            .takeIf {
+                BackupCodec.isValidDateKey(it, today)
+            }
+            ?.let { parseDateKeyOrNull(it) }
             ?.let { YearMonth.from(it) }
         if (yearMonth == null) ungrouped.add(day)
         else months.getOrPut(yearMonth) { mutableListOf() }.add(day)
     }
     return months to ungrouped
+}
+
+/** Round 63 Area A F10: header totals
+ *  saturate — sumOf wrapped past
+ *  Long.MAX on a corrupt duplicate-heavy
+ *  list and the header total went
+ *  negative. Each day still clamps via
+ *  [boundedDisplayCount]. Pure. */
+internal fun historyHeaderTotal(
+    days: List<DailyCountEntity>
+): Long = days.fold(0L) { acc, day ->
+    saturatingAddLong(
+        acc, boundedDisplayCount(day.count)
+    )
 }
 
 /**
@@ -111,9 +153,14 @@ fun buildHistoryListItems(
                 // Round 41 Area A F4: header sums use
                 // clamped days (corrupt negative /
                 // Long.MAX day poisoned totals raw).
-                val yearTotal = monthsInYear.sumOf { yearMonth ->
-                    monthsMap.getValue(yearMonth)
-                        .sumOf { boundedDisplayCount(it.count) }
+                val yearTotal = monthsInYear.fold(0L) {
+                    acc, yearMonth ->
+                    saturatingAddLong(
+                        acc,
+                        historyHeaderTotal(
+                            monthsMap.getValue(yearMonth)
+                        )
+                    )
                 }
                 val expanded = year in expandedYears
                 add(HistoryListItem.YearHeader(year, yearTotal, monthsInYear.size, expanded))
@@ -138,7 +185,7 @@ private fun MutableList<HistoryListItem>.addMonth(
     add(
         HistoryListItem.MonthHeader(
             yearMonth,
-            days.sumOf { boundedDisplayCount(it.count) },
+            historyHeaderTotal(days),
             days.size, expanded
         )
     )
@@ -161,9 +208,7 @@ private fun MutableList<HistoryListItem>.addMonth(
             HistoryListItem.WeekHeader(
                 yearMonth = yearMonth,
                 week = week,
-                total = weekDays.sumOf {
-                    boundedDisplayCount(it.count)
-                },
+                total = historyHeaderTotal(weekDays),
                 dayCount = weekDays.size,
                 expanded = weekExpanded
             )

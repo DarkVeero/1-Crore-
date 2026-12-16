@@ -262,6 +262,44 @@ object MilestoneBadgeManager {
                 .replace('\u2236', ':')
                 .replace('\uFE55', ':')
                 .replace('\u02F8', ':')
+                // Round 63 Area A F4: the
+                // remaining colon twins
+                // (presentation / modifier /
+                // ꞉ / sof pasuq) and entry
+                // separators (katakana /
+                // halfwidth middot, hyphenation
+                // point, bullet operator, dot
+                // operator, hyphen bullet)
+                // parse like ':' / ';' — a
+                // stored stamp using one
+                // rejected whole and sync
+                // overwrote the real earned
+                // stamps with now.
+                .replace('\uFE13', ':')
+                .replace('\u02D0', ':')
+                .replace('\uA789', ':')
+                .replace('\u05C3', ':')
+                .replace('\u30FB', ';')
+                .replace('\uFF65', ';')
+                .replace('\u2027', ';')
+                .replace('\u2219', ';')
+                .replace('\u22C5', ';')
+                .replace('\u2043', ';')
+                // Unicode-space padding (NBSP /
+                // em / ogham / ideographic and
+                // kin — trim() misses NBSP)
+                // folds to a plain space, so a
+                // padded tier/millis part
+                // trims and the entry-separator
+                // lookahead below crosses it.
+                .replace(
+                    Regex(
+                        "[\u00A0\u1680" +
+                            "\u2000-\u200A\u202F" +
+                            "\u205F\u3000]"
+                    ),
+                    " "
+                )
                 // Fullwidth / Arabic comma and
                 // space separate entries only
                 // when a tier label follows
@@ -273,7 +311,12 @@ object MilestoneBadgeManager {
                 // rejects there.
                 .replace(
                     Regex(
-                        "[,\\uFF0C\\u060C ]" +
+                        // Round 63 Area A F4: the
+                        // ideographic comma
+                        // separates entries under
+                        // the same tier-label
+                        // lookahead.
+                        "[,\\uFF0C\\u060C\\u3001 ]" +
                             "(?=\\s*[0-9]{1,3}\\s*:)"
                     ),
                     ";"
@@ -299,7 +342,19 @@ object MilestoneBadgeManager {
                         millis, nowMillis
                     )
                 ) {
-                    result[tier] = millis
+                    // Round 63 Area A F4: a
+                    // duplicate tier keeps the
+                    // EARLIEST stamp — the last
+                    // copy won, so a re-saved /
+                    // merged store moved the
+                    // earned date later than the
+                    // day the badge was earned.
+                    val previous = result[tier]
+                    if (previous == null ||
+                        millis < previous
+                    ) {
+                        result[tier] = millis
+                    }
                 }
             }
         }

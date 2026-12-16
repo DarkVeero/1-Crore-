@@ -482,7 +482,12 @@ class DriveVersionJsonUpdateSource(
                     "versionCode", "version_code",
                     // Round 62 Area A F10: kebab
                     // twin, same first-valid judge.
-                    "version-code"
+                    "version-code",
+                    // Round 63 Area A F9:
+                    // buildNumber names the same
+                    // code (snake/kebab twins).
+                    "buildNumber", "build_number",
+                    "build-number"
                 ).firstNotNullOfOrNull { key ->
                     BackupCodec.boundedInt(
                         obj, key, 1..Int.MAX_VALUE
@@ -559,7 +564,15 @@ class DriveVersionJsonUpdateSource(
                 // shadow a good twin.
                 val changelog = listOf(
                     "changelog", "releaseNotes",
-                    "release_notes", "release-notes"
+                    "release_notes", "release-notes",
+                    // Round 63 Area A F9: whatsNew
+                    // / changeLog / notes name the
+                    // same text (snake/kebab
+                    // twins).
+                    "whatsNew", "whats_new",
+                    "whats-new", "changeLog",
+                    "change_log", "change-log",
+                    "notes"
                 ).firstNotNullOfOrNull { key ->
                     capUpdateText(
                         stripUrlFormatControls(
@@ -568,19 +581,54 @@ class DriveVersionJsonUpdateSource(
                         MAX_CHANGELOG_CHARS
                     ).takeIf { it.isNotEmpty() }
                 }.orEmpty()
-                val isForced = obj.optBoolean("isForced", false) ||
-                    obj.optBoolean("forced", false) ||
-                    obj.optBoolean("critical", false) ||
-                    obj.optBoolean("isDataSafetyOrCritical", false) ||
+                // Round 63 Area A F9: mandatory
+                // / forceUpdate / isMandatory /
+                // is_critical / critical_update
+                // name the same flag, and the
+                // VALUE coerces like a console
+                // writes it — optBoolean read
+                // only a JSON boolean / "true",
+                // so 1, "yes", "forced" and an
+                // object wrapper
+                // ({"value": true}) all read
+                // optional. Only an explicit
+                // true form forces; anything
+                // else stays optional.
+                fun forcedFlag(raw: Any?): Boolean =
+                    when (raw) {
+                        is Boolean -> raw
+                        is Number ->
+                            raw.toDouble() == 1.0
+                        is String -> raw.trim()
+                            .lowercase(Locale.US) in
+                            setOf(
+                                "true", "yes", "1",
+                                "forced", "mandatory",
+                                "critical"
+                            )
+                        is JSONObject -> listOf(
+                            "value", "enabled",
+                            "forced", "mandatory"
+                        ).any { forcedFlag(raw.opt(it)) }
+                        else -> false
+                    }
+                val isForced = listOf(
+                    "isForced", "forced", "critical",
+                    "isDataSafetyOrCritical",
                     // Round 62 Area A F10: snake /
-                    // kebab forced twins — a forced
-                    // update written is_forced /
-                    // forced_update read optional.
-                    obj.optBoolean("is_forced", false) ||
-                    obj.optBoolean("is-forced", false) ||
-                    obj.optBoolean("forcedUpdate", false) ||
-                    obj.optBoolean("forced_update", false) ||
-                    obj.optBoolean("forced-update", false)
+                    // kebab forced twins.
+                    "is_forced", "is-forced",
+                    "forcedUpdate", "forced_update",
+                    "forced-update",
+                    "mandatory", "forceUpdate",
+                    "force_update", "force-update",
+                    "isMandatory", "is_mandatory",
+                    "is-mandatory", "is_critical",
+                    "isCritical", "is-critical",
+                    "critical_update",
+                    "criticalUpdate",
+                    "critical-update"
+                ).any { forcedFlag(obj.opt(it)) }
                 // Round 1 U-P2-3: expected release fingerprint. A malformed
                 // value is ignored (null) instead of failing the whole check,
                 // so an older or hand-written version.json still works.
@@ -598,7 +646,16 @@ class DriveVersionJsonUpdateSource(
                     "sha_256", "apk_sha256",
                     // Round 62 Area A F10: kebab
                     // sha-256 twin.
-                    "sha-256", "apk-sha256"
+                    "sha-256", "apk-sha256",
+                    // Round 63 Area A F9:
+                    // apk-sha-256 / fingerprint /
+                    // certificateSha256 name the
+                    // same digest (twins too).
+                    "apk-sha-256", "fingerprint",
+                    "certificateSha256",
+                    "certificate_sha256",
+                    "certificate-sha256",
+                    "certificate_sha_256"
                 ).firstNotNullOfOrNull { key ->
                     // Round 62 Area A F10: format
                     // controls (an RLO riding the
@@ -609,8 +666,22 @@ class DriveVersionJsonUpdateSource(
                     // dropped whole.
                     stripUrlFormatControls(
                         obj.optString(key, "")
-                    ).trim()
+                    ).trim {
+                        it.isWhitespace() ||
+                            it == '\u00A0' ||
+                            it == '\u3000'
+                    }
                         .lowercase(Locale.US)
+                        // Round 63 Area A F9:
+                        // fullwidth hex folds to
+                        // ASCII before the judge.
+                        .map { ch ->
+                            if (ch in '\uFF01'..'\uFF5E') {
+                                ch - 0xFEE0
+                            } else {
+                                ch
+                            }
+                        }.joinToString("")
                         .let { candidate ->
                             // Round 61 Area A F9:
                             // a colon-separated
@@ -657,6 +728,44 @@ class DriveVersionJsonUpdateSource(
                                     )
                                 ) -> candidate
                                     .replace("-", "")
+                                // Round 63 Area A F9:
+                                // underscore / dot /
+                                // NBSP / tab / fullwidth
+                                // separators and the
+                                // 8-hex x 8-group print
+                                // read as the plain hex;
+                                // any other shape still
+                                // drops to null.
+                                candidate.matches(
+                                    Regex(
+                                        "[0-9a-f]{2}" +
+                                            "([_." +
+                                            "\u00A0\t" +
+                                            "\u3000\uFF1A]" +
+                                            "[0-9a-f]{2}){31}"
+                                    )
+                                ) -> candidate.replace(
+                                    Regex(
+                                        "[_." +
+                                            "\u00A0\t" +
+                                            "\u3000\uFF1A]"
+                                    ),
+                                    ""
+                                )
+                                candidate.matches(
+                                    Regex(
+                                        "[0-9a-f]{8}" +
+                                            "([:_." +
+                                            " \u00A0\t-]" +
+                                            "[0-9a-f]{8}){7}"
+                                    )
+                                ) -> candidate.replace(
+                                    Regex(
+                                        "[:_." +
+                                            " \u00A0\t-]"
+                                    ),
+                                    ""
+                                )
                                 else -> null
                             }
                         }
@@ -692,7 +801,14 @@ class DriveVersionJsonUpdateSource(
                     // kebab size twins, same
                     // first-valid judge.
                     "size_bytes", "apk_size_bytes",
-                    "size-bytes", "apk-size-bytes"
+                    "size-bytes", "apk-size-bytes",
+                    // Round 63 Area A F9: apkSize
+                    // / fileSizeBytes name the
+                    // same size (twins too).
+                    "apkSize", "apk_size", "apk-size",
+                    "fileSizeBytes",
+                    "file_size_bytes",
+                    "file-size-bytes"
                 ).firstNotNullOfOrNull { key ->
                     BackupCodec.boundedLong(
                         obj, key,

@@ -247,7 +247,21 @@ internal fun parseAiEnabled(data: Map<String, Any?>): Boolean {
         "allowAI", "gemini_switch",
         "geminiSwitch", "gemini-switch",
         "ai_allowed", "aiAllowed",
-        "ai-allowed"
+        "ai-allowed",
+        // Round 63 Area A F8: isAIEnabled /
+        // isGeminiEnabled / geminiToggle /
+        // ai_enable / geminiAllowed /
+        // AiEnabled name the same switch
+        // (snake/kebab twins too) — an
+        // explicit OFF under any of them
+        // was ignored and AI failed OPEN.
+        "isAIEnabled", "isGeminiEnabled",
+        "is_gemini_enabled",
+        "is-gemini-enabled", "geminiToggle",
+        "gemini_toggle", "gemini-toggle",
+        "ai_enable", "ai-enable",
+        "geminiAllowed", "gemini_allowed",
+        "gemini-allowed", "AiEnabled"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             return data[key] as? Boolean ?: false
@@ -916,7 +930,34 @@ internal fun parseConfigLanguages(
         "allowed-locales",
         "permittedLocales",
         "permitted_locales",
-        "permitted-locales"
+        "permitted-locales",
+        // Round 63 Area A F8:
+        // displayLanguages /
+        // interfaceLanguages /
+        // appLanguages / selectedLanguages
+        // / selectedLocales read too
+        // (snake/kebab twins, plus the
+        // kebab twins of the earlier
+        // language keys), first present
+        // wins, unrecognised fails closed.
+        // Bare "display" / "app" /
+        // "selected" stay OUT.
+        "displayLanguages",
+        "display_languages",
+        "display-languages",
+        "interfaceLanguages",
+        "interface_languages",
+        "interface-languages",
+        "appLanguages", "app_languages",
+        "app-languages", "selectedLanguages",
+        "selected_languages",
+        "selected-languages",
+        "selectedLocales", "selected_locales",
+        "selected-locales",
+        "language-codes", "supported-langs",
+        "available-languages",
+        "enabled-languages", "language-list",
+        "available-langs"
     )) {
         if (data.containsKey(key) && data[key] != null) {
             raw = data[key]
@@ -986,7 +1027,28 @@ internal fun parseConfigLanguages(
             "\\u00AB\\u00BB\\u2039\\u203A" +
             "\\u2027" +
             "\\uFF08\\uFF09\\uFF3B\\uFF3D" +
-            "\\uFF5B\\uFF5D\\uFF1C\\uFF1E]+"
+            "\\uFF5B\\uFF5D\\uFF1C\\uFF1E" +
+            // Round 63 Area A F8: fullwidth
+            // ^ / ` / $ / \\ / small forms,
+            // the remaining arrows, multiply
+            // / divide / ratio / small-colon
+            // twins and the presentation /
+            // angle brackets separate too —
+            // "ur\u22C5en" / "ur\u00F7en" /
+            // "ur\u2236en" / "ur\uFE55en" read
+            // as one entry and dropped en.
+            "\\uFF3E\\uFF40\\uFF04\\uFF3C" +
+            "\\uFF5F\\uFF60\\uFE5F\\uFE60" +
+            "\\u21D0-\\u21D4\\u27F5-\\u27F7" +
+            "\\u2B05\\u27A1\\u21A6\\u21AA" +
+            "\\u21E6-\\u21E8\\u2934\\u2935" +
+            "\\u22C5\\u2219\\u2A2F" +
+            "\\u00F7\\u2215\\u2044\\u29F8" +
+            "\\u2236\\u02F8\\uFE13\\uA789" +
+            "\\u05C3\\uFE55" +
+            "\\uFE59-\\uFE5E\\u3014-\\u301B" +
+            "\\uFF62\\uFF63\\u27E6-\\u27EB" +
+            "\\u2985\\u2986]+"
     )
     val entries: List<*> = when (raw) {
         is List<*> -> raw

@@ -83,7 +83,17 @@ service cloud.firestore {
              // Fix 121 (Round 7 delete redesign): the account-deletion
              // tombstone. Optional so older clients keep working.
              (!('deleted' in data) || data.deleted is bool) &&
-             (!('deletedAtMillis' in data) || (data.deletedAtMillis is int && data.deletedAtMillis >= 0)) &&
+             // Round 63 Area A F2 (DEPLOY PENDING): deletedAtMillis
+             // millis poison — >= 0 alone accepted an ancient (1) or
+             // far-future (Long.MAX) tombstone stamp forever. 0 =
+             // unknown stays legit; a real stamp floors at 2000 and
+             // caps at request.time + 7d, the client heal bound
+             // (cloudProfileRepairFields heals/deletes the poison,
+             // so the incoming whole doc passes this arm).
+             (!('deletedAtMillis' in data) || (data.deletedAtMillis is int &&
+               (data.deletedAtMillis == 0 ||
+                (data.deletedAtMillis >= 946684800000 &&
+                 data.deletedAtMillis <= request.time.toMillis() + 604800000)))) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }

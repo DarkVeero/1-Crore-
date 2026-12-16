@@ -204,15 +204,29 @@ object BackupCodec {
         // from its ends. Same result, bounded by
         // the two padding runs; no copy until the
         // span is judged within cap.
+        // Round 63 Area A F5: Unicode-space
+        // padding (NBSP / narrow NBSP /
+        // ideographic space — Char
+        // .isWhitespace misses them) crosses
+        // like ASCII padding: a backup date /
+        // id / app tag / integer padded with
+        // NBSP kept it in the span and
+        // rejected whole (the date/id/tag
+        // judges and the grouped-integer
+        // parse all read this span).
+        fun isPadding(ch: Char): Boolean =
+            ch.isWhitespace() ||
+                ch == '\u00A0' || ch == '\u202F' ||
+                ch == '\u3000' || ch == '\uFEFF'
         var first = 0
         while (first < raw.length &&
-            raw[first].isWhitespace()
+            isPadding(raw[first])
         ) {
             first++
         }
         if (first >= raw.length) return ""
         var last = raw.length - 1
-        while (last > first && raw[last].isWhitespace()) {
+        while (last > first && isPadding(raw[last])) {
             last--
         }
         if (last - first + 1 > maxSpanChars) return null
@@ -339,6 +353,18 @@ object BackupCodec {
                     // validation above still
                     // refuses a decimal comma.
                     ch == '\uFF07' || ch == '\u060C' ||
+                    // Round 63 Area A F5: modifier
+                    // apostrophe / left quote /
+                    // fullwidth underscore / prime
+                    // / modifier prime group like
+                    // the apostrophe / underscore
+                    // twins — "1\u02BC000" /
+                    // "1\uFF3F000" rejected whole.
+                    // Group-size validation still
+                    // refuses a decimal shape.
+                    ch == '\u02BC' || ch == '\u2018' ||
+                    ch == '\uFF3F' || ch == '\u2032' ||
+                    ch == '\u02B9' ||
                     ch == '\u1680' ||
                     ch in '\u2000'..'\u200A' ||
                     ch == '\u205F' ||
@@ -783,11 +809,16 @@ object BackupCodec {
     data class EncodeOutcome(
         val json: String,
         val skippedInvalidDays: Int,
-        val skippedInvalidCounters: Int
+        val skippedInvalidCounters: Int,
+        // Round 63 Area A F11: negative
+        // group-ledger days skipped at
+        // encode (see encodeWithOutcome).
+        val skippedInvalidLedgerDays: Int = 0
     ) {
         val skippedInvalidTotal: Int
             get() = skippedInvalidDays +
-                skippedInvalidCounters
+                skippedInvalidCounters +
+                skippedInvalidLedgerDays
     }
 
     /** Strict encode: an invalid-identity row fails
@@ -945,13 +976,31 @@ object BackupCodec {
                 "Cannot export backup: a group name is invalid."
             }
         }
+        // Round 63 Area A F11: a NEGATIVE
+        // ledger day was skipped silently at
+        // encode (count <= 0 continue) — the
+        // export reported plain success
+        // while a corrupt group-history row
+        // vanished, unlike every other
+        // invalid-identity skip, which is
+        // counted and warned. Negative days
+        // now count into the skipped total
+        // (strict encode refuses, the export
+        // path warns); a ZERO day is no
+        // count at all and still skips
+        // uncounted, matching decode below.
+        var skippedInvalidLedgerDays = 0
         for ((gid, daysMap) in groupDailyLedger) {
             require(isValidId(gid)) { "Cannot export backup: a group history has an invalid id." }
             require(daysMap.size <= MAX_BACKUP_LEDGER_DAYS_PER_GROUP) {
                 "Cannot export backup: a group history is too large."
             }
             for ((dateKey, count) in daysMap) {
-                if (count <= 0L) continue
+                if (count < 0L) {
+                    skippedInvalidLedgerDays++
+                    continue
+                }
+                if (count == 0L) continue
                 require(isValidDateKey(dateKey) && count <= MAX_COUNT) {
                     "Cannot export backup: group history for ${capErrorDetailText(dateKey, 40)} is invalid or over the supported maximum."
                 }
@@ -1067,7 +1116,9 @@ object BackupCodec {
         return EncodeOutcome(
             json = encoded,
             skippedInvalidDays = skippedInvalidDays,
-            skippedInvalidCounters = skippedInvalidCounters
+            skippedInvalidCounters = skippedInvalidCounters,
+            skippedInvalidLedgerDays =
+                skippedInvalidLedgerDays
         )
     }
 
@@ -1464,9 +1515,28 @@ object BackupCodec {
                                 droppedLedgerDays++
                                 continue
                             }
-                            val count = boundedLong(
-                                daysObj, dateKey, 1L..MAX_COUNT
+                            // Round 63 Area A F11: a
+                            // zero ledger day is no
+                            // count — skipped
+                            // uncounted, like encode
+                            // writes it (absent). It
+                            // counted as dropped
+                            // work, so a clean
+                            // restore warned about a
+                            // loss that never
+                            // existed. A negative
+                            // day still drops+counts.
+                            val rawCount = boundedLong(
+                                daysObj, dateKey,
+                                Long.MIN_VALUE / 4..MAX_COUNT
                             )
+                            if (rawCount == 0L &&
+                                isValidDateKey(dateKey)
+                            ) {
+                                continue
+                            }
+                            val count = rawCount
+                                ?.takeIf { it >= 1L }
                             if (isValidDateKey(dateKey) && count != null) {
                                 put(dateKey, count)
                             } else {
@@ -1668,10 +1738,34 @@ object BackupCodec {
     fun verifyBackupRoundTrip(jsonText: String): Result<BackupPayload> {
         return try {
             val root = JSONObject(stripLeadingBom(jsonText))
-            val hasRecognizedStructure = root.has("dailyCounts") ||
-                root.has("profile") ||
-                root.has("customCounters") ||
-                root.has("groups") ||
+            // Round 63 Area A F11: a present-
+            // but-NULL dailyCounts is corrupt,
+            // not an empty backup — has()
+            // counted it as recognised
+            // structure, decode read it as
+            // absent, and the gate passed an
+            // empty restore as success.
+            // Encode always writes the array;
+            // a null section fails the gate,
+            // and recognised structure means a
+            // NON-NULL section (or the app
+            // tag) from here on.
+            if (root.has("dailyCounts") &&
+                root.isNull("dailyCounts")
+            ) {
+                return Result.failure(
+                    IllegalArgumentException(
+                        "Unrecognized backup format."
+                    )
+                )
+            }
+            fun hasSection(key: String): Boolean =
+                root.has(key) && !root.isNull(key)
+            val hasRecognizedStructure =
+                hasSection("dailyCounts") ||
+                hasSection("profile") ||
+                hasSection("customCounters") ||
+                hasSection("groups") ||
                 root.optString("app") == BACKUP_APP_NAME
             if (!hasRecognizedStructure) {
                 return Result.failure(IllegalArgumentException("Unrecognized backup format."))

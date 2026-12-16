@@ -1045,7 +1045,17 @@ object GroupLogic {
         refuseOverMax: Boolean = false
     ): String? {
         val normalized = normalizeDigitInput(raw)
-            .trim()
+            // Round 63 Area A F5: Unicode-space
+            // padding (NBSP / ideographic)
+            // trims like ASCII — trim() misses
+            // it and the grouping judge then
+            // refused the whole paste.
+            .trim {
+                it.isWhitespace() ||
+                    it == '\u00A0' ||
+                    it == '\u202F' ||
+                    it == '\u3000'
+            }
         if (normalized.isEmpty()) return ""
         // Grouping judge with NO sign allowed:
         // stripGroupingSeparatorsOrNull keeps a
