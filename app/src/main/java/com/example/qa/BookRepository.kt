@@ -703,7 +703,14 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Round 54 Area C (F2): larke
             // (beside ladke/larkay) and
             // talibeen (طالبین Roman).
-            "larke", "talibeen", "talibin"
+            "larke", "talibeen", "talibin",
+            // Round 55 Area C (F5): talibain
+            // beside talibeen/talibin. Roman
+            // khawateen deliberately NOT
+            // added — adult-audience naming
+            // is an owner decision pending,
+            // like men/women above.
+            "talibain"
         )
         internal val GIRLS_AUDIENCE_WORDS = listOf(
             "girls", "girl", "female", "لڑکیوں",
@@ -1259,7 +1266,9 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "عالیہ اول" to listOf("عالیہ اول", "aaliya awwal", "aaliya awal", "درجہ خامسہ", "خامسہ", "khamisa", "سال پنجم", "پانچویں سال", "پانچواں سال",
                 "panchwa saal", "panchwe saal",
                 "panchwan saal", "saal panjam",
-                "saal panjum", "panchvi saal"),
+                "saal panjum", "panchvi saal",
+                // Round 55 Area C (F10).
+                "paanchvi saal"),
             "عالیہ دوم" to listOf("عالیہ دوم", "aaliya doum", "aaliya dom", "درجہ سادسہ", "سادسہ", "sadisa", "سال ششم", "چھٹے سال", "چھٹا سال",
                 "chhata saal", "chhate saal",
                 "chhatay saal", "saal shasham",
@@ -1294,13 +1303,20 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // saal" / سال ۳ (digits folded first)
         // named no darja while "darja 3" /
         // "year 3" did.
-        private val SAAL_NUM_REGEX =
-            Regex("\\bsaal[\\s-]*([1-8])\\b")
+        private val SAAL_NUM_REGEX = Regex(
+            // Round 55 Area C (F10):
+            // "saal:3" / "saal number 3".
+            "\\bsaal(?:\\s+(?:number|no)\\.?)?" +
+                "[\\s:-]*([1-8])\\b"
+        )
         private val ORDINAL_SAAL_REGEX = Regex(
             "\\b([1-8])(?:st|nd|rd|th)[\\s-]*saal\\b"
         )
         private val URDU_SAAL_NUM_REGEX = Regex(
-            "(?<![\\p{L}\\p{N}])سال[\\s-]*([1-8])" +
+            // Round 55 Area C (F10):
+            // سال نمبر ۳ / سال:۳.
+            "(?<![\\p{L}\\p{N}])سال" +
+                "(?:\\s+نمبر)?[\\s:-]*([1-8])" +
                 "(?![0-9])"
         )
         private val ENGLISH_ORDINAL_TO_LABEL = mapOf(
@@ -1433,8 +1449,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             "pehli", "dusri", "doosri", "teesri",
             "chauthi", "panchvi", "chhati",
             "chhathi", "satvi", "saatvi", "aathvi",
+            // Round 55 Area C (F10):
+            // paanchvi + the Urdu masculine/
+            // oblique saal ordinals are darja
+            // words, never book tokens.
+            "paanchvi",
             "پہلی", "دوسری", "تیسری", "چوتھی",
-            "چھٹی",
+            "چھٹی", "تیسرا", "چوتھا", "پانچواں",
+            "پانچویں", "چھٹا", "ساتواں", "ساتویں",
+            "آٹھواں", "آٹھویں",
             // Round 40 Area C (NEW1): shipped Roman
             // synonym spellings are darja words too.
             "aamma", "doam",
@@ -3289,14 +3312,21 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 // Round 53 Area C (F1): the
                 // se-le-kar phrase strips whole,
                 // longest first before سے/se.
+                // Round 55 Area C (F1): the
+                // se-le-kar / se le ke / se lay
+                // kr / se lekr / سے لیکے / bare
+                // le ke spellings strip too.
                 "(?:سے\\s+لے\\s*کر|سے\\s+لیکر|" +
-                    "سے\\s+لے\\s+کے|لے\\s*کر|" +
-                    "لے\\s+کے|لیکر|" +
+                    "سے\\s+لے\\s+کے|سے\\s+لیکے|" +
+                    "لے\\s*کر|لے\\s+کے|لیکر|لیکے|" +
                     "اور|و|تا|سے|تک|الی|حتی|wa|and|aur|" +
+                    "se[\\s-]+le[\\s-]*kar|" +
                     "se\\s+le\\s*kar|se\\s+leke|" +
-                    "se\\s+le\\s+kr|se\\s+lay\\s+kar|" +
-                    "le\\s*kar|leke|le\\s+kr|" +
-                    "lay\\s+kar|lekar|" +
+                    "se\\s+le\\s+kr|se\\s+le\\s+ke|" +
+                    "se\\s+lay\\s+kar|se\\s+lay\\s+kr|" +
+                    "se\\s+lekr|" +
+                    "le\\s*kar|leke|le\\s+kr|le\\s+ke|" +
+                    "lay\\s+kar|lekar|lekr|" +
                     "ta|to|se|till|until|through|thru|" +
                     "tak|up\\s+to|upto)"
             val ordinalSep =

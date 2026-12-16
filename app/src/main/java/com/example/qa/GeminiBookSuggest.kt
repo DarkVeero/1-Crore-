@@ -366,14 +366,34 @@ object GeminiBookSuggest {
                 // carrying real terms/ids —
                 // presence alone preferred the
                 // empty shell.
-                listOf("terms", "ids").any { key ->
-                    val array = obj.optJSONArray(key)
-                    array != null &&
-                        (0 until array.length()).any {
-                            !array.isNull(it) &&
-                                array.optString(it)
-                                    .isNotBlank()
+                // Round 55 Area C (F13): a
+                // Cn-only term (stripped to
+                // nothing) or an UNKNOWN id
+                // alone does not win over a
+                // later object carrying real
+                // terms / known ids.
+                fun cleanValues(
+                    key: String
+                ): List<String> {
+                    val array =
+                        obj.optJSONArray(key)
+                            ?: return emptyList()
+                    return (0 until array.length())
+                        .filter { !array.isNull(it) }
+                        .map {
+                            com.example.announcements
+                                .stripUrlFormatControls(
+                                    array.optString(it)
+                                        .truncateSurrogateSafe(
+                                            256
+                                        )
+                                ).trim()
                         }
+                }
+                cleanValues("terms").any {
+                    it.isNotEmpty()
+                } || cleanValues("ids").any {
+                    it in knownIds
                 }
             } catch (e: Exception) {
                 false
@@ -551,8 +571,38 @@ object GeminiBookSuggest {
             // preferred over an unquoted
             // literal one, like the
             // double-quoted form.
-            candidate.contains('"') ||
-                candidate.contains('\'')
+            // Round 55 Area C (F13): an
+            // EMPTY quoted array ([""] /
+            // ['']) or a Cn-only one does
+            // not win over a later real
+            // array, and an apostrophe
+            // inside an unquoted literal
+            // ([don't]) is not a quote —
+            // the quote must open an
+            // element, after [ , or ;.
+            val quotedElement = Regex(
+                "(?:^|[\\[,;]\\s*)[\"']"
+            ).containsMatchIn(candidate)
+            if (!quotedElement) {
+                false
+            } else {
+                try {
+                    val array =
+                        org.json.JSONArray(candidate)
+                    (0 until array.length()).any {
+                        !array.isNull(it) &&
+                            com.example.announcements
+                                .stripUrlFormatControls(
+                                    array.optString(it)
+                                        .truncateSurrogateSafe(
+                                            512
+                                        )
+                                ).trim().isNotEmpty()
+                    }
+                } catch (e: Exception) {
+                    false
+                }
+            }
         } ?: return emptyList()
         return try {
             val array = org.json.JSONArray(raw)

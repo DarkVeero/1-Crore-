@@ -259,7 +259,15 @@ internal val SHARED_BRACKET_PAIRS:
         // Round 54 Area C (F7): ⦃⦄ (U+2983/4)
         // and ❪❫ (U+276A/B) wrap like the rest.
         '\u2983' to '\u2984',
-        '\u276A' to '\u276B'
+        '\u276A' to '\u276B',
+        // Round 55 Area C (F7): the remaining
+        // bracket ornaments ❬❭❮❯❰❱❲❳❴❵
+        // (U+276C-U+2775) wrap like the rest.
+        '\u276C' to '\u276D',
+        '\u276E' to '\u276F',
+        '\u2770' to '\u2771',
+        '\u2772' to '\u2773',
+        '\u2774' to '\u2775'
     )
 
 // Round 50 Area C (F4): every separator char
@@ -312,7 +320,11 @@ internal const val SHARED_LABEL_SEPARATOR_CHARS =
         // FE66/FE68/FE6A/FE6B) separate like
         // their full-size twins.
         "\uFE51\uFE58\uFE5F\uFE60\uFE61" +
-        "\uFE62\uFE66\uFE68\uFE6A\uFE6B"
+        "\uFE62\uFE66\uFE68\uFE6A\uFE6B" +
+        // Round 55 Area C (F7): ﹤﹥﹩
+        // (U+FE64/FE65/FE69) separate like
+        // their full-size twins.
+        "\uFE64\uFE65\uFE69"
 
 /**
  * Round 19 Area C (P3-4): strip Arabic vocalisation marks
@@ -1348,14 +1360,19 @@ internal fun ordinalPairBookVolumeNumbers(
                 word in setOf("le", "لے", "lay") &&
                     step > 0 && values.isNotEmpty() &&
                     words.getOrNull(i + 1) in
-                    setOf("kar", "کر", "kr", "کے") -> {
+                    // Round 55 Area C (F1):
+                    // bare le ke ranges too.
+                    setOf("kar", "کر", "kr", "کے", "ke") -> {
                     rangePending = true
                     i += 2
                 }
-                (word == "kr" || word == "کے") &&
+                (word == "kr" || word == "کے" ||
+                    // Round 55 Area C (F1):
+                    // reversed le ke / lay kr.
+                    word == "ke") &&
                     step < 0 && values.isNotEmpty() &&
                     words.getOrNull(i - 1) in
-                    setOf("le", "لے") -> {
+                    setOf("le", "لے", "lay") -> {
                     rangePending = true
                     i -= if (words.getOrNull(i - 2) in
                         setOf("se", "سے")
@@ -1366,7 +1383,10 @@ internal fun ordinalPairBookVolumeNumbers(
                     }
                 }
                 word in setOf(
-                    "lekar", "لیکر", "leke"
+                    "lekar", "لیکر", "leke",
+                    // Round 55 Area C (F1):
+                    // se lekr / سے لیکے.
+                    "lekr", "لیکے"
                 ) &&
                     values.isNotEmpty() -> {
                     rangePending = true
@@ -1505,6 +1525,14 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     append(numeric.toString())
                 codePoint == 0xFF0D ||
                     codePoint == 0x2212 ||
+                    // Round 55 Area C (F3): the
+                    // small-form minus ﹣ (U+FE63)
+                    // and en-dash – (U+2013) sign
+                    // like '-' — bahar ﹣ 2 /
+                    // jild ﹣ 2 / – 2 jild is no
+                    // volume, never volume 2.
+                    codePoint == 0xFE63 ||
+                    codePoint == 0x2013 ||
                     // Round 53 Area C (F9): the
                     // superscript/subscript minus
                     // signs like '-' in every
@@ -1530,7 +1558,14 @@ internal fun normalizeVolumeDigits(raw: String): String =
                     // جلد 2﹒5 truncated to 2.
                     codePoint == 0xFE52 ||
                     codePoint == 0xFF61 ||
-                    codePoint == 0x30FB ->
+                    codePoint == 0x30FB ||
+                    // Round 55 Area C (F8):
+                    // ‧ (U+2027), ･ (U+FF65) and
+                    // ⸱ (U+2E31) are decimal dots
+                    // in volume context too.
+                    codePoint == 0x2027 ||
+                    codePoint == 0xFF65 ||
+                    codePoint == 0x2E31 ->
                     append('.')
                 codePoint > 0xFFFF ->
                     appendCodePoint(codePoint)
@@ -1627,6 +1662,8 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         // Round 54 Area C (F1): سے لیکر /
         // سے لے کے beside سے لے کر.
         "سے\\s+لیکر|سے\\s+لے\\s+کے|" +
+        // Round 55 Area C (F1): سے لیکے.
+        "سے\\s+لیکے|لیکے|" +
         "لے\\s*کر|لے\\s+کے|لیکر|تا|سے|تک|" +
         // Round 52 Area C (F1): Arabic إلى/حتى
         // (raw + folded الى/حتی spellings) and
@@ -1640,10 +1677,16 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         "إلى|الى|حتى|حتی|" +
         // Round 54 Area C (F1): se leke /
         // se le kr / se lay kar spellings.
-        "(?i:se\\s+le\\s*kar|se\\s+leke|" +
-        "se\\s+le\\s+kr|se\\s+lay\\s+kar|" +
-        "le\\s*kar|leke|le\\s+kr|" +
-        "lay\\s+kar|lekar|" +
+        // Round 55 Area C (F1): se-le-kar /
+        // se le-kar / se le ke / se lay kr /
+        // se lekr, and bare le ke / lekr.
+        "(?i:se[\\s-]+le[\\s-]*kar|" +
+        "se\\s+le\\s*kar|se\\s+leke|" +
+        "se\\s+le\\s+kr|se\\s+le\\s+ke|" +
+        "se\\s+lay\\s+kar|se\\s+lay\\s+kr|" +
+        "se\\s+lekr|" +
+        "le\\s*kar|leke|le\\s+kr|le\\s+ke|" +
+        "lay\\s+kar|lekar|lekr|" +
         "to|ta|se|till|until|through|thru|" +
         "tak|up\\s+to|upto)"
 internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =

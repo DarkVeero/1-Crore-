@@ -68,6 +68,10 @@ internal fun normalizeFcmTypeForm(
     .lowercase()
     .replace('-', '_').replace(' ', '_')
     .replace('.', '_').replace('/', '_')
+    // Round 55 Area C (F14):
+    // "announcement:deleted" names the
+    // same event as the snake_case form.
+    .replace(':', '_')
     .replace(Regex("_+"), "_")
     .trim('_')
 
@@ -97,7 +101,11 @@ internal fun fcmRetractKind(
                 "remove_announcement", "unpublish",
                 "withdrawn", "announcement_withdrawn",
                 "withdraw_announcement",
-                "retract_announcement"
+                "retract_announcement",
+                // Round 55 Area C (F14).
+                "announcement_removal", "withdraw",
+                "unpublish_announcement",
+                "announcement_unpublish"
             )
         } -> "deleted"
         forms.any {
@@ -128,12 +136,20 @@ internal fun fcmSyncRequested(data: Map<String, String>): Boolean =
         .any {
             normalizeFcmTypeForm(it) in setOf(
                 "sync_now", "sync_requested",
-                "sync"
+                "sync",
+                // Round 55 Area C (F14):
+                // request_sync / force_sync /
+                // sync-request forms.
+                "request_sync", "force_sync",
+                "sync_request"
             )
         } ||
     listOf(
         "sync", "syncRequested", "requestSync",
-        "sync_now", "sync_requested", "syncNow"
+        "sync_now", "sync_requested", "syncNow",
+        // Round 55 Area C (F14).
+        "request_sync", "force_sync",
+        "forceSync", "sync_request"
     )
         .any { key ->
             data[key]?.trim()?.lowercase() in

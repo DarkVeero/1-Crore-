@@ -465,14 +465,14 @@ class AreaCRound54Test {
         // Suffixed labels strip colon-less.
         assertEquals(
             "book is here",
-            hawala("Reference number book is here")
+            LocalDataSync.boundedHawalaReference("Reference number book is here")
         )
-        assertEquals("X", hawala("Ref no X"))
+        assertEquals("X", LocalDataSync.boundedHawalaReference("Ref no X"))
         assertEquals(
-            "٥", hawala("المرجع رقم ٥")
+            "٥", LocalDataSync.boundedHawalaReference("المرجع رقم ٥")
         )
         assertEquals(
-            "X", hawala("hawala number X")
+            "X", LocalDataSync.boundedHawalaReference("hawala number X")
         )
         // Content guards.
         for (raw in listOf(

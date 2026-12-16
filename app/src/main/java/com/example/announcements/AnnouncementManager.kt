@@ -1308,6 +1308,8 @@ internal object OrderedIdListStore {
                                         var arrayDepth = 1
                                         var arrayBest: Long? =
                                             null
+                                        var arrayMalformed =
+                                            false
                                         while (k < limit &&
                                             arrayDepth > 0
                                         ) {
@@ -1326,6 +1328,53 @@ internal object OrderedIdListStore {
                                                             '*')) ->
                                                     k =
                                                         skipWsFrom(k)
+                                                // Round 55
+                                                // Area C
+                                                // (F2): a
+                                                // delimiter
+                                                // where an
+                                                // element
+                                                // belongs
+                                                // ([;<now>]
+                                                // / [/<now>]
+                                                // / [=<now>])
+                                                // is
+                                                // malformed
+                                                // — the
+                                                // real parse
+                                                // throws and
+                                                // ranks 0,
+                                                // while the
+                                                // skip here
+                                                // ranked the
+                                                // stamp
+                                                // fresh.
+                                                // Between
+                                                // elements
+                                                // ';' stays
+                                                // the org
+                                                // .json
+                                                // separator
+                                                // it is.
+                                                arrayDepth ==
+                                                    1 &&
+                                                    raw[k] in
+                                                    ";=/" &&
+                                                    (k - 1 downTo
+                                                        j + 1)
+                                                        .firstOrNull {
+                                                            raw[it] >
+                                                                ' '
+                                                        }?.let {
+                                                            raw[it] ==
+                                                                '[' ||
+                                                                raw[it] ==
+                                                                ','
+                                                        } != false -> {
+                                                    arrayMalformed =
+                                                        true
+                                                    k++
+                                                }
                                                 raw[k] == '"' ||
                                                     raw[k] ==
                                                     '\'' -> {
@@ -1432,7 +1481,14 @@ internal object OrderedIdListStore {
                                                 else -> k++
                                             }
                                         }
-                                        record(token, arrayBest)
+                                        record(
+                                            token,
+                                            if (arrayMalformed) {
+                                                null
+                                            } else {
+                                                arrayBest
+                                            }
+                                        )
                                         i = k
                                     }
                                     // Round 54
@@ -2098,7 +2154,13 @@ internal fun containsUrlBidiControl(url: String): Boolean {
         // the URL judge refuses it.
         if (isInvisibleFormatCodePoint(cp) ||
             Character.getType(cp) ==
-            Character.PRIVATE_USE.toInt()
+            Character.PRIVATE_USE.toInt() ||
+            // Round 55 Area C (F9): bracket
+            // ornaments ❨-❵ (U+2768-U+2775)
+            // reject in a URL like Co — they
+            // are display wrapping, never a
+            // destination character.
+            cp in 0x2768..0x2775
         ) {
             return true
         }
@@ -4695,9 +4757,19 @@ object AnnouncementParser {
                     Character.DECIMAL_DIGIT_NUMBER
                         .toInt() ->
                     '0' + Character.digit(cp, 10)
-                cp == 0xFF0B -> '+'
-                cp == 0xFF0D || cp == 0x2212 -> '-'
-                cp == 0xFF0E || cp == 0x066B -> '.'
+                // Round 55 Area C (F12):
+                // ﹢ (U+FE62) plus, ﹒ (U+FE52)
+                // dot and the superscript/
+                // subscript/small minus signs
+                // fold like their ASCII twins
+                // — "2e﹢0" / "2﹒0" / "⁻2"
+                // took the default.
+                cp == 0xFF0B || cp == 0xFE62 -> '+'
+                cp == 0xFF0D || cp == 0x2212 ||
+                    cp == 0x207B || cp == 0x208B ||
+                    cp == 0xFE63 -> '-'
+                cp == 0xFF0E || cp == 0x066B ||
+                    cp == 0xFE52 -> '.'
                 cp == 0xFF45 -> 'e'
                 cp == 0xFF25 -> 'E'
                 cp > 0xFFFF -> '\u0000'

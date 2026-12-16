@@ -297,9 +297,32 @@ internal fun canonicalLanguageCode(raw: String): String? {
             ((tokens[0] == "teaching" &&
                 tokens[1] == "language") ||
                 (tokens[0] == "language" &&
-                    tokens[1] == "medium")) ->
+                    tokens[1] == "medium") ||
+                // Round 55 Area C (F6):
+                // instruction language /
+                // instruction medium /
+                // teaching medium, and Roman
+                // zariya taleem, name the
+                // language the same way.
+                (tokens[0] == "instruction" &&
+                    (tokens[1] == "language" ||
+                        tokens[1] == "medium")) ||
+                (tokens[0] == "teaching" &&
+                    tokens[1] == "medium") ||
+                (tokens[0] == "zariya" &&
+                    tokens[1] == "taleem")) ->
             tokens.drop(2)
-        tokens.size == 3 &&
+        // Round 55 Area C (F6): the
+        // Urdu/Arabic prefix before رومن
+        // اردو (four tokens) drops too —
+        // ذریعہ تعلیم رومن اردو read null
+        // while ذریعہ تعلیم اردو read ur.
+        (tokens.size == 3 ||
+            (tokens.size == 4 &&
+                tokens[2] ==
+                "\u0631\u0648\u0645\u0646" &&
+                tokens[3] ==
+                "\u0627\u0631\u062f\u0648")) &&
             ((tokens[0] ==
                 "\u0630\u0631\u06cc\u0639\u06c1" &&
                 tokens[1] ==

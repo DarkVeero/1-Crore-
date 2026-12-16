@@ -1657,8 +1657,10 @@ object LocalDataSync {
                 "حوالہ"
             } else {
                 listOf(
-                    "المرجع", "reference", "ref",
-                    "source", "hawala"
+                    // Round 55 Area C (F11):
+                    // bare مرجع: beside المرجع:.
+                    "المرجع", "مرجع", "reference",
+                    "ref", "source", "hawala"
                 ).firstOrNull { label ->
                     matchWord(i, label) >= 0
                 }
@@ -1691,10 +1693,15 @@ object LocalDataSync {
                         listOf("جات"),
                         listOf("نمبر")
                     )
-                    "المرجع" -> listOf(
-                        listOf("رقم")
+                    // Round 55 Area C (F11):
+                    // المرجع نمبر / مرجع نمبر,
+                    // and Source number.
+                    "المرجع", "مرجع" -> listOf(
+                        listOf("رقم"),
+                        listOf("نمبر")
                     )
-                    "reference", "ref", "hawala" ->
+                    "reference", "ref", "hawala",
+                    "source" ->
                         listOf(
                             listOf("number"),
                             listOf("no")
@@ -1705,6 +1712,20 @@ object LocalDataSync {
             var suffixWords = emptyList<String>()
             for (sequence in suffixSequences) {
                 var at = j
+                // Round 55 Area C (F11):
+                // "Ref. no:" — the label's
+                // abbreviation dot rides
+                // before the suffix word.
+                if (at < raw.length &&
+                    raw[at] == '.' &&
+                    labelWord != null &&
+                    labelWord in setOf(
+                        "reference", "ref",
+                        "source", "hawala"
+                    )
+                ) {
+                    at = skipMarks(at + 1)
+                }
                 var matched = true
                 for (word in sequence) {
                     val end = matchWord(at, word)
@@ -2977,10 +2998,19 @@ object LocalDataSync {
             if (seconds == null || seconds <= 0L) {
                 return 0L
             }
-            val boundedSeconds = seconds.coerceAtMost(
+            // Round 55 Area C (F4): mega
+            // seconds REJECT, never saturate
+            // to the window edge — a saturated
+            // 2100 stamp shadowed the real
+            // alias behind it. Out-of-window
+            // is 0, so the alias wins.
+            if (seconds >
                 com.example.data.local
                     .MAX_BOOK_CREATED_AT_MILLIS / 1000L
-            )
+            ) {
+                return 0L
+            }
+            val boundedSeconds = seconds
             val nanosMillis = (nanos ?: 0L)
                 .coerceIn(0L, 999_999_999L) /
                 1_000_000L
@@ -3023,15 +3053,30 @@ object LocalDataSync {
                     )
                     if (parsed > 0L) return parsed
                 }
-                if (depth < 2 &&
-                    raw.has("timestampValue") &&
-                    !raw.isNull("timestampValue")
-                ) {
-                    return valueMillis(
-                        raw.opt("timestampValue"),
-                        millisByName,
-                        depth + 1
-                    )
+                // Round 55 Area C (F4): the
+                // Firestore REST wrappers
+                // {integerValue: "..."} /
+                // {stringValue: "..."} unwrap
+                // like {timestampValue: ...}.
+                if (depth < 2) {
+                    for (wrapper in listOf(
+                        "timestampValue",
+                        "integerValue", "stringValue"
+                    )) {
+                        if (raw.has(wrapper) &&
+                            !raw.isNull(wrapper)
+                        ) {
+                            val unwrapped =
+                                valueMillis(
+                                    raw.opt(wrapper),
+                                    millisByName,
+                                    depth + 1
+                                )
+                            if (unwrapped > 0L) {
+                                return unwrapped
+                            }
+                        }
+                    }
                 }
                 return 0L
             }
@@ -3068,7 +3113,10 @@ object LocalDataSync {
         }
         for ((key, millisByName) in listOf(
             "createdAtMillis" to true,
-            "createdAt" to false
+            "createdAt" to false,
+            // Round 55 Area C (F4): the
+            // snake_case top-level alias.
+            "created_at" to false
         )) {
             if (obj.has(key) && !obj.isNull(key)) {
                 val parsed = valueMillis(
