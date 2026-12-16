@@ -795,15 +795,33 @@ object GroupLogic {
     ): String? {
         val folded = StringBuilder(text.length)
         // Origin index of each folded char; the
-        // fold maps every char to at most one
-        // char, so the folded view never grows.
+        // fold maps every code point to at most
+        // one char, so the folded view never
+        // grows. Round 56 Area B F4: the loop
+        // is code-point based — a mathematical
+        // bold letter is a surrogate PAIR, and
+        // originEnd keeps the pair whole when
+        // its folded char is cut from the
+        // original (the old +1 left the low
+        // surrogate standing).
         val origin = IntArray(text.length)
+        val originEnd = IntArray(text.length)
         var foldedLength = 0
-        for (i in text.indices) {
+        var i = 0
+        while (i < text.length) {
+            val codePoint =
+                Character.codePointAt(text, i)
+            val width =
+                Character.charCount(codePoint)
             val mapped =
-                foldInviteLabelChar(text[i]) ?: continue
-            folded.append(mapped)
-            origin[foldedLength++] = i
+                foldInviteLabelCodePoint(codePoint)
+            if (mapped != null) {
+                folded.append(mapped)
+                origin[foldedLength] = i
+                originEnd[foldedLength] = i + width
+                foldedLength++
+            }
+            i += width
         }
         val matches = INVITE_CODE_LABEL_IN_NAME
             .findAll(folded.toString()).toList()
@@ -812,13 +830,60 @@ object GroupLogic {
         var cursor = 0
         for (match in matches) {
             val start = origin[match.range.first]
-            val end = origin[match.range.last] + 1
+            val end = originEnd[match.range.last]
             if (start < cursor) continue
             out.append(text, cursor, start).append(' ')
             cursor = end
         }
         out.append(text, cursor, text.length)
         return out.toString()
+    }
+
+    /**
+     * Round 56 Area B F4: one code point of
+     * the label-matching view. Mathematical
+     * alphanumeric letters (bold / italic /
+     * sans / monospace and kin — the styles
+     * sit 52 code points apart, capitals
+     * then smalls, from U+1D400) fold to the
+     * ASCII letter, and EVERY decimal digit
+     * (Nd: Arabic-Indic, Devanagari, the
+     * mathematical digits, supplementary Nd)
+     * folds to its ASCII digit, so a token
+     * disguised as FAKE١٢ / FAKE१२ / math
+     * bold reads as the FAKE12 it is. Case
+     * is preserved, exactly as the BMP fold
+     * below; a name with no label match
+     * stays byte-identical.
+     */
+    private fun foldInviteLabelCodePoint(
+        codePoint: Int
+    ): Char? {
+        if (codePoint in 0x1D400..0x1D6A3) {
+            val offset = (codePoint - 0x1D400) % 52
+            return if (offset < 26) {
+                'A' + offset
+            } else {
+                'a' + (offset - 26)
+            }
+        }
+        if (Character.getType(codePoint) ==
+            Character.DECIMAL_DIGIT_NUMBER.toInt()
+        ) {
+            return '0' +
+                Character.digit(codePoint, 10)
+        }
+        if (codePoint > 0xFFFF) {
+            // Supplementary and not folded
+            // above: the high surrogate
+            // stands for the pair in the
+            // view (a Cs separator, as the
+            // pair was to the old char
+            // loop) and the origin span
+            // cuts the pair whole.
+            return Character.highSurrogate(codePoint)
+        }
+        return foldInviteLabelChar(codePoint.toChar())
     }
 
     /**
@@ -885,6 +950,53 @@ object GroupLogic {
         ) {
             return null
         }
+        // Round 56 Area B F4: circled and
+        // parenthesized letters / circled
+        // digits fold to ASCII (Ⓒⓞⓓⓔ and
+        // a ⒻⒶⓀⒺ①② token read plain),
+        // case preserved.
+        if (code in 0x24B6..0x24CF) {
+            return 'A' + (code - 0x24B6)
+        }
+        if (code in 0x24D0..0x24E9) {
+            return 'a' + (code - 0x24D0)
+        }
+        if (code in 0x249C..0x24B5) {
+            return 'a' + (code - 0x249C)
+        }
+        if (code == 0x24EA) return '0'
+        if (code in 0x2460..0x2468) {
+            return '1' + (code - 0x2460)
+        }
+        // Round 56 Area B F4: an accented
+        // Latin letter folds to its base
+        // (ċöó / codë read code) — NFD
+        // decomposition judged whole: an
+        // ASCII letter plus marks only,
+        // never a digraph or a letter
+        // whose decomposition is not
+        // ASCII (ø / đ / ł sit in the
+        // table below instead).
+        if (code in 0x00C0..0x024F) {
+            val decomposed = java.text.Normalizer
+                .normalize(
+                    ch.toString(),
+                    java.text.Normalizer.Form.NFD
+                )
+            if (decomposed.length > 1 &&
+                (decomposed[0] in 'A'..'Z' ||
+                    decomposed[0] in 'a'..'z')
+            ) {
+                if (decomposed.drop(1).all {
+                        it.category ==
+                            CharCategory
+                                .NON_SPACING_MARK
+                    }
+                ) {
+                    return decomposed[0]
+                }
+            }
+        }
         if (code in 0xFF10..0xFF19 ||
             code in 0xFF21..0xFF3A ||
             code in 0xFF41..0xFF5A ||
@@ -938,6 +1050,48 @@ object GroupLogic {
             'ν' -> 'v'
             'Ζ' -> 'Z'
             'ω' -> 'w'
+            // Round 56 Area B F4: U+0501
+            // (ԁ, the d lookalike in coԁe)
+            // and its capital, the Latin
+            // letters NFD cannot split
+            // (ø / đ / ł), and small caps
+            // (ᴄᴏᴅᴇ / ᴋod read code / kod;
+            // small caps fold lowercase, so
+            // a space-only small-caps token
+            // keeps the lowercase guard).
+            'Ԁ' -> 'D'
+            'ԁ' -> 'd'
+            'Ø' -> 'O'
+            'ø' -> 'o'
+            'Đ' -> 'D'
+            'đ' -> 'd'
+            'Ł' -> 'L'
+            'ł' -> 'l'
+            'ᴀ' -> 'a'
+            'ʙ' -> 'b'
+            'ᴄ' -> 'c'
+            'ᴅ' -> 'd'
+            'ᴇ' -> 'e'
+            'ꜰ' -> 'f'
+            'ɢ' -> 'g'
+            'ʜ' -> 'h'
+            'ɪ' -> 'i'
+            'ᴊ' -> 'j'
+            'ᴋ' -> 'k'
+            'ʟ' -> 'l'
+            'ᴍ' -> 'm'
+            'ɴ' -> 'n'
+            'ᴏ' -> 'o'
+            'ᴘ' -> 'p'
+            'ꞯ' -> 'q'
+            'ʀ' -> 'r'
+            'ꜱ' -> 's'
+            'ᴛ' -> 't'
+            'ᴜ' -> 'u'
+            'ᴠ' -> 'v'
+            'ᴡ' -> 'w'
+            'ʏ' -> 'y'
+            'ᴢ' -> 'z'
             else -> ch
         }
     }
@@ -1142,10 +1296,25 @@ object GroupLogic {
     // on the query form). A non-route
     // segment (about/FAKE12) and a
     // seven-alphanumeric tail stay.
+    // Round 56 Area B F3: the route
+    // segment list was still a list —
+    // joining / membership / register /
+    // signup / access / entry / gate /
+    // room / chat / community / g / i /
+    // r / ref / share / connect /
+    // welcome rode the same route whole
+    // (host, bare and query forms ride
+    // this one base). Long words ride
+    // before the single letters they
+    // start with; about/FAKE12 and a
+    // FAKE123 tail still stay.
     private val INVITE_ROUTE_BASE =
-        """(?:""" + INVITE_JOIN_BASE +
-            """(?:[-_]group)?""" +
-            """|invitation|group|enter)"""
+        """(?:joining|membership|register""" +
+            """|signup|access|entry|gate|room""" +
+            """|chat|community|share|connect""" +
+            """|welcome|ref|invitation|group""" +
+            """|enter|""" + INVITE_JOIN_BASE +
+            """(?:[-_]group)?|g|i|r)"""
 
     private val INVITE_ROUTE_EXT =
         """(?:\.[a-z][a-z0-9]*)?"""
@@ -1170,6 +1339,21 @@ object GroupLogic {
             """|(?:k|%6b|%4b)""" +
             """(?:o|%6f|%4f|ο|Ο|о|О)""" +
             """(?:d|%64|%44)""" +
+            // Round 56 Area B F3: the code
+            // param name is also token /
+            // key / id / group / ref /
+            // access / pin (join?token=
+            // on a host rode whole; the
+            // bare join?key= only fell to
+            // the label matrix by luck).
+            // The equals must follow the
+            // name whole, so identity /
+            // tokens / grouping / reference
+            // / accessory params and a
+            // non-code / FAKE123 value
+            // still stay.
+            """|token|key|id|group|ref""" +
+            """|access|pin""" +
             """|(?:c|%63|%43|С|с))""" +
             """(?:=|%3d)(?:=|%3d)*"""
 
@@ -1385,8 +1569,16 @@ object GroupLogic {
             // FAKE123 tail all stay.
             """|""" + INVITE_JOIN_LABEL_PREFIX +
             """(?:https?://)?""" +
-            """(?:""" + INVITE_JOIN_BASE +
-            """|invitation|group|enter)""" +
+            // Round 56 Area B F3: invite /
+            // joining / membership / access
+            // ride as the subdomain too
+            // (invite.evil.com/FAKE12);
+            // about.evil.com, a non-code
+            // tail and FAKE123 still stay.
+            """(?:invitation|invite|joining""" +
+            """|membership|access|""" +
+            INVITE_JOIN_BASE +
+            """|group|enter)""" +
             """\.[a-z0-9-]+\.[a-z]{2,}\.?""" +
             """(?::\d+)?""" +
             """(?:""" + INVITE_SLASH_DOT +
@@ -1770,12 +1962,30 @@ object GroupLogic {
             INVITE_E_QUALIFIER_TAIL +
             """(?:""" + INVITE_E_QUALIFIER_TAIL +
             """)*""" +
+            // Round 56 Area B F1: Codes for
+            // group (the plural rode whole —
+            // this branch knew code only),
+            // Code for joining the group
+            // (the tail stopped at joining
+            // and the token ate thegro),
+            // Link for joining and Join us
+            // link. Same guard as every
+            // label: no token / space-only
+            // lowercase / glued word stay.
             """|(?:invite[^\p{L}\p{N}]+)?""" +
-            """(?:code|kod|pin|otp)""" +
+            """(?:codes?|kod|pin|otp)""" +
             """[^\p{L}\p{N}]+(?:for|of)""" +
             """[^\p{L}\p{N}]+""" +
             """(?:(?:a|an|the)[^\p{L}\p{N}]+)?""" +
-            """(?:joining|group|dawat)""" +
+            """(?:joining(?:[^\p{L}\p{N}]+""" +
+            """(?:the[^\p{L}\p{N}]+)?group)?""" +
+            """|group|dawat)""" +
+            """|link[^\p{L}\p{N}]+for""" +
+            """[^\p{L}\p{N}]+joining""" +
+            """(?:[^\p{L}\p{N}]+""" +
+            """(?:the[^\p{L}\p{N}]+)?group)?""" +
+            """|join[^\p{L}\p{N}]+us""" +
+            """[^\p{L}\p{N}]+link""" +
             """|(?:codes?|kod|pin|otp)""" +
             """[^\p{L}\p{N}]+(?:groups?|dawat)""" +
             """(?:[^\p{L}\p{N}]+code)?""" +
@@ -1785,22 +1995,60 @@ object GroupLogic {
             """[^\p{L}\p{N}]+""" +
             """(?:kodu|bağlantısı|şifresi)""" +
             """|(?:kod|kode)[^\p{L}\p{N}]+""" +
-            """(?:jemputan|kumpulan""" +
+            // Round 56 Area B F5: kode /
+            // kod akses, pautan / tautan
+            // kumpulan, tautan grup.
+            """(?:jemputan|kumpulan|akses""" +
             """|undangan|grup)""" +
             """|(?:tautan|pautan)""" +
             """[^\p{L}\p{N}]+""" +
-            """(?:undangan|jemputan)""" +
+            """(?:undangan|jemputan""" +
+            """|kumpulan|grup)""" +
             """|kata[^\p{L}\p{N}]+""" +
             """(?:laluan|sandi)""" +
+            // Round 56 Area B F1: the matrix
+            // was still a list of combos —
+            // Invite/Group secret (secret
+            // rode as a prefix, never a
+            // noun), Access/Join/Invite/
+            // Entry credential(s), Magic/
+            // Private/Direct/Deep/
+            // Registration/Hidden link,
+            // Activation/Security key, Gate
+            // pass, Room/Chat/Community/
+            // Channel/Enrolment link all
+            // rode whole. ROOT: the new
+            // prefixes and the secret /
+            // credential nouns join the one
+            // prefix x noun matrix. The
+            // earlier invite/join/group
+            // alternative cannot eat them:
+            // its optional noun plus -e-
+            // qualifier tail fails on
+            // secret/credential and the
+            // matrix is reached on
+            // backtrack (Secret link itself
+            // already stripped this way).
+            // Same guard: no token, a
+            // space-only lowercase token, a
+            // glued longer word (linkage /
+            // secretary) and a ?label=
+            // param all stay.
             """|(?:joining|invitation""" +
             """|membership|referral|invite""" +
             """|member|access|secret|share""" +
-            """|entry|group|dawat|join|auth)""" +
+            """|entry|group|dawat|join|auth""" +
+            """|registration|enrolment""" +
+            """|enrollment|community|channel""" +
+            """|activation|security|private""" +
+            """|direct|hidden|magic|deep""" +
+            """|gate|room|chat)""" +
             """[^\p{L}\p{N}]*""" +
             """(?:pass[^\p{L}\p{N}]*code""" +
             """|pass[^\p{L}\p{N}]*key""" +
             """|password""" +
             """|pass[^\p{L}\p{N}]*phrase""" +
+            """|credentials?|secrets?""" +
             """|links?|tokens?|keys?|urls?""" +
             """|pass(?:es)?|ids?""" +
             """|i\.d\.(?![\p{L}\p{N}])""" +
@@ -1841,13 +2089,17 @@ object GroupLogic {
             """|(?:ال)?شفرہ[^\p{L}\p{N}]+دعوہ""" +
             """|کلمہ[^\p{L}\p{N}]+""" +
             """(?:السر|المرور|الدخول)""" +
+            // Round 56 Area B F5: رابط
+            // الدخول, معرف/رقم الدعوة
+            // (folded الدعوہ), ممبرشپ لنک.
             """|رابط[^\p{L}\p{N}]+""" +
             """(?:الدعوہ|الانضمام|المجموعہ""" +
-            """|الجروب|القروب)""" +
+            """|الجروب|القروب|الدخول)""" +
             """|(?:معرف|رقم)[^\p{L}\p{N}]+""" +
-            """(?:المجموعہ|الجروب|القروب)""" +
+            """(?:المجموعہ|الجروب|القروب""" +
+            """|الدعوہ)""" +
             """|(?:دعوت|انوائٹ|جوائن|گروپ""" +
-            """|جوائننگ|شمولیت)""" +
+            """|جوائننگ|شمولیت|ممبرشپ)""" +
             """[^\p{L}\p{N}]+لنک""" +
             """|(?:انوائٹ|جوائن|دعوت|گروپ)""" +
             """[^\p{L}\p{N}]+کا""" +
@@ -1880,6 +2132,9 @@ object GroupLogic {
             """|ਪਾਸਵਰਡ""" +
             """|कोड|ਕੋਡ|কোড|કોડ|କୋଡ""" +
             """|కోడ్|ಕೋಡ್|കോഡ്|கோட்""" +
+            // Round 56 Area B F5: Tamil
+            // குழு குறியீடு (group code).
+            """|குழு[^\p{L}\p{N}]+குறியீடு""" +
             """|කෝඩ්|โค้ด)"""
 
     private val INVITE_CODE_LABEL_IN_NAME = Regex(
@@ -1960,17 +2215,44 @@ object GroupLogic {
             // before their one-word heads.
             // Same guard: a bridge with
             // no code token after it stays.
+            // Round 56 Area B F2 bridges:
+            // Code is below, given /
+            // mentioned / written below,
+            // attached; Kod ye lo, note /
+            // use / type / istemal / save
+            // karo, likh lo, lagao; کوڈ یہ
+            // لو / نوٹ کرو / لکھ لو (folded
+            // لکہ لو in the table). The
+            // multi-word bridges ride
+            // before their one-word heads
+            // (is / ye / likho). Same
+            // guard: a bridge with no code
+            // token after it stays.
             """(?:یہ[^\p{L}\p{N}]+والا""" +
             """[^\p{L}\p{N}]+ہے""" +
-            """|یہ[^\p{L}\p{N}]+(?:رہا|ہے)|ہے""" +
+            """|یہ[^\p{L}\p{N}]+(?:رہا|ہے|لو)""" +
+            """|نوٹ[^\p{L}\p{N}]+کرو""" +
+            """|لکہ[^\p{L}\p{N}]+لو|ہے""" +
             """|نیچے[^\p{L}\p{N}]+ہے""" +
             """|ہو|التالی""" +
             """|यह[^\p{L}\p{N}]+रहा""" +
             """|नीचे[^\p{L}\p{N}]+है""" +
             """|ये[^\p{L}\p{N}]+(?:है|रहा)|है""" +
             """|ਇਹ[^\p{L}\p{N}]+ਹੈ|এটি""" +
+            """|(?:is(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+)?""" +
+            """(?:(?:given|mentioned|written)""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """below|attached)""" +
+            """(?![a-z0-9])""" +
             """|is(?![a-z0-9])[^\p{L}\p{N}]+""" +
-            """(?:here|this)(?![a-z0-9])""" +
+            """(?:here|this|below)""" +
+            """(?![a-z0-9])""" +
+            """|(?:note|use|type|istemal|save)""" +
+            """(?![a-z0-9])[^\p{L}\p{N}]+""" +
+            """karo(?![a-z0-9])""" +
+            """|likh(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+lo(?![a-z0-9])""" +
             """|enter(?![a-z0-9])""" +
             """[^\p{L}\p{N}]+karo(?![a-z0-9])""" +
             """|mil(?![a-z0-9])""" +
@@ -1984,7 +2266,7 @@ object GroupLogic {
             """|no(?![a-z0-9])""" +
             """[^\p{L}\p{N}]+hai(?![a-z0-9])""" +
             """|(?:ye|yeh)(?![a-z0-9])""" +
-            """[^\p{L}\p{N}]+(?:hai|raha)""" +
+            """[^\p{L}\p{N}]+(?:hai|raha|lo)""" +
             """(?![a-z0-9])""" +
             """|hai(?![a-z0-9])[^\p{L}\p{N}]+""" +
             """(?:ye|yeh)(?![a-z0-9])""" +
@@ -1992,7 +2274,7 @@ object GroupLogic {
             """(?![a-z0-9])""" +
             """(?:[^\p{L}\p{N}]+(?:is|hai)""" +
             """(?![a-z0-9]))?""" +
-            """|(?:likho|daalo|dalo)""" +
+            """|(?:likho|daalo|dalo|lagao)""" +
             """(?![a-z0-9])""" +
             """|(?:is|hai|ialah|no)""" +
             """(?![a-z0-9])""" +
