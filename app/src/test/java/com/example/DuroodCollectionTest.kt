@@ -4,6 +4,7 @@ import com.example.data.local.LocalQaEntity
 import com.example.ui.components.DuroodCollectionTab
 import com.example.ui.components.duroodCollectionBody
 import com.example.ui.components.duroodCollectionCopyText
+import com.example.ui.components.duroodCollectionDisplayTitle
 import com.example.ui.components.duroodCollectionSearch
 import com.example.ui.components.duroodCollectionTabEntries
 import org.junit.Assert.assertEquals
@@ -87,6 +88,20 @@ class DuroodCollectionTest {
     fun bodyStripsArabicPrefixAndBoldMarkers() {
         assertEquals("فضیلت:\nروزی میں برکت", duroodCollectionBody(arabicEntry))
         assertEquals("فضیلت:\nبہت ثواب ہے", duroodCollectionBody(fazilatEntry))
+    }
+
+    @Test
+    fun displayTitleUsesNameOrFazilatWhenGeneric() {
+        assertEquals("درودِ تاج", duroodCollectionDisplayTitle(arabicEntry))
+        val generic = entry(
+            id = "durood_095",
+            title = "درود شریف",
+            answer = "**فضیلت:**\nچھ لاکھ درود شریف پڑھنے کا ثواب ملتا ہے۔ مزید تفصیل"
+        )
+        assertEquals(
+            "چھ لاکھ درود شریف پڑھنے کا ثواب ملتا ہے",
+            duroodCollectionDisplayTitle(generic)
+        )
     }
 
     @Test

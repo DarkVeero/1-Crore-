@@ -108,8 +108,27 @@ internal fun duroodCollectionBody(entry: LocalQaEntity): String {
     return body.replace("**", "")
 }
 
+// Owner order 18 Dec 2026: list title on top — the Durood's name
+// when it has one; when the poster heading is only generic
+// ("درود شریف"), its fazilat becomes the title, e.g.
+// "چھ لاکھ درود شریف پڑھنے کا ثواب".
+internal val DUROOD_GENERIC_TITLES = setOf("درود شریف", "درود پاک", "Durood Sharif")
+
+internal fun duroodCollectionDisplayTitle(entry: LocalQaEntity): String {
+    val title = entry.title.trim()
+    if (title.isNotEmpty() && title !in DUROOD_GENERIC_TITLES) return title
+    val fazilat = duroodCollectionBody(entry)
+        .removePrefix("فضیلت:").trim()
+        .lineSequence().firstOrNull()?.trim().orEmpty()
+    val firstSentence = fazilat.substringBefore("۔").trim()
+    val candidate = firstSentence.ifEmpty { fazilat }
+    return if (candidate.isEmpty()) title
+    else if (candidate.length <= 90) candidate
+    else candidate.take(90).substringBeforeLast(" ").trim() + "…"
+}
+
 internal fun duroodCollectionCopyText(entry: LocalQaEntity): String {
-    val parts = mutableListOf(entry.title)
+    val parts = mutableListOf(duroodCollectionDisplayTitle(entry))
     if (entry.duroodTextAr.isNotBlank()) parts.add(entry.duroodTextAr.trim())
     val body = duroodCollectionBody(entry)
     if (body.isNotBlank()) parts.add(body)
@@ -340,7 +359,7 @@ private fun DuroodCollectionRow(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = entry.title,
+                    text = duroodCollectionDisplayTitle(entry),
                     style = MaterialTheme.typography.titleMedium,
                     color = palette.onCard,
                     fontWeight = FontWeight.SemiBold
