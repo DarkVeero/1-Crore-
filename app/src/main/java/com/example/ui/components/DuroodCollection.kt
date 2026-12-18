@@ -1,0 +1,470 @@
+package com.example.ui.components
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.outlined.StarBorder
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.local.AppDatabase
+import com.example.data.local.LocalQaEntity
+import com.example.qa.LocalDataSync
+import com.example.ui.theme.AppThemeColors
+import java.util.Locale
+
+// Durood Collection (owner order 18 Dec 2026): browse the Durood
+// entries without searching. Data comes from the durood data file
+// (local-data/durood-vN.json.gz, imported into local_qa under
+// category "Durood") — to add a new Durood later, add one entry to
+// that file, bump its version in local-data/manifest.json, and
+// phones pick it up on their own; no app update needed.
+// Arabic tab = entries with an Arabic formula (duroodTextAr set);
+// Fazilat tab = fazilat-only entries. Favourites are local only
+// (SharedPreferences ids), never synced.
+
+internal val DUROOD_COLLECTION_GREEN = Color(0xFF009646)
+
+internal enum class DuroodCollectionTab { ARABIC, FAZILAT, FAVOURITE }
+
+internal fun duroodCollectionTabEntries(
+    entries: List<LocalQaEntity>,
+    tab: DuroodCollectionTab,
+    favouriteIds: Set<String>
+): List<LocalQaEntity> = when (tab) {
+    DuroodCollectionTab.ARABIC -> entries.filter { it.duroodTextAr.isNotBlank() }
+    DuroodCollectionTab.FAZILAT -> entries.filter { it.duroodTextAr.isBlank() }
+    DuroodCollectionTab.FAVOURITE -> entries.filter { it.id in favouriteIds }
+}
+
+internal fun duroodCollectionFold(text: String): String =
+    text.lowercase(Locale.ROOT)
+        .filterNot { it.code in 0x064B..0x0652 || it.code == 0x0670 || it.code == 0x0640 }
+        .trim()
+
+internal fun duroodCollectionSearch(
+    entries: List<LocalQaEntity>,
+    query: String
+): List<LocalQaEntity> {
+    val q = duroodCollectionFold(query)
+    if (q.isEmpty()) return entries
+    return entries.filter { entry ->
+        duroodCollectionFold(entry.title).contains(q) ||
+            duroodCollectionFold(entry.titleEn).contains(q) ||
+            duroodCollectionFold(entry.answer).contains(q)
+    }
+}
+
+// The stored answer is Arabic + fazilat + riwayat joined; the detail
+// view shows the Arabic separately, so strip that exact prefix.
+internal fun duroodCollectionBody(entry: LocalQaEntity): String {
+    val arabic = entry.duroodTextAr.trim()
+    var body = entry.answer.trim()
+    if (arabic.isNotEmpty() && body.startsWith(arabic)) {
+        body = body.removePrefix(arabic).trim()
+    }
+    return body.replace("**", "")
+}
+
+internal fun duroodCollectionCopyText(entry: LocalQaEntity): String {
+    val parts = mutableListOf(entry.title)
+    if (entry.duroodTextAr.isNotBlank()) parts.add(entry.duroodTextAr.trim())
+    val body = duroodCollectionBody(entry)
+    if (body.isNotBlank()) parts.add(body)
+    if (entry.reference.isNotBlank()) parts.add(entry.reference.trim())
+    return parts.joinToString("\n\n")
+}
+
+private const val FAVOURITE_PREFS = "durood_collection_favourites"
+private const val FAVOURITE_KEY = "favourite_ids"
+
+internal fun loadDuroodFavouriteIds(context: Context): Set<String> =
+    context.getSharedPreferences(FAVOURITE_PREFS, Context.MODE_PRIVATE)
+        .getStringSet(FAVOURITE_KEY, emptySet())?.toSet() ?: emptySet()
+
+internal fun saveDuroodFavouriteIds(context: Context, ids: Set<String>) {
+    context.getSharedPreferences(FAVOURITE_PREFS, Context.MODE_PRIVATE)
+        .edit().putStringSet(FAVOURITE_KEY, ids).apply()
+}
+
+@Composable
+fun DuroodCollectionButton(expanded: Boolean, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color.White)
+            .border(1.5.dp, DUROOD_COLLECTION_GREEN, RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .testTag("home_durood_collection_button"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = "Durood Collection",
+            color = Color.Black,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+        Icon(
+            imageVector = if (expanded) Icons.Filled.KeyboardArrowUp
+            else Icons.Filled.KeyboardArrowDown,
+            contentDescription = if (expanded) "Close Durood Collection"
+            else "Open Durood Collection",
+            tint = DUROOD_COLLECTION_GREEN,
+            modifier = Modifier.size(16.dp)
+        )
+    }
+}
+
+@Composable
+fun DuroodCollectionSection() {
+    val context = LocalContext.current
+    val palette = AppThemeColors.palette
+    var entries by remember { mutableStateOf<List<LocalQaEntity>?>(null) }
+    var tab by remember { mutableStateOf(DuroodCollectionTab.ARABIC) }
+    var query by remember { mutableStateOf("") }
+    var openId by remember { mutableStateOf<String?>(null) }
+    var favouriteIds by remember { mutableStateOf(loadDuroodFavouriteIds(context)) }
+
+    LaunchedEffect(Unit) {
+        val db = AppDatabase.getInstance(context)
+        entries = db.localQaDao().getByCategory(LocalDataSync.DUROOD_CATEGORY)
+            .filter { it.active }
+            .sortedBy { it.id }
+        if (entries.isNullOrEmpty()) {
+            // Data file has not landed yet — nudge the normal sync;
+            // the list fills on the next open once it downloads.
+            LocalDataSync.refresh(context)
+        }
+    }
+
+    val all = entries ?: emptyList()
+    val visible = duroodCollectionSearch(
+        duroodCollectionTabEntries(all, tab, favouriteIds), query
+    )
+
+    Surface(
+        color = palette.cardSurface,
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, palette.hairline, RoundedCornerShape(16.dp))
+            .testTag("home_durood_collection_section")
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DuroodCollectionTabChip(
+                    label = "Arabic",
+                    count = duroodCollectionTabEntries(
+                        all, DuroodCollectionTab.ARABIC, favouriteIds
+                    ).size,
+                    selected = tab == DuroodCollectionTab.ARABIC,
+                    modifier = Modifier.weight(1f)
+                ) { tab = DuroodCollectionTab.ARABIC; openId = null }
+                DuroodCollectionTabChip(
+                    label = "Fazilat",
+                    count = duroodCollectionTabEntries(
+                        all, DuroodCollectionTab.FAZILAT, favouriteIds
+                    ).size,
+                    selected = tab == DuroodCollectionTab.FAZILAT,
+                    modifier = Modifier.weight(1f)
+                ) { tab = DuroodCollectionTab.FAZILAT; openId = null }
+                DuroodCollectionTabChip(
+                    label = "Favourite",
+                    count = duroodCollectionTabEntries(
+                        all, DuroodCollectionTab.FAVOURITE, favouriteIds
+                    ).size,
+                    selected = tab == DuroodCollectionTab.FAVOURITE,
+                    modifier = Modifier.weight(1f)
+                ) { tab = DuroodCollectionTab.FAVOURITE; openId = null }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                singleLine = true,
+                placeholder = { Text(text = "Search Durood") },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("home_durood_collection_search")
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            when {
+                entries == null -> Text(
+                    text = "Loading…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.onCardSubtext
+                )
+                all.isEmpty() -> Text(
+                    text = "Durood are downloading. Please open again in a little while.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.onCardSubtext
+                )
+                visible.isEmpty() -> Text(
+                    text = if (tab == DuroodCollectionTab.FAVOURITE && query.isBlank())
+                        "No favourite Durood yet. Tap the star on any Durood to add it here."
+                    else "No Durood found.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = palette.onCardSubtext
+                )
+                else -> LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 460.dp)
+                        .testTag("home_durood_collection_list")
+                ) {
+                    items(visible, key = { it.id }) { entry ->
+                        DuroodCollectionRow(
+                            entry = entry,
+                            open = openId == entry.id,
+                            favourite = entry.id in favouriteIds,
+                            onToggleOpen = {
+                                openId = if (openId == entry.id) null else entry.id
+                            },
+                            onToggleFavourite = {
+                                favouriteIds = if (entry.id in favouriteIds)
+                                    favouriteIds - entry.id
+                                else favouriteIds + entry.id
+                                saveDuroodFavouriteIds(context, favouriteIds)
+                            }
+                        )
+                        HorizontalDivider(color = palette.hairline, thickness = 1.dp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DuroodCollectionTabChip(
+    label: String,
+    count: Int,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val palette = AppThemeColors.palette
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (selected) palette.accent else palette.cardSurface)
+            .border(
+                1.dp,
+                if (selected) palette.accent else palette.hairline,
+                RoundedCornerShape(999.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = "$label $count",
+            style = MaterialTheme.typography.labelLarge,
+            color = if (selected) palette.onAccent else palette.onCard,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun DuroodCollectionRow(
+    entry: LocalQaEntity,
+    open: Boolean,
+    favourite: Boolean,
+    onToggleOpen: () -> Unit,
+    onToggleFavourite: () -> Unit
+) {
+    val context = LocalContext.current
+    val palette = AppThemeColors.palette
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggleOpen)
+                .padding(vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = entry.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.onCard,
+                    fontWeight = FontWeight.SemiBold
+                )
+                if (entry.titleEn.isNotBlank()) {
+                    Text(
+                        text = entry.titleEn,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCardSubtext
+                    )
+                }
+            }
+            Icon(
+                imageVector = if (favourite) Icons.Filled.Star
+                else Icons.Outlined.StarBorder,
+                contentDescription = if (favourite) "Remove from favourite"
+                else "Add to favourite",
+                tint = if (favourite) DUROOD_COLLECTION_GREEN else palette.onCardSubtext,
+                modifier = Modifier
+                    .size(24.dp)
+                    .clickable(onClick = onToggleFavourite)
+                    .testTag("durood_favourite_${entry.id}")
+            )
+            Icon(
+                imageVector = if (open) Icons.Filled.KeyboardArrowUp
+                else Icons.Filled.KeyboardArrowDown,
+                contentDescription = null,
+                tint = palette.onCardSubtext,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        if (open) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (entry.duroodTextAr.isNotBlank()) {
+                    Text(
+                        text = entry.duroodTextAr.trim(),
+                        style = MaterialTheme.typography.titleLarge.copy(
+                            textDirection = TextDirection.Rtl,
+                            lineHeight = 38.sp
+                        ),
+                        color = palette.onCard,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                val body = duroodCollectionBody(entry)
+                if (body.isNotBlank()) {
+                    Text(
+                        text = body,
+                        style = MaterialTheme.typography.bodyLarge.copy(
+                            textDirection = TextDirection.Rtl,
+                            lineHeight = 30.sp
+                        ),
+                        color = palette.onCard,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (entry.reference.isNotBlank()) {
+                    Text(
+                        text = entry.reference.trim(),
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            textDirection = TextDirection.Rtl
+                        ),
+                        color = palette.onCardSubtext,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DuroodCollectionActionChip(label = "Copy") {
+                        val clipboard = context.getSystemService(
+                            Context.CLIPBOARD_SERVICE
+                        ) as? ClipboardManager
+                        clipboard?.setPrimaryClip(
+                            ClipData.newPlainText(
+                                "Durood", duroodCollectionCopyText(entry)
+                            )
+                        )
+                        Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+                    }
+                    DuroodCollectionActionChip(label = "Share") {
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(
+                                Intent.EXTRA_TEXT,
+                                duroodCollectionCopyText(entry)
+                            )
+                        }
+                        runCatching {
+                            context.startActivity(
+                                Intent.createChooser(sendIntent, "Share Durood")
+                            )
+                        }
+                    }
+                    DuroodCollectionActionChip(
+                        label = if (favourite) "Favourite ✓" else "Favourite"
+                    ) { onToggleFavourite() }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DuroodCollectionActionChip(label: String, onClick: () -> Unit) {
+    val palette = AppThemeColors.palette
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(palette.accent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = palette.onAccent,
+            fontWeight = FontWeight.Bold
+        )
+    }
+}

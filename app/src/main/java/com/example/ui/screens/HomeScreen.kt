@@ -120,6 +120,8 @@ import com.example.ui.capFeedbackMessage
 import com.example.ui.exactCapRefusal
 import com.example.ui.components.AnnouncementDialog
 import com.example.ui.components.BlackPillButton
+import com.example.ui.components.DuroodCollectionButton
+import com.example.ui.components.DuroodCollectionSection
 import com.example.ui.components.FaintGridBackground
 import com.example.ui.components.MilestoneBadgeCelebrationDialog
 import com.example.ui.components.OfflineSyncBadge
@@ -220,6 +222,9 @@ fun HomeScreen(
     val palette = AppThemeColors.palette
     var showCustomDialog by remember { mutableStateOf(initialShowCustomDialog) }
     var showAskDialog by remember { mutableStateOf(false) }
+    // Durood Collection (owner order 18 Dec 2026): expands under the
+    // TOTAL RECITED card.
+    var showDuroodCollection by remember { mutableStateOf(false) }
     // Fix 247 (Ask Any Question): Q&A search — repository is cheap to
     // hold here; the dialog owns all of its own search state.
     // Fix 303 (local search): the repositories read Room now, so they
@@ -516,11 +521,15 @@ fun HomeScreen(
                             style = MaterialTheme.typography.labelSmall,
                             color = palette.onCardSubtext
                         )
-                        Text(
-                            text = uiState.progressPercentFormatted,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = palette.onCard,
-                            fontWeight = FontWeight.Bold
+                        // Durood Collection (owner order 18 Dec 2026):
+                        // small white button, green border, top-right
+                        // corner where the percent used to sit; the
+                        // percent now sits above the progress line.
+                        DuroodCollectionButton(
+                            expanded = showDuroodCollection,
+                            onClick = {
+                                showDuroodCollection = !showDuroodCollection
+                            }
                         )
                     }
 
@@ -541,6 +550,20 @@ fun HomeScreen(
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        Text(
+                            text = uiState.progressPercentFormatted,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = palette.onCard,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(4.dp))
 
                     Box(
                         modifier = Modifier
@@ -574,6 +597,10 @@ fun HomeScreen(
                         )
                     }
                 }
+            }
+
+            if (showDuroodCollection) {
+                DuroodCollectionSection()
             }
 
             Surface(
