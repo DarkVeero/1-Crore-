@@ -82,6 +82,14 @@ internal fun duroodCollectionTabEntries(
 internal fun duroodCollectionFold(text: String): String =
     text.lowercase(Locale.ROOT)
         .filterNot { it.code in 0x064B..0x0652 || it.code == 0x0670 || it.code == 0x0640 }
+        // Audit 18 Dec: poster text mixes Arabic ي/ك with Urdu ی/ک —
+        // fold both spellings to one so either keyboard finds it.
+        .replace('ي', 'ی')
+        .replace('ك', 'ک')
+        .replace('ة', 'ۃ')
+        .replace('أ', 'ا')
+        .replace('إ', 'ا')
+        .replace('آ', 'ا')
         .trim()
 
 internal fun duroodCollectionSearch(
@@ -93,7 +101,8 @@ internal fun duroodCollectionSearch(
     return entries.filter { entry ->
         duroodCollectionFold(entry.title).contains(q) ||
             duroodCollectionFold(entry.titleEn).contains(q) ||
-            duroodCollectionFold(entry.answer).contains(q)
+            duroodCollectionFold(entry.answer).contains(q) ||
+            duroodCollectionFold(entry.reference).contains(q)
     }
 }
 
@@ -127,12 +136,21 @@ internal fun duroodCollectionDisplayTitle(entry: LocalQaEntity): String {
     else candidate.take(90).substringBeforeLast(" ").trim() + "…"
 }
 
+// Import strips the poster's "حوالہ:" label (Ask card adds its own
+// "Source:"); here the label is shown so the line reads as hawala.
+internal fun duroodCollectionHawala(entry: LocalQaEntity): String {
+    val ref = entry.reference.trim()
+    return if (ref.isEmpty() || ref.startsWith("حوالہ")) ref else "حوالہ: $ref"
+}
+
 internal fun duroodCollectionCopyText(entry: LocalQaEntity): String {
     val parts = mutableListOf(duroodCollectionDisplayTitle(entry))
     if (entry.duroodTextAr.isNotBlank()) parts.add(entry.duroodTextAr.trim())
     val body = duroodCollectionBody(entry)
     if (body.isNotBlank()) parts.add(body)
-    if (entry.reference.isNotBlank()) parts.add(entry.reference.trim())
+    if (entry.reference.isNotBlank()) {
+        parts.add(duroodCollectionHawala(entry))
+    }
     return parts.joinToString("\n\n")
 }
 
@@ -191,13 +209,25 @@ fun DuroodCollectionSection() {
 
     LaunchedEffect(Unit) {
         val db = AppDatabase.getInstance(context)
-        entries = db.localQaDao().getByCategory(LocalDataSync.DUROOD_CATEGORY)
-            .filter { it.active }
-            .sortedBy { it.id }
+        suspend fun load(): List<LocalQaEntity> =
+            db.localQaDao().getByCategory(LocalDataSync.DUROOD_CATEGORY)
+                .filter { it.active }
+                .sortedBy { it.id }
+        entries = load()
         if (entries.isNullOrEmpty()) {
-            // Data file has not landed yet — nudge the normal sync;
-            // the list fills on the next open once it downloads.
+            // Data file has not landed yet — nudge the normal sync
+            // and keep re-checking while the section stays open, so
+            // the list fills by itself once the download lands
+            // (audit 18 Dec: before, it only filled on reopen).
             LocalDataSync.refresh(context)
+            repeat(20) {
+                kotlinx.coroutines.delay(3_000)
+                val reloaded = load()
+                if (reloaded.isNotEmpty()) {
+                    entries = reloaded
+                    return@LaunchedEffect
+                }
+            }
         }
     }
 
@@ -372,17 +402,23 @@ private fun DuroodCollectionRow(
                     )
                 }
             }
-            Icon(
-                imageVector = if (favourite) Icons.Filled.Star
-                else Icons.Outlined.StarBorder,
-                contentDescription = if (favourite) "Remove from favourite"
-                else "Add to favourite",
-                tint = if (favourite) DUROOD_COLLECTION_GREEN else palette.onCardSubtext,
+            Box(
                 modifier = Modifier
-                    .size(24.dp)
+                    .size(40.dp)
+                    .clip(RoundedCornerShape(999.dp))
                     .clickable(onClick = onToggleFavourite)
-                    .testTag("durood_favourite_${entry.id}")
-            )
+                    .testTag("durood_favourite_${entry.id}"),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (favourite) Icons.Filled.Star
+                    else Icons.Outlined.StarBorder,
+                    contentDescription = if (favourite) "Remove from favourite"
+                    else "Add to favourite",
+                    tint = if (favourite) DUROOD_COLLECTION_GREEN else palette.onCardSubtext,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
             Icon(
                 imageVector = if (open) Icons.Filled.KeyboardArrowUp
                 else Icons.Filled.KeyboardArrowDown,
@@ -425,7 +461,7 @@ private fun DuroodCollectionRow(
                 }
                 if (entry.reference.isNotBlank()) {
                     Text(
-                        text = entry.reference.trim(),
+                        text = duroodCollectionHawala(entry),
                         style = MaterialTheme.typography.bodyMedium.copy(
                             textDirection = TextDirection.Rtl
                         ),

@@ -110,7 +110,7 @@ class DuroodCollectionTest {
         assertTrue(text.startsWith("درودِ تاج"))
         assertTrue(text.contains("اَللّٰہُمَّ صَلِّ عَلٰی مُحَمَّدٍ"))
         assertTrue(text.contains("روزی میں برکت"))
-        assertTrue(text.endsWith("درود شریف کی برکتیں، صفحہ 10"))
+        assertTrue(text.endsWith("حوالہ: درود شریف کی برکتیں، صفحہ 10"))
         // No blank hawala line invented for entries without one.
         assertTrue(!duroodCollectionCopyText(fazilatEntry).endsWith("\n"))
     }
