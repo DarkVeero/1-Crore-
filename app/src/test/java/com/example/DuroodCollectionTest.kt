@@ -6,6 +6,7 @@ import com.example.ui.components.duroodCollectionBody
 import com.example.ui.components.duroodCollectionCopyText
 import com.example.ui.components.duroodCollectionDisplayTitle
 import com.example.ui.components.duroodCollectionSearch
+import com.example.ui.components.duroodCollectionDalailSections
 import com.example.ui.components.duroodCollectionTabEntries
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -101,6 +102,26 @@ class DuroodCollectionTest {
         assertEquals(
             "چھ لاکھ درود شریف پڑھنے کا ثواب ملتا ہے",
             duroodCollectionDisplayTitle(generic)
+        )
+    }
+
+    @Test
+    fun dalailSectionsGroupedInTartibNotLooseEntries() {
+        // Owner shape: ek Dalail entry, hisse andar tartib se,
+        // bahar alag entries nahi.
+        val hizb5 = entry(id = "dalail_hizb5", title = "حزب 5", arabic = "x")
+        val hizb1 = entry(id = "dalail_hizb1", title = "حزب 1", arabic = "x")
+        val muqaddama = entry(id = "dalail_muqaddama", title = "مقدمہ", arabic = "x")
+        val withDalail = all + listOf(hizb5, hizb1, muqaddama)
+        assertEquals(
+            listOf(muqaddama, hizb1, hizb5),
+            duroodCollectionDalailSections(withDalail)
+        )
+        assertEquals(
+            listOf(arabicEntry),
+            duroodCollectionTabEntries(
+                withDalail, DuroodCollectionTab.ARABIC, emptySet()
+            )
         )
     }
 

@@ -69,13 +69,38 @@ internal val DUROOD_COLLECTION_GREEN = Color(0xFF009646)
 
 internal enum class DuroodCollectionTab { ARABIC, FAZILAT, FAVOURITE }
 
+// Owner shape 18 Dec 2026: baray Durood/wazaif EK entry honge,
+// tap par neeche saare hisse tartib se khulenge. Dalail-ul-Khairat
+// ke hisse data mein alag rows hain (har hizb bara hai) lekin UI
+// mein ek hi "دلائل الخیرات" entry dikhti hai.
+internal val DALAIL_SECTION_ORDER = listOf(
+    "dalail_tariqa", "dalail_muqaddama", "dalail_fazl",
+    "dalail_rawda", "dalail_asma",
+    "dalail_hizb1", "dalail_hizb2", "dalail_hizb3", "dalail_hizb4",
+    "dalail_hizb5", "dalail_hizb6", "dalail_hizb7", "dalail_hizb8",
+    "dalail_salat_bir"
+)
+
+internal fun duroodCollectionDalailSections(
+    entries: List<LocalQaEntity>
+): List<LocalQaEntity> {
+    val byId = entries.associateBy { it.id }
+    return DALAIL_SECTION_ORDER.mapNotNull { byId[it] }
+}
+
 internal fun duroodCollectionTabEntries(
     entries: List<LocalQaEntity>,
     tab: DuroodCollectionTab,
     favouriteIds: Set<String>
 ): List<LocalQaEntity> = when (tab) {
-    DuroodCollectionTab.ARABIC -> entries.filter { it.duroodTextAr.isNotBlank() }
-    DuroodCollectionTab.FAZILAT -> entries.filter { it.duroodTextAr.isBlank() }
+    // Dalail sections bahar alag entries nahi — ek group entry
+    // ke andar hain (DuroodCollectionDalailRow).
+    DuroodCollectionTab.ARABIC -> entries.filter {
+        it.duroodTextAr.isNotBlank() && it.id !in DALAIL_SECTION_ORDER
+    }
+    DuroodCollectionTab.FAZILAT -> entries.filter {
+        it.duroodTextAr.isBlank() && it.id !in DALAIL_SECTION_ORDER
+    }
     DuroodCollectionTab.FAVOURITE -> entries.filter { it.id in favouriteIds }
 }
 
@@ -205,6 +230,7 @@ fun DuroodCollectionSection() {
     var tab by remember { mutableStateOf(DuroodCollectionTab.ARABIC) }
     var query by remember { mutableStateOf("") }
     var openId by remember { mutableStateOf<String?>(null) }
+    var dalailOpen by remember { mutableStateOf(false) }
     var favouriteIds by remember { mutableStateOf(loadDuroodFavouriteIds(context)) }
 
     LaunchedEffect(Unit) {
@@ -235,6 +261,15 @@ fun DuroodCollectionSection() {
     val visible = duroodCollectionSearch(
         duroodCollectionTabEntries(all, tab, favouriteIds), query
     )
+    val dalailSections = duroodCollectionDalailSections(all)
+    // Group entry Arabic tab mein sab se upar; search mein tab
+    // dikhe jab query kisi hisse se match kare.
+    val showDalail = dalailSections.isNotEmpty() &&
+        tab == DuroodCollectionTab.ARABIC &&
+        (query.isBlank() ||
+            duroodCollectionSearch(dalailSections, query).isNotEmpty() ||
+            duroodCollectionFold("دلائل الخیرات Dalail-ul-Khairat")
+                .contains(duroodCollectionFold(query)))
 
     Surface(
         color = palette.cardSurface,
@@ -300,7 +335,7 @@ fun DuroodCollectionSection() {
                     style = MaterialTheme.typography.bodyMedium,
                     color = palette.onCardSubtext
                 )
-                visible.isEmpty() -> Text(
+                visible.isEmpty() && !showDalail -> Text(
                     text = if (tab == DuroodCollectionTab.FAVOURITE && query.isBlank())
                         "No favourite Durood yet. Tap the star on any Durood to add it here."
                     else "No Durood found.",
@@ -313,6 +348,27 @@ fun DuroodCollectionSection() {
                         .heightIn(max = 460.dp)
                         .testTag("home_durood_collection_list")
                 ) {
+                    if (showDalail) {
+                        item(key = "dalail_group") {
+                            DuroodCollectionDalailRow(
+                                sections = dalailSections,
+                                open = dalailOpen,
+                                openSectionId = openId,
+                                favouriteIds = favouriteIds,
+                                onToggleOpen = { dalailOpen = !dalailOpen },
+                                onToggleSection = { id ->
+                                    openId = if (openId == id) null else id
+                                },
+                                onToggleFavourite = { id ->
+                                    favouriteIds = if (id in favouriteIds)
+                                        favouriteIds - id
+                                    else favouriteIds + id
+                                    saveDuroodFavouriteIds(context, favouriteIds)
+                                }
+                            )
+                            HorizontalDivider(color = palette.hairline, thickness = 1.dp)
+                        }
+                    }
                     items(visible, key = { it.id }) { entry ->
                         DuroodCollectionRow(
                             entry = entry,
@@ -330,6 +386,69 @@ fun DuroodCollectionSection() {
                         )
                         HorizontalDivider(color = palette.hairline, thickness = 1.dp)
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DuroodCollectionDalailRow(
+    sections: List<LocalQaEntity>,
+    open: Boolean,
+    openSectionId: String?,
+    favouriteIds: Set<String>,
+    onToggleOpen: () -> Unit,
+    onToggleSection: (String) -> Unit,
+    onToggleFavourite: (String) -> Unit
+) {
+    val palette = AppThemeColors.palette
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onToggleOpen)
+                .padding(vertical = 12.dp)
+                .testTag("durood_dalail_group"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "دلائل الخیرات",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.onCard,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Dalail-ul-Khairat · ${sections.size} hisse, din ba din tartib se",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = palette.onCardSubtext
+                )
+            }
+            Icon(
+                imageVector = if (open) Icons.Filled.KeyboardArrowUp
+                else Icons.Filled.KeyboardArrowDown,
+                contentDescription = null,
+                tint = palette.onCardSubtext,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+        if (open) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 12.dp, bottom = 8.dp)
+            ) {
+                sections.forEach { section ->
+                    DuroodCollectionRow(
+                        entry = section,
+                        open = openSectionId == section.id,
+                        favourite = section.id in favouriteIds,
+                        onToggleOpen = { onToggleSection(section.id) },
+                        onToggleFavourite = { onToggleFavourite(section.id) }
+                    )
+                    HorizontalDivider(color = palette.hairline, thickness = 1.dp)
                 }
             }
         }
