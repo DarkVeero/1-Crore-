@@ -12,10 +12,10 @@
       }
     },
     "durood": {
-      "url": "https://raw.githubusercontent.com/DarkVeero/1-Crore-/main/local-data/durood-v5.json.gz",
-      "sha256": "e1cbd9bd35893d518b0b0e2ec3f199c720c34ec4904f54f9b1d445d86e5858f1",
-      "bytes": 124962,
-      "version": 5,
+      "url": "https://raw.githubusercontent.com/DarkVeero/1-Crore-/main/local-data/durood-v6.json.gz",
+      "sha256": "af0c260c68f3f2f4904fbdad75cd6724d3ae7c92a8a19897941797d5a227d1ac",
+      "bytes": 123959,
+      "version": 6,
       "entries": {
         "durood": 153
       }

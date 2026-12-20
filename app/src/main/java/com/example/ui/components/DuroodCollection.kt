@@ -101,20 +101,38 @@ internal fun duroodCollectionTabEntries(
     DuroodCollectionTab.FAZILAT -> entries.filter {
         it.duroodTextAr.isBlank() && it.id !in DALAIL_SECTION_ORDER
     }
-    DuroodCollectionTab.FAVOURITE -> entries.filter { it.id in favouriteIds }
+    DuroodCollectionTab.FAVOURITE -> entries
+        .filter { it.id in favouriteIds }
+        .sortedWith(
+            compareBy(
+                { DALAIL_SECTION_ORDER.indexOf(it.id).let { i -> if (i < 0) Int.MAX_VALUE else i } },
+                { it.id }
+            )
+        )
 }
 
 internal fun duroodCollectionFold(text: String): String =
     text.lowercase(Locale.ROOT)
-        .filterNot { it.code in 0x064B..0x0652 || it.code == 0x0670 || it.code == 0x0640 }
-        // Audit 18 Dec: poster text mixes Arabic ي/ك with Urdu ی/ک —
-        // fold both spellings to one so either keyboard finds it.
+        // Audit 20 Dec 2026: strip ALL Arabic vowel/Quranic marks
+        // (064B-065F, 0670, 06D6-06ED, tatweel) — the old range
+        // missed marks present in the data, so airaab-less queries
+        // like "اللهم صل على محمد" found nothing.
+        .filterNot {
+            it.code in 0x064B..0x065F || it.code == 0x0670 ||
+                it.code in 0x06D6..0x06ED || it.code == 0x0640
+        }
+        // Poster text mixes Arabic/Urdu letter forms — fold both
+        // spellings to one so either keyboard finds it.
         .replace('ي', 'ی')
+        .replace('ى', 'ی')
         .replace('ك', 'ک')
         .replace('ة', 'ۃ')
+        .replace('ه', 'ہ')
+        .replace('ھ', 'ہ')
         .replace('أ', 'ا')
         .replace('إ', 'ا')
         .replace('آ', 'ا')
+        .replace(Regex("\\s+"), " ")
         .trim()
 
 internal fun duroodCollectionSearch(
@@ -123,11 +141,17 @@ internal fun duroodCollectionSearch(
 ): List<LocalQaEntity> {
     val q = duroodCollectionFold(query)
     if (q.isEmpty()) return entries
+    // Audit 20 Dec 2026: keywords bhi search hon ("darood",
+    // "salaat" pehle 0 dete thay) aur har lafz alag match ho
+    // ("durood taj" pehle 0 deta tha).
+    val tokens = q.split(" ").filter { it.isNotEmpty() }
     return entries.filter { entry ->
-        duroodCollectionFold(entry.title).contains(q) ||
-            duroodCollectionFold(entry.titleEn).contains(q) ||
-            duroodCollectionFold(entry.answer).contains(q) ||
-            duroodCollectionFold(entry.reference).contains(q)
+        val haystack = duroodCollectionFold(
+            entry.title + " " + entry.titleEn + " " + entry.answer +
+                " " + entry.reference + " " + entry.keywordsText +
+                " " + entry.keywordsNormText
+        )
+        tokens.all { haystack.contains(it) }
     }
 }
 
@@ -258,10 +282,25 @@ fun DuroodCollectionSection() {
     }
 
     val all = entries ?: emptyList()
-    val visible = duroodCollectionSearch(
-        duroodCollectionTabEntries(all, tab, favouriteIds), query
-    )
-    val dalailSections = duroodCollectionDalailSections(all)
+    // Audit 20 Dec 2026 (smoothness): fold/search har recomposition
+    // par dobara na chale — sirf entries/tab/query/favourites badle
+    // par. Slow phone par search keystroke jank isi se tha.
+    val visible = remember(all, tab, favouriteIds, query) {
+        duroodCollectionSearch(
+            duroodCollectionTabEntries(all, tab, favouriteIds), query
+        )
+    }
+    val dalailSections = remember(all) { duroodCollectionDalailSections(all) }
+    val arabicCount = remember(all) {
+        duroodCollectionTabEntries(all, DuroodCollectionTab.ARABIC, emptySet()).size +
+            duroodCollectionDalailSections(all).size
+    }
+    val fazilatCount = remember(all) {
+        duroodCollectionTabEntries(all, DuroodCollectionTab.FAZILAT, emptySet()).size
+    }
+    val favouriteCount = remember(all, favouriteIds) {
+        duroodCollectionTabEntries(all, DuroodCollectionTab.FAVOURITE, favouriteIds).size
+    }
     // Group entry Arabic tab mein sab se upar; search mein tab
     // dikhe jab query kisi hisse se match kare.
     val showDalail = dalailSections.isNotEmpty() &&
@@ -286,25 +325,19 @@ fun DuroodCollectionSection() {
             ) {
                 DuroodCollectionTabChip(
                     label = "Arabic",
-                    count = duroodCollectionTabEntries(
-                        all, DuroodCollectionTab.ARABIC, favouriteIds
-                    ).size,
+                    count = arabicCount,
                     selected = tab == DuroodCollectionTab.ARABIC,
                     modifier = Modifier.weight(1f)
                 ) { tab = DuroodCollectionTab.ARABIC; openId = null }
                 DuroodCollectionTabChip(
                     label = "Fazilat",
-                    count = duroodCollectionTabEntries(
-                        all, DuroodCollectionTab.FAZILAT, favouriteIds
-                    ).size,
+                    count = fazilatCount,
                     selected = tab == DuroodCollectionTab.FAZILAT,
                     modifier = Modifier.weight(1f)
                 ) { tab = DuroodCollectionTab.FAZILAT; openId = null }
                 DuroodCollectionTabChip(
                     label = "Favourite",
-                    count = duroodCollectionTabEntries(
-                        all, DuroodCollectionTab.FAVOURITE, favouriteIds
-                    ).size,
+                    count = favouriteCount,
                     selected = tab == DuroodCollectionTab.FAVOURITE,
                     modifier = Modifier.weight(1f)
                 ) { tab = DuroodCollectionTab.FAVOURITE; openId = null }

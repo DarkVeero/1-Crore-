@@ -151,8 +151,8 @@ service cloud.firestore {
     match /announcements/{announcementId} {
       allow get: if isSignedIn() && isValidId(announcementId);
       allow list: if isSignedIn();
-      allow create, update: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
-      allow delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+      allow create, update: if isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+      allow delete: if isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
     }
 
     // Fix 247 (Ask Any Question, 2 Dec 2026): cloud Q&A knowledge.
@@ -204,8 +204,8 @@ service cloud.firestore {
     match /qa_knowledge/{qaId} {
       allow get: if isSignedIn() && isValidId(qaId);
       allow list: if isSignedIn();
-      allow create, update: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'] && isValidQaEntry(incoming());
-      allow delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+      allow create, update: if isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'] && isValidQaEntry(incoming());
+      allow delete: if isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
     }
 
     // Fix 247: unanswered-question log — users log the question text only
@@ -217,13 +217,13 @@ service cloud.firestore {
     // older clients without the field keep working.
     match /qa_unanswered/{logId} {
       allow get: if false;
-      allow list: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+      allow list: if isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
       allow create: if isSignedIn() && isValidId(logId) &&
                        incoming().keys().hasOnly(['questionText', 'askedAtMillis', 'type']) &&
                        incoming().questionText is string && incoming().questionText.size() >= 1 && incoming().questionText.size() <= 500 &&
                        incoming().askedAtMillis is int && incoming().askedAtMillis >= 0 &&
                        (!('type' in incoming()) || incoming().type in ['question', 'book']);
-      allow update, delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+      allow update, delete: if isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
     }
 
     // Fix 247: Ask feature config — on/off switch + messages. Public read,
@@ -232,8 +232,8 @@ service cloud.firestore {
     match /qa_config/{configId} {
       allow get: if isSignedIn() && isValidId(configId);
       allow list: if isSignedIn();
-      allow create, update: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
-      allow delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+      allow create, update: if isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+      allow delete: if isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
     }
 
     // Book PDF Finder (2 Dec 2026): the Dars-e-Nizami book index.
@@ -277,8 +277,8 @@ service cloud.firestore {
     match /qa_books/{bookId} {
       allow get: if isSignedIn() && isValidId(bookId);
       allow list: if isSignedIn();
-      allow create, update: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'] && isValidQaBook(incoming());
-      allow delete: if isSignedIn() && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
+      allow create, update: if isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'] && isValidQaBook(incoming());
+      allow delete: if isSignedIn() && request.auth.token.email_verified == true && request.auth.token.email in ['1croresupport@gmail.com', 'mrmudasir1269@gmail.com'];
     }
 
     match /users/{userId} {

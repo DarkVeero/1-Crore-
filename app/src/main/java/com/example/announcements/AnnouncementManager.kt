@@ -8352,12 +8352,24 @@ object AnnouncementFrequencyStore {
     ): Boolean {
         // Owner rule (16 Dec 2026): show-once is pakka for EVERY
         // announcement, not only showOnce docs — a tray tap after
-        // the popup already showed must not pop it up again. The
-        // risala family is exempt: its cap is once-a-day for 3
-        // days, and tapping its tray notification to reach the
-        // Download button is the user asking, not a repeat.
+        // the popup already showed must not pop it up again.
+        // Risala family ka cap din mein ek dafa hai, tray tap
+        // samet (owner order 20 Dec 2026, neeche wala gate).
         if (RisalaAnnouncementPolicy.isRisalaAnnouncement(announcement)) {
-            return false
+            // Owner order 20 Dec 2026: risala din mein sirf ek
+            // dafa — tray tap bhi. Aaj family (main+reminder)
+            // impression lag chuka ho ya Download ho chuka ho to
+            // tap par popup dobara nahi khulega.
+            val record = readRecord(context, userId, announcement.id)
+            val sibling = readRecord(
+                context, userId,
+                RisalaAnnouncementPolicy.siblingId(announcement.id)
+            )
+            if (record.actedOn || sibling.actedOn) return true
+            val today = pktLocalDate(System.currentTimeMillis())
+            return (record.impressionTimestamps +
+                sibling.impressionTimestamps)
+                .any { pktLocalDate(it) == today }
         }
         val record = readRecord(context, userId, announcement.id)
         // A showOnce doc keeps the old promise: a push post is

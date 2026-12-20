@@ -101,7 +101,6 @@ import com.example.groups.isInviteCodeForJoinedGroup
 import com.example.groups.freshMemberHistoryDays
 import com.example.groups.freshPeriodHistories
 import com.example.groups.memberHistoryRosterValid
-import com.example.groups.shouldClearPendingInvite
 import com.example.ui.auth.AuthFlowStore
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.LinkPasswordScreen
@@ -1086,11 +1085,14 @@ internal fun MainTabScaffold(
             },
             onJoinFailed = { err ->
                 pendingInviteJoinInFlight = false
-                if (shouldClearPendingInvite(err)) {
-                    settledInviteCode = code
-                    PendingInviteStore.clear(context, code, userId = joinUid)
-                    PendingInviteStore.markInviteHandled(context, code, userId = joinUid)
-                }
+                // Owner order 20 Dec 2026: ek dafa ke baad dobara
+                // nahi. Transient/limit fail par bhi pending invite
+                // settle ho jata hai — warna har cold start par
+                // auto-join + error repeat hota tha. Fresh link tap
+                // ya manual code se join phir bhi ho sakta hai.
+                settledInviteCode = code
+                PendingInviteStore.clear(context, code, userId = joinUid)
+                PendingInviteStore.markInviteHandled(context, code, userId = joinUid)
             }
         )
     }
@@ -1153,6 +1155,12 @@ internal fun MainTabScaffold(
             ) {
                 PendingInviteStore.markInviteHandled(context, code, userId = clipboardUid)
             } else {
+                // Owner order 20 Dec 2026: prompt dikha = handled.
+                // App kill / transient fail ke baad bhi ye prompt
+                // dobara nahi aayega; Join is ek dafa mein hi hai,
+                // baad mein manual code/link tap chalega.
+                PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
+                PendingInviteStore.markInviteHandled(context, code, userId = clipboardUid)
                 clipboardInviteCode = code
             }
         }
@@ -1175,20 +1183,17 @@ internal fun MainTabScaffold(
                         code,
                         onJoined = { joined ->
                             // Never ask again for this code on later
-                            // cold starts — marked only once the join
-                            // actually lands (or proves invalid below),
-                            // so a transient failure can ask again.
+                            // cold starts (owner order 20 Dec 2026:
+                            // prompt dikha = handled, fail par bhi).
                             PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
                             PendingInviteStore.markInviteHandled(context, code, userId = clipboardUid)
                             navController.navigate("group_detail/${joined.id}") {
                                 launchSingleTop = true
                             }
                         },
-                        onJoinFailed = { err ->
-                            if (shouldClearPendingInvite(err)) {
-                                PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
-                                PendingInviteStore.markInviteHandled(context, code, userId = clipboardUid)
-                            }
+                        onJoinFailed = {
+                            PendingInviteStore.markClipboardDismissed(context, code, userId = clipboardUid)
+                            PendingInviteStore.markInviteHandled(context, code, userId = clipboardUid)
                         }
                     )
                 }) { Text("Join") }

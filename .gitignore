@@ -19,3 +19,5 @@ debug.keystore
 *-debug.log
 
 .firebase/
+*.jks
+*.keystore
