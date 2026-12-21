@@ -9,7 +9,6 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
-import android.os.Bundle
 import android.widget.RemoteViews
 import com.example.MainActivity
 import com.example.R
@@ -44,8 +43,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             // widget until the next push).
             val views = buildRemoteViews(
                 context, cachedToday, cachedTotal,
-                isFloatingRunning = isFloatingRunning,
-                small = isSmallWidget(appWidgetManager, appWidgetId)
+                isFloatingRunning = isFloatingRunning
             )
             appWidgetManager.updateAppWidget(appWidgetId, views)
         }
@@ -56,24 +54,6 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
         }
         // Also refresh asynchronously from the local Room database to guarantee exact live values
         WidgetAndFloatingBridge.refreshWidgetsFromDatabaseAsync(context)
-    }
-
-    // Fix 157: resize par layout badle — chhota size compact layout,
-    // bara size poora. Dedup reset lazmi warna same counts par purana
-    // layout chipka rehta tha.
-    override fun onAppWidgetOptionsChanged(
-        context: Context,
-        appWidgetManager: AppWidgetManager,
-        appWidgetId: Int,
-        newOptions: Bundle
-    ) {
-        super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
-        synchronized(pushLock) {
-            lastPushedToday = null
-            lastPushedTotal = null
-            lastPushedFloating = null
-        }
-        onUpdate(context, appWidgetManager, intArrayOf(appWidgetId))
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -322,27 +302,16 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        internal fun isSmallWidget(manager: AppWidgetManager, id: Int): Boolean {
-            val o = runCatching { manager.getAppWidgetOptions(id) }.getOrNull() ?: return false
-            val w = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0)
-            val h = o.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0)
-            return (w in 1 until 150) || (h in 1 until 110)
-        }
-
         fun buildRemoteViews(
             context: Context,
             todayCount: Long,
             totalCount: Long,
             // R3-P2-16: the widget shows the ON state whenever ANY pill is
             // running, not only Main — a running group pill used to read OFF.
-            isFloatingRunning: Boolean = FloatingCounterManager.isRunning(context),
-            small: Boolean = false
+            isFloatingRunning: Boolean = FloatingCounterManager.isRunning(context)
         ): RemoteViews {
             val appContext = context.applicationContext
-            val views = RemoteViews(
-                appContext.packageName,
-                if (small) R.layout.widget_one_crore_small else R.layout.widget_one_crore
-            )
+            val views = RemoteViews(appContext.packageName, R.layout.widget_one_crore)
 
             views.setTextViewText(R.id.widget_today_count, formatNumber(com.example.boundedDisplayCount(todayCount)))
             // Round 44 Area A F6: total renders
@@ -356,7 +325,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             // className setter). The floating toggle's
             // description carries its state, set below
             // with the ON/OFF rendering.
-            if (!small) views.setContentDescription(
+            views.setContentDescription(
                 R.id.widget_btn_add_custom,
                 "Add custom amount"
             )
@@ -379,7 +348,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                 addCustomIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            if (!small) views.setOnClickPendingIntent(R.id.widget_btn_add_custom, addCustomPendingIntent)
+            views.setOnClickPendingIntent(R.id.widget_btn_add_custom, addCustomPendingIntent)
 
             // 2. "Open Counter" -> opens the Counter page directly
             val openCounterIntent = Intent(appContext, MainActivity::class.java).apply {
@@ -398,7 +367,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
             views.setOnClickPendingIntent(R.id.widget_btn_open_counter, openCounterPendingIntent)
 
             // 3. "Floating Button" / "Floating ON" -> toggles the floating button ON/OFF
-            if (!small && isFloatingRunning) {
+            if (isFloatingRunning) {
                 views.setInt(
                     R.id.widget_btn_floating,
                     "setBackgroundResource",
@@ -410,7 +379,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                     R.id.widget_btn_floating,
                     "Floating button on. Tap to turn off"
                 )
-            } else if (!small) {
+            } else {
                 views.setInt(
                     R.id.widget_btn_floating,
                     "setBackgroundResource",
@@ -433,7 +402,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                 floatingBroadcastIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            if (!small) views.setOnClickPendingIntent(R.id.widget_btn_floating, floatingPendingIntent)
+            views.setOnClickPendingIntent(R.id.widget_btn_floating, floatingPendingIntent)
 
             // Tapping the counts header also opens the Counter screen.
             // Round 31 Area A F7: the root is clickable, so
@@ -507,8 +476,7 @@ class OneCroreWidgetProvider : AppWidgetProvider() {
                                 context = appContext,
                                 todayCount = safeToday,
                                 totalCount = safeTotal,
-                                isFloatingRunning = isFloatingRunning,
-                                small = isSmallWidget(manager, id)
+                                isFloatingRunning = isFloatingRunning
                             )
                         )
                     }
