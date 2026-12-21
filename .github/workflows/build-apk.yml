@@ -82,7 +82,7 @@ jobs:
 
       - name: Unit tests (Fix 157 - pehle kabhi nahi chalte thay)
         continue-on-error: true
-        run: gradle :app:testReleaseUnitTest --no-daemon --console=plain
+        run: gradle :app:test --no-daemon --console=plain
         env:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
