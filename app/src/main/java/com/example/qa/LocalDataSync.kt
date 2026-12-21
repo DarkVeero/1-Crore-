@@ -4985,9 +4985,13 @@ object LocalDataSync {
                     .setConstraints(constraints)
                     .build()
                 try {
+                    // Fix 156: UPDATE, not KEEP — code 155 renamed
+                    // this worker, so a KEEP-preserved schedule from
+                    // an older build named a dead class forever
+                    // (same break as SyncWorker).
                     WorkManager.getInstance(appContext).enqueueUniquePeriodicWork(
                         UNIQUE_LOCAL_DATA_SYNC_WORK,
-                        ExistingPeriodicWorkPolicy.KEEP,
+                        ExistingPeriodicWorkPolicy.UPDATE,
                         request
                     )
                 } catch (_: IllegalStateException) {

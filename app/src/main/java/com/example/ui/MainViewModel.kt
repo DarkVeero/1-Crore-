@@ -3454,6 +3454,12 @@ class MainViewModel(
             raw.contains("PERMISSION_DENIED", ignoreCase = true) ||
                 raw.contains("permission", ignoreCase = true) ->
                 "Sync failed: server refused the write (permissions)"
+            // Fix 156: quota exhaustion fell through to the raw
+            // truncated branch, hiding the one fact that matters
+            // (it self-heals at the daily reset).
+            raw.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ||
+                raw.contains("quota", ignoreCase = true) ->
+                "Sync failed: server daily limit reached — will sync after it resets"
             error is TimeoutException || raw.contains("timed out", ignoreCase = true) ->
                 "Sync failed: timed out"
             raw.contains("UNAVAILABLE", ignoreCase = true) ->
@@ -8414,7 +8420,20 @@ class MainViewModel(
                     // Round 41 Area B F1 (audit):
                     // exact-or-bounded code in the
                     // status banner / TalkBack.
-                    statusMessageFlow.value = "Group created · Code: ${GroupLogic.boundedInviteCodeForDisplay(created.inviteCode)}"
+                    // Fix 156: a create whose cloud push did not land
+                    // is local-only (invite code resolves for nobody
+                    // yet) — say that plainly instead of "created".
+                    // The pending-create retry lands it on refresh /
+                    // next sync; the code stays the same.
+                    statusMessageFlow.value =
+                        if (GroupRepository.isGroupCreatePendingSync(
+                                appContext, created.id, actorUserId
+                            )
+                        ) {
+                            "Group saved on this phone · Code: ${GroupLogic.boundedInviteCodeForDisplay(created.inviteCode)} · server sync pending — invite will work after sync"
+                        } else {
+                            "Group created · Code: ${GroupLogic.boundedInviteCodeForDisplay(created.inviteCode)}"
+                        }
                     // Fix 313: seed this member's history doc in the new
                     // group so the other members can open it.
                     if (created.type == GroupType.MAIN_DUROOD) {

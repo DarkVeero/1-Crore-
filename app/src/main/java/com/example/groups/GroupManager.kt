@@ -839,7 +839,32 @@ object GroupRepository {
         MEMBER_GONE }
     private const val KEY_GROUP_FLOATING_UNSYNCED_TAPS = "group_floating_unsynced_taps"
     private const val GROUP_FLOATING_BATCH_SYNC_THRESHOLD = 100L
-    private const val FIRESTORE_OP_TIMEOUT_MS = 8_000L
+    // Fix 156: 8s was too tight for a transaction (read + commit,
+    // cold gRPC channel + auth token) on a slow mobile connection —
+    // the await timed out, the create/join was reported failed and
+    // the invite never published, even though the server was fine.
+    // 15s matches the sync write timeout in DuroodRepository.
+    private const val FIRESTORE_OP_TIMEOUT_MS = 15_000L
+
+    /**
+     * Fix 156: honest server-error wording. Every failure used to
+     * read "Couldn't reach the server" — including PERMISSION_DENIED
+     * (rules refused) and RESOURCE_EXHAUSTED (daily quota), which
+     * sent debugging in the wrong direction on 21 Dec. The banner
+     * now names the actual refusal; only a genuine reachability
+     * failure (UNAVAILABLE / timeout / cache-only) keeps the old line.
+     */
+    internal fun groupServerErrorMessage(
+        code: FirebaseFirestoreException.Code?
+    ): String = when (code) {
+        FirebaseFirestoreException.Code.PERMISSION_DENIED ->
+            "Server refused this group update (permissions) — showing the saved copy."
+        FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ->
+            "Server daily limit reached — showing the saved copy. It will sync after the limit resets."
+        FirebaseFirestoreException.Code.UNAUTHENTICATED ->
+            "Sign-in expired — showing the saved copy. Sign in again to sync."
+        else -> "Couldn't reach the server — showing the saved copy."
+    }
     // Groups cloud sync — LIVE 30 Nov 2026 (owner order: "Durood jaisa
     // system"). firestore.rules now carries the groups + group_invites
     // blocks (ruleset 7d34b2dd, byte-identical to repo). The stale-deletion
@@ -1399,6 +1424,19 @@ object GroupRepository {
     private fun hasPendingCreateForUser(context: Context, groupId: String, userId: String): Boolean =
         userId.isNotBlank() &&
             pendingEntry(groupId, userId) in readStringSet(context, KEY_PENDING_CREATE_SYNC_IDS)
+
+    /**
+     * Fix 156: true while [groupId]'s cloud create is still owed for
+     * [userId] (the group exists on this phone only; the invite code
+     * cannot resolve for anyone else yet). The create UI must say so
+     * instead of announcing "Group created" for a local-only group —
+     * that mask is what the owner reported on 21 Dec.
+     */
+    fun isGroupCreatePendingSync(
+        context: Context,
+        groupId: String,
+        userId: String
+    ): Boolean = hasPendingCreateForUser(context, groupId, userId)
 
     /**
      * Round 5 Area B P2: ANY pending create for [groupId],
@@ -10352,6 +10390,7 @@ object GroupRepository {
         if (authUser.uid.isBlank()) return getGroupById(context, groupId) to false
 
         var readFailed = false
+        var readErrorCode: FirebaseFirestoreException.Code? = null
         val doc = try {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.collection("groups").document(groupId).get().await()
@@ -10365,6 +10404,7 @@ object GroupRepository {
             // say so instead of presenting stale data as fresh.
             readFailed = true
             val code = (e as? FirebaseFirestoreException)?.code
+            readErrorCode = code
             Log.w(LOG_TAG, "Group $groupId server read failed (${code ?: e::class.simpleName})", e)
             null
         }
@@ -10372,7 +10412,7 @@ object GroupRepository {
             if (!readFailed) {
                 Log.w(LOG_TAG, "Group $groupId server read timed out after ${FIRESTORE_OP_TIMEOUT_MS}ms")
             }
-            lastGroupReadError = "Couldn't reach the server — showing the saved copy."
+            lastGroupReadError = groupServerErrorMessage(readErrorCode)
             return getGroupById(context, groupId) to false
         }
         // Round 13 P2: account switch during the read voids
@@ -10457,7 +10497,7 @@ object GroupRepository {
                         // error with its Firestore code and surface it —
                         // the old silent return left stale data on screen
                         // with no hint the live feed had died.
-                        val message = "Couldn't reach the server — showing the saved copy."
+                        val message = groupServerErrorMessage(error?.code)
                         Log.w(
                             LOG_TAG,
                             "Group $groupId listener error (${error?.code ?: "no snapshot"})",
@@ -10507,7 +10547,7 @@ object GroupRepository {
             // PERMISSION_DENIED) is a failed live feed too — log it with
             // the Firestore code instead of silently having no listener.
             val code = (err as? FirebaseFirestoreException)?.code
-            lastGroupReadError = "Couldn't reach the server — showing the saved copy."
+            lastGroupReadError = groupServerErrorMessage(code)
             Log.w(LOG_TAG, "Group $groupId listener attach failed (${code ?: err.message})", err)
         }.getOrNull() ?: return null
 
@@ -11798,7 +11838,7 @@ object GroupRepository {
         }
 
         if (actorGone()) return false
-        val snap = runCatchingCancellable {
+        val snapResult = runCatchingCancellable {
             withTimeoutOrNull(FIRESTORE_OP_TIMEOUT_MS) {
                 db.collection("groups")
                     .whereArrayContains("memberIds", userId)
@@ -11806,9 +11846,15 @@ object GroupRepository {
                     .get()
                     .await()
             }
-        }.getOrNull() ?: run {
-            lastGroupReadError = "Couldn't reach the server — showing the saved copy."
-            Log.w(LOG_TAG, "Groups refresh query failed for $userId; serving local copy.")
+        }
+        val snap = snapResult.getOrNull() ?: run {
+            // Fix 156: name the refusal (permission / quota /
+            // unauthenticated) instead of masking every failure as
+            // "couldn't reach the server".
+            val code = (snapResult.exceptionOrNull()
+                as? FirebaseFirestoreException)?.code
+            lastGroupReadError = groupServerErrorMessage(code)
+            Log.w(LOG_TAG, "Groups refresh query failed for $userId (${code ?: "timeout"}); serving local copy.")
             return false
         }
         // Round 6 Area B P2 (cache hit unproven): a cache

@@ -432,8 +432,13 @@ class SyncWorker(
         }
 
         // FIX: 15-minute periodic sync that also runs when the app is closed.
-        // Call once at app start from OneCroreApp.onCreate(); KEEP makes
-        // repeat calls a no-op.
+        // Call once at app start from OneCroreApp.onCreate().
+        // Fix 156: UPDATE, not KEEP. Code 155 (first R8 build) renamed
+        // this worker class, so periodic work scheduled by older builds
+        // named a class that no longer existed and KEEP preserved that
+        // dead schedule forever — background sync never ran. UPDATE
+        // rewrites the stored request (class name included) on every
+        // launch while preserving the period timing.
         fun enqueuePeriodicSync(context: Context) {
             val appContext = context.applicationContext
             val constraints = Constraints.Builder()
@@ -447,7 +452,7 @@ class SyncWorker(
                 WorkManager.getInstance(appContext)
                     .enqueueUniquePeriodicWork(
                         UNIQUE_PERIODIC_SYNC_WORK,
-                        ExistingPeriodicWorkPolicy.KEEP,
+                        ExistingPeriodicWorkPolicy.UPDATE,
                         request
                     )
             } catch (_: IllegalStateException) {
