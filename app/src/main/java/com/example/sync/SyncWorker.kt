@@ -381,7 +381,8 @@ class SyncWorker(
             isAuthException: Boolean,
             message: String?
         ): Boolean =
-            firestoreCode == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+            firestoreCode == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ||
+                firestoreCode == FirebaseFirestoreException.Code.PERMISSION_DENIED ||
                 firestoreCode == FirebaseFirestoreException.Code.UNAUTHENTICATED ||
                 isAuthException ||
                 message?.contains(
@@ -411,8 +412,15 @@ class SyncWorker(
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
+            // Fix 157: debounce. Har tap enqueue karta tha, worker khatam
+            // hote hi agla tap naya FULL sync (poori history SERVER reads)
+            // chala deta tha — shared 50k/day quota isi se khatam hota tha,
+            // phir group create/join/sync sab RESOURCE_EXHAUSTED. 90s delay
+            // se taps ek sync mein jam jate hain; 100-tap batch, 5-min loop
+            // aur manual sync foran wale raaste hain.
             val request = OneTimeWorkRequestBuilder<SyncWorker>()
                 .setConstraints(constraints)
+                .setInitialDelay(90, TimeUnit.SECONDS)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
                 .build()
             try {

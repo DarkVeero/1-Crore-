@@ -2079,7 +2079,7 @@ object AppUpdateManager {
         // expected release too; a mismatch is treated as invalid (deleted
         // below) so the next download fetches the new bytes.
         if (!candidateFile.exists() || candidateFile.length() == 0L || !isValidApkFile(appContext, candidateFile) ||
-            !matchesExpectedRelease(candidateFile, expected)
+            !matchesExpectedRelease(candidateFile, expected, appContext)
         ) {
             if (expectedVersionCode != null) {
                 runCatching { if (candidateFile.exists()) candidateFile.delete() }
@@ -2307,7 +2307,7 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
                         // Round 1 U-P2-3: a fresh download is also checked
                         // against the release fingerprint from version.json
                         // (size + SHA-256) before the install is offered.
-                        if (!destFile.exists() || destFile.length() == 0L || !isValidApkFile(appContext, destFile) || !matchesExpectedRelease(destFile, update)) {
+                        if (!destFile.exists() || destFile.length() == 0L || !isValidApkFile(appContext, destFile) || !matchesExpectedRelease(destFile, update, appContext)) {
                             runCatching { destFile.delete() }
                             runCatching { dm.remove(downloadId) }
                             // Round 33 Area A F3:
@@ -2689,8 +2689,18 @@ emit(ApkDownloadState.Downloading(downloadId, bytesDownloaded = 0L, totalBytes =
     // Round 1 U-P2-3: size + SHA-256 against the release fingerprint from
     // version.json. Null expectations are skipped, so older version.json
     // files (no sha256/sizeBytes) still validate by package + signature.
-    internal fun matchesExpectedRelease(file: File, expected: AppUpdateInfo?): Boolean {
+    internal fun matchesExpectedRelease(file: File, expected: AppUpdateInfo?, context: Context? = null): Boolean {
         if (expected == null) return true
+        // Fix 157: archive ka asal versionCode expected se match lazmi —
+        // warna purana signed APK naye version ke naam par install offer
+        // ho sakta tha (downgrade loop / ghalat version).
+        if (context != null) {
+            val archiveVersion = runCatching {
+                @Suppress("DEPRECATION")
+                context.packageManager.getPackageArchiveInfo(file.absolutePath, 0)?.longVersionCode
+            }.getOrNull() ?: return false
+            if (archiveVersion != expected.versionCode.toLong()) return false
+        }
         if (expected.sizeBytes != null && file.length() != expected.sizeBytes) return false
         if (expected.sha256 != null) {
             val actual = runCatching {

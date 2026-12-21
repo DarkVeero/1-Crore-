@@ -266,7 +266,7 @@ class UpdateDownloadCompleteReceiver : BroadcastReceiver() {
         if (!uriFile.name.startsWith("1crore-update-") || !uriFile.name.endsWith(".apk")) return null
         if (!uriFile.exists() || uriFile.length() == 0L) return null
         if (!AppUpdateManager.isValidApkFile(context, uriFile)) return null
-        return if (AppUpdateManager.matchesExpectedRelease(uriFile, expected)) uriFile else null
+        return if (AppUpdateManager.matchesExpectedRelease(uriFile, expected, context)) uriFile else null
     }
 
     private fun ensureNotificationChannel(context: Context) {

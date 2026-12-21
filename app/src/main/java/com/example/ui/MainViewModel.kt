@@ -3462,6 +3462,8 @@ class MainViewModel(
                 "Sync failed: server daily limit reached — will sync after it resets"
             error is TimeoutException || raw.contains("timed out", ignoreCase = true) ->
                 "Sync failed: timed out"
+            raw.contains("UNAUTHENTICATED", ignoreCase = true) ->
+                "Sync failed: sign-in expired — sign in again to sync"
             raw.contains("UNAVAILABLE", ignoreCase = true) ->
                 "Sync failed: server unavailable"
             raw.isNotBlank() ->
@@ -3648,7 +3650,10 @@ class MainViewModel(
                         // never sync again — do not promise a retry.
                         mappedError
                     } else {
-                        "Sync queued — will retry automatically"
+                        // Fix 157: banner asal wajah bole (quota/permissions),
+                        // sirf "queued" jhoot tha aur retry schedule bhi nahi
+                        // hota tha. Neeche failure par enqueue bhi hai.
+                        mappedError ?: "Sync queued — will retry automatically"
                     }
                 }
                 // Fix 162 (Round 10 L3-P3-2): a manual day edit whose
@@ -3670,6 +3675,12 @@ class MainViewModel(
                     statusMessageFlow.value =
                         "Change to $days$more not uploaded — the count changed on another device. Edit it again to apply your change."
                     repository.markManualEditConflictsSurfaced(newConflicts)
+                }
+                if (!result.isSuccess &&
+                    mappedError?.contains(DuroodRepository.ACCOUNT_DELETED_ON_ANOTHER_DEVICE_MESSAGE) != true &&
+                    mappedError?.contains("daily limit") != true
+                ) {
+                    SyncWorker.enqueueWhenOnline(appContext)
                 }
                 refreshGlobalStats()
             } catch (e: CancellationException) {
@@ -6231,7 +6242,7 @@ class MainViewModel(
         // ~27MB file and parse its ZIP — never on Main.
         val valid = withContext(Dispatchers.IO) {
             AppUpdateManager.isValidApkFile(appContext, file) &&
-                AppUpdateManager.matchesExpectedRelease(file, update)
+                AppUpdateManager.matchesExpectedRelease(file, update, appContext)
         }
         if (!valid) return
         downloadedApkFile = file
@@ -6622,7 +6633,7 @@ class MainViewModel(
                 // never on Main.
                 val valid = withContext(Dispatchers.IO) {
                     AppUpdateManager.isValidApkFile(appContext, apkFile) &&
-                        AppUpdateManager.matchesExpectedRelease(apkFile, state.availableUpdate)
+                        AppUpdateManager.matchesExpectedRelease(apkFile, state.availableUpdate, appContext)
                 }
                 if (!valid) {
                     handleDamagedDownloadedApk(state.availableUpdate?.versionCode)
@@ -6679,7 +6690,7 @@ class MainViewModel(
                     // file — never on Main.
                     val valid = withContext(Dispatchers.IO) {
                         AppUpdateManager.isValidApkFile(appContext, readyFile) &&
-                            AppUpdateManager.matchesExpectedRelease(readyFile, current)
+                            AppUpdateManager.matchesExpectedRelease(readyFile, current, appContext)
                     }
                     if (!valid) {
                         handleDamagedDownloadedApk(current.versionCode)

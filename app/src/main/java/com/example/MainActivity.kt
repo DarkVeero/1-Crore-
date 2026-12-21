@@ -163,9 +163,11 @@ class MainActivity : ComponentActivity() {
         pendingAnnouncementRequest = consumeAnnouncementLaunchRequest(
             intent, isFreshCreate = savedInstanceState == null
         )
-        pendingOpenUpdateInstall = intent?.getBooleanExtra(
-            UpdateDownloadCompleteReceiver.EXTRA_OPEN_UPDATE_INSTALL, false
-        ) == true
+        pendingOpenUpdateInstall = savedInstanceState == null &&
+            intent?.getBooleanExtra(
+                UpdateDownloadCompleteReceiver.EXTRA_OPEN_UPDATE_INSTALL, false
+            ) == true
+        intent?.removeExtra(UpdateDownloadCompleteReceiver.EXTRA_OPEN_UPDATE_INSTALL)
         // Group invite link: persist first (survives sign-in/setup and
         // process death), then hand to navigation for the direct join.
         // Round 4 P3: bind the persisted invite to the signed-in

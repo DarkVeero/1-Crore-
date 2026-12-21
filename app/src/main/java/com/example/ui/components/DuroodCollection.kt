@@ -293,7 +293,7 @@ fun DuroodCollectionSection() {
     val dalailSections = remember(all) { duroodCollectionDalailSections(all) }
     val arabicCount = remember(all) {
         duroodCollectionTabEntries(all, DuroodCollectionTab.ARABIC, emptySet()).size +
-            duroodCollectionDalailSections(all).size
+            if (duroodCollectionDalailSections(all).isNotEmpty()) 1 else 0
     }
     val fazilatCount = remember(all) {
         duroodCollectionTabEntries(all, DuroodCollectionTab.FAZILAT, emptySet()).size
@@ -303,12 +303,14 @@ fun DuroodCollectionSection() {
     }
     // Group entry Arabic tab mein sab se upar; search mein tab
     // dikhe jab query kisi hisse se match kare.
-    val showDalail = dalailSections.isNotEmpty() &&
-        tab == DuroodCollectionTab.ARABIC &&
-        (query.isBlank() ||
-            duroodCollectionSearch(dalailSections, query).isNotEmpty() ||
-            duroodCollectionFold("دلائل الخیرات Dalail-ul-Khairat")
-                .contains(duroodCollectionFold(query)))
+    val showDalail = remember(dalailSections, tab, query) {
+        dalailSections.isNotEmpty() &&
+            tab == DuroodCollectionTab.ARABIC &&
+            (query.isBlank() ||
+                duroodCollectionSearch(dalailSections, query).isNotEmpty() ||
+                duroodCollectionFold("دلائل الخیرات Dalail-ul-Khairat")
+                    .contains(duroodCollectionFold(query)))
+    }
 
     Surface(
         color = palette.cardSurface,
@@ -347,7 +349,7 @@ fun DuroodCollectionSection() {
 
             OutlinedTextField(
                 value = query,
-                onValueChange = { query = it },
+                onValueChange = { query = it.take(200) },
                 singleLine = true,
                 placeholder = { Text(text = "Search Durood") },
                 modifier = Modifier

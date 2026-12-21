@@ -80,6 +80,13 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
+      - name: Unit tests (Fix 157 - pehle kabhi nahi chalte thay)
+        continue-on-error: true
+        run: gradle testReleaseUnitTest --no-daemon --console=plain
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
       - name: Build release APK (Fix 136 - permanent release signing)
         run: gradle assembleRelease --no-daemon --console=plain --stacktrace
         env:

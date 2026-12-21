@@ -844,10 +844,14 @@ fun freshPeriodHistories(
                 doc.days,
                 member,
                 today,
+                // Fix 157: viewer ke join se pehle ki group history
+                // naye member ko nahi dikhti (post-join only).
                 minDateKey = groupDateKeyOfMillis(
                     maxOf(
                         group.createdAtMillis,
-                        member.joinedAtMillis
+                        member.joinedAtMillis,
+                        group.members.first { it.userId == viewerUserId }
+                            .joinedAtMillis
                     )
                 )
             )

@@ -863,6 +863,13 @@ object GroupRepository {
             "Server daily limit reached — showing the saved copy. It will sync after the limit resets."
         FirebaseFirestoreException.Code.UNAUTHENTICATED ->
             "Sign-in expired — showing the saved copy. Sign in again to sync."
+        FirebaseFirestoreException.Code.INVALID_ARGUMENT,
+        FirebaseFirestoreException.Code.FAILED_PRECONDITION ->
+            "Server rejected this group data — showing the saved copy."
+        FirebaseFirestoreException.Code.ABORTED ->
+            "Group changed on the server — showing the saved copy. Try again."
+        FirebaseFirestoreException.Code.NOT_FOUND ->
+            "This group was not found on the server — showing the saved copy."
         else -> "Couldn't reach the server — showing the saved copy."
     }
     // Groups cloud sync — LIVE 30 Nov 2026 (owner order: "Durood jaisa
