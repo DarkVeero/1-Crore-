@@ -8781,6 +8781,57 @@ object GroupRepository {
             } else {
                 storedMember
             }
+            // Fix 75 (21 Dec 2026): a group whose CREATE is still
+            // pending has no cloud doc — the stats transaction
+            // could only fail (the rules denied its existence
+            // check, PERMISSION_DENIED banner on the owner's
+            // phone) and the create retry sat behind a 1-hour
+            // denial backoff. Land the pending create FIRST
+            // (its upload carries the creator's current row,
+            // counts included), publish the invite, then push
+            // stats against the now-existing doc.
+            if (hasPendingCreateForUser(context, groupId, userId)) {
+                when (val createOutcome =
+                    pushGroupToFirestoreOutcome(context, group)) {
+                    PushGroupOutcome.Pushed -> {
+                        markPendingCreateSync(
+                            context, groupId,
+                            pending = false, userId = userId
+                        )
+                        clearPendingOpBackoff(
+                            context, "create|$groupId|$userId"
+                        )
+                        writeGroupInviteBestEffort(
+                            context,
+                            getGroupById(context, groupId) ?: group
+                        )
+                    }
+                    is PushGroupOutcome.AlreadyInCloud -> {
+                        markPendingCreateSync(
+                            context, groupId,
+                            pending = false, userId = userId
+                        )
+                        clearPendingOpBackoff(
+                            context, "create|$groupId|$userId"
+                        )
+                        if (createOutcome.cloudGroup.members
+                                .any { it.userId == userId }
+                        ) {
+                            writeGroupInviteBestEffort(
+                                context, createOutcome.cloudGroup
+                            )
+                        }
+                    }
+                    PushGroupOutcome.Denied -> {
+                        lastMemberStatsError =
+                            "Group sync was rejected by the server " +
+                                "(PERMISSION_DENIED) — will retry automatically."
+                        return@withLock GroupStatsPushOutcome.FAILED
+                    }
+                    PushGroupOutcome.Failed ->
+                        return@withLock GroupStatsPushOutcome.FAILED
+                }
+            }
             when (val result = upsertMemberStatsTransactionBestEffort(context, group.id, member)) {
                 is MemberStatsTxResult.Pushed -> {
                     // Fix 187: only SYNCED when the registry still holds

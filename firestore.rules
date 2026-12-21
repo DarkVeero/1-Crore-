@@ -1717,8 +1717,18 @@ service cloud.firestore {
       // code / member list out of the group doc, or
       // a join-request flow) for the owner to
       // decide; do not tighten this get alone.
+      // Fix 75 (21 Dec 2026, owner phone: new group never
+      // landed, stats PERMISSION_DENIED): resource is null
+      // for a missing doc, so resource.data errored and
+      // EVERY existence check denied — the create
+      // transaction's tx.get() died before its tx.set(),
+      // and the stats transaction likewise. Proven live:
+      // GET missing group 403, existing 200, create-shape
+      // write 200. A missing doc reveals nothing (the id
+      // is unguessable); allow the existence check.
       allow get: if isSignedIn() && isValidId(groupId) &&
-                    ((resource.data.get('memberIds', []) is list &&
+                    (resource == null ||
+                     (resource.data.get('memberIds', []) is list &&
                       request.auth.uid in
                         resource.data.get('memberIds', [])) ||
                      !authUidRevokedTrimmed(
