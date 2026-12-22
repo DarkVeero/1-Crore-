@@ -708,7 +708,7 @@ class AreaCRound61Test {
             "[\"item_1\" #=] =#]",
             "[\"item_1\" <#] #>]",
             "[\"item_1\" {{!--] --}}]",
-            "[\"item_1\" #[[ ] ]]"
+            "[\"item_1\" #[[ ] ]] ]"
         )) {
             assertEquals(
                 raw, listOf("item_1"),

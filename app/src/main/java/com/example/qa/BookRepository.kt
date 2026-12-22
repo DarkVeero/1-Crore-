@@ -2617,15 +2617,31 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         query: String
     ): String? {
         val words = foldedQueryTokens(query)
+        // Round 38 Area C (NEW-5) root fix: a
+        // number word before a SINGULAR volume
+        // noun ("teen jild") is no first-N count
+        // — the count forms are the plural/set
+        // nouns ("teen jilden" / "teen set",
+        // Rounds 40/41) and the pehli/first
+        // phrase ("pehli teen jild", judged in
+        // firstNumberWordCount). Round 42 widened
+        // this reader to every VOLUME_NOUNS entry
+        // and silently re-broke the Round 38
+        // guard. Oblique plurals still count.
+        val singularNouns = setOf(
+            "jild", "volume", "vol", "hissa",
+            "part", "جلد", "حصہ", "المجلد",
+            "مجلد", "الجز", "جز"
+        ).map { stripArabicDiacritics(it) }.toSet()
         for (i in 0 until words.size - 1) {
-            // Round 42 Area C (F8): singular/oblique/
-            // vol nouns count like plurals; Roman
-            // do=2 ONLY beside a volume/set noun
-            // (elsewhere it is the verb/stopword).
+            // Roman do=2 ONLY beside a volume/set
+            // noun (elsewhere it is the
+            // verb/stopword).
             val isCount = words[i] in FIRST_N_NUMBER_WORDS ||
                 words[i] == "do"
             if (isCount &&
-                words[i + 1] in VOLUME_NOUNS
+                words[i + 1] in VOLUME_NOUNS &&
+                words[i + 1] !in singularNouns
             ) return words[i]
         }
         return null
@@ -4313,6 +4329,22 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     "lay\\s+kr|lai-kar|" +
                     "ley-kr|se\\s+lai-kar|" +
                     "se\\s+ley-kr|" +
+                    // Round 63/64 Area C (F13/F11)
+                    // root fix: the lai-ke family
+                    // strips whole like the digit
+                    // pattern and the ordinal parse
+                    // already read it — "hissa
+                    // awwal lai ke soum tak" parsed
+                    // {1,2,3} but stranded
+                    // "laikesoumtak" in the dedup
+                    // base, so its twin missed.
+                    "se-lai-ker|se-lai-kar|" +
+                    "se\\s+lai\\s+ker|" +
+                    "se-lai-kr|lai-kr|lai-ker|" +
+                    "se\\s+lai\\s+ke|lai\\s+ke|" +
+                    "se\\s+laikar|se\\s+laike|" +
+                    "se\\s+laikr|laikar|laike|" +
+                    "laikr|" +
                     "ta|to|se|till|until|through|thru|" +
                     "tak|up\\s+to|upto)"
             val ordinalSep =
@@ -4509,7 +4541,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val phrase = Regex(
             "\\(?\\s*(\\d+)(?:\\s*(?:" +
                 BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
-                ")\\s*(\\d+))+\\s*\\)?"
+                ")\\s*(\\d+))+\\s*\\)?" +
+                // Round 52-56 Area C (F1) root
+                // fix: the tak postposition
+                // strips with its bare range
+                // ("Bahar 3 se le kar 5 tak"),
+                // never stranded in the base —
+                // the word-first/reversed strips
+                // already consume it.
+                "(?:\\s*(?:تک|तक|tak)" +
+                "(?![a-z\\u0600-\\u06FF\\u0900-\\u097F]))?"
         )
         return phrase.replace(base) { match ->
             val numbers = Regex("\\d+").findAll(match.value)
@@ -4554,6 +4595,21 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // 3/3" is volume 3, judged by the match below
         // once the guard lets it through.)
         if (hasUnsafeCombinedLikeQuery(query)) return null
+        // Round 38 Area C (NEW-4) root fix: an
+        // all-equal combined phrase that survived
+        // the guard above ("(3/3)جلد" / "3/3jild" /
+        // "3/3: jild") IS that single volume, in
+        // every order/form the shared extractor
+        // reads — the single-volume regexes below
+        // only met some forms by accident (the
+        // second 3 of "3/3: jild") and read the
+        // parenthesised reversed form as no
+        // volume at all.
+        combinedLikePhraseBody(query)?.let { body ->
+            boundedBookVolumeNumber(body)?.let {
+                return it
+            }
+        }
         // Round 40 Area C (NEW10): an ordinal-pair
         // request (حصہ اول و دوم) names both volumes,
         // never volume 1 alone.
@@ -4718,12 +4774,24 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // bare-trailing, to the 5 after the dot). Bounded as
     // before (Round 14): overflow / 0 read as no volume.
     private fun parseQueryVolumeMatch(match: MatchResult?): Int? {
+        // Round 59-64 Area C (F5/F11) root fix:
+        // the capture carries an exponent
+        // ("jild 2e1" after the ᴱ/ᴇ/Ⓔ/ₑ/ᵉ/𝐞
+        // fold in normalizeVolumeDigits, judged
+        // volume 20 on the stored side), but
+        // this numeric-group judge rejected the
+        // e/E/+ chars, so the query read no
+        // volume at all. A volume word group
+        // ("volume") still never qualifies —
+        // it carries no digit.
         val digits = match?.groupValues?.drop(1)
             ?.firstOrNull { group ->
                 group.isNotEmpty() &&
                     group.all {
                         c -> c.isDigit() || c == '.' ||
-                            c == '-' || c.isWhitespace()
+                            c == '-' || c == '+' ||
+                            c == 'e' || c == 'E' ||
+                            c.isWhitespace()
                     } &&
                     group.any { c -> c.isDigit() }
             } ?: return null

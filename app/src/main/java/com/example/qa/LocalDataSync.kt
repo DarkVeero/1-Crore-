@@ -1836,9 +1836,24 @@ object LocalDataSync {
                     "المراجع",
                     "مصادر", "حوالے",
                     "bibliography", "کتابیات"
-                ).firstOrNull { label ->
-                    matchWord(i, label) >= 0
-                }
+                // Round 63/64 Area C (F12) root
+                // fix: LONGEST label wins. The
+                // hand-ordered list let an early
+                // prefix shadow a longer label
+                // behind it — "sources" claimed
+                // "Sources cited:" and
+                // "references" claimed
+                // "References cited:", the
+                // separator check then failed on
+                // the stranded word and the whole
+                // label kept. Sorting by length
+                // makes every longer form win
+                // over its prefixes, whatever
+                // order rounds appended them in.
+                ).sortedByDescending { it.length }
+                    .firstOrNull { label ->
+                        matchWord(i, label) >= 0
+                    }
             }
             val labelEnd = if (hawalaEnd >= 0) {
                 hawalaEnd
