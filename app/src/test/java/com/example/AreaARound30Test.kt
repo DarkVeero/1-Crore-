@@ -435,7 +435,6 @@ class AreaARound30Test {
     // latest / retract).
     @Test
     fun staleUpdateInstallTapMessagesAndRetracts() {
-        post(7001, "Tap to install", "one_crore_updates")
         val now = System.currentTimeMillis()
         val vm = MainViewModel(
             repository = DuroodRepository(
@@ -455,6 +454,29 @@ class AreaARound30Test {
             kotlinx.coroutines.Dispatchers.Main.immediate
         ).launch { vm.uiState.collect { } }
         try {
+            // Triage C (round-2): post the tray item
+            // only after the VM init restore job
+            // settles — with no cached update it
+            // retracts 7001 as stale, which ate the
+            // item posted before VM creation. Re-post
+            // until it survives an idle cycle.
+            val postDeadline =
+                System.currentTimeMillis() + 3_000L
+            while (true) {
+                post(7001, "Tap to install", "one_crore_updates")
+                ShadowLooper.idleMainLooper()
+                Thread.sleep(100L)
+                ShadowLooper.idleMainLooper()
+                if (remainingTexts() ==
+                    listOf("Tap to install") ||
+                    System.currentTimeMillis() > postDeadline
+                ) {
+                    break
+                }
+            }
+            assertEquals(
+                listOf("Tap to install"), remainingTexts()
+            )
             vm.onStaleUpdateInstallTap()
             val deadline = System.currentTimeMillis() + 3_000L
             while (System.currentTimeMillis() < deadline &&

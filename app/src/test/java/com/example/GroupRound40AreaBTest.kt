@@ -71,6 +71,7 @@ class GroupRound40AreaBTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        TestAuthSeed.clear()
         if (FirebaseApp.getApps(context).isEmpty()) {
             FirebaseApp.initializeApp(context)
         }
@@ -81,6 +82,7 @@ class GroupRound40AreaBTest {
 
     @After
     fun tearDown() {
+        TestAuthSeed.clear()
         FloatingCounterManager.resetForTest(context)
         GroupRepository.resetForTest(context)
     }
@@ -405,6 +407,7 @@ class GroupRound40AreaBTest {
     // the raw manager state name stays whole.
     @Test
     fun pill_composeNameBounded() {
+        TestAuthSeed.signIn()
         WidgetAndFloatingBridge.setActiveUserId(context, "a")
         FloatingCounterManager
             .setOverlayPermissionOverrideForTest(true)
@@ -442,8 +445,10 @@ class GroupRound40AreaBTest {
                 composeTestRule.onAllNodesWithText(mega)
                     .fetchSemanticsNodes().isEmpty()
             )
+            // Round 42 N5: stored pill name is the bounded
+            // capped name, not the raw mega name.
             assertEquals(
-                mega,
+                cappedMega,
                 FloatingCounterManager.state.value.activeGroupName
             )
         } finally {

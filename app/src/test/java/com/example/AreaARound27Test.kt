@@ -311,9 +311,13 @@ class AreaARound27Test {
         // Triage C: touch injection failed on this
         // node in Robolectric; invoke the same
         // OnClick semantics action TalkBack uses.
+        // Round-2: the header Row is not merged, so
+        // the clickable node only exists in the
+        // unmerged tree (CI finder error said so).
         composeTestRule.onNode(
             hasClickAction() and
-                hasAnyDescendant(hasText("December 2026"))
+                hasAnyDescendant(hasText("December 2026")),
+            useUnmergedTree = true
         ).performSemanticsAction(
             androidx.compose.ui.semantics.SemanticsActions.OnClick
         )
@@ -401,6 +405,15 @@ class AreaARound27Test {
     // counters" text announce as buttons.
     @Test
     fun homeCounterRowAndViewAllAreButtons() {
+        // Triage C (round-2, previously unrun):
+        // HomeScreen eagerly builds QaRepository,
+        // whose Firestore instance requires an
+        // initialized FirebaseApp (the real app
+        // initializes it at startup; this class
+        // deletes leftover apps in another test).
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
         var viewAllClicks = 0
         val counters = (1..11).map { i ->
             CustomCounterEntity(

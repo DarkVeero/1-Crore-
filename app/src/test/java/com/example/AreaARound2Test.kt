@@ -123,7 +123,13 @@ class AreaARound2Test {
             CustomCounterEntity(
                 id = "keep", userId = userId, name = "Keep", targetCount = 100L,
                 currentCount = 80L, pendingSync = true, isManualEdit = true,
-                lastSyncedCount = 70L
+                lastSyncedCount = 70L,
+                // Triage A (round-2): explicit old stamp
+                // like the day row — the entity default
+                // (now) is NEWER than the backup stamp,
+                // so the reduction guard correctly kept
+                // the local 80 over the backup 90.
+                updatedAtMillis = 1_700_000_000_000L
             )
         )
         db.customCounterDao().upsertCounter(

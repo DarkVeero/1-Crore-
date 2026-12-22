@@ -99,6 +99,7 @@ class ExampleRobolectricTest {
 
     @Before
     fun setUp() {
+        TestAuthSeed.clear()
         context = ApplicationProvider.getApplicationContext()
         if (FirebaseApp.getApps(context).isEmpty()) {
             FirebaseApp.initializeApp(context)
@@ -123,6 +124,7 @@ class ExampleRobolectricTest {
 
     @After
     fun tearDown() {
+        TestAuthSeed.clear()
         AuthFlowStore.resetForTest(context)
         GlobalStatsCache.clearCache(context)
         SplashSessionGuard.resetForTest()
@@ -213,6 +215,7 @@ class ExampleRobolectricTest {
     @Test
     fun `fix322 backupRestoresGroupDailyLedgerWithMaxMerge`() = runBlocking {
         val userId = "fix322_ledger_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         db.userProfileDao().upsertProfile(
             UserProfileEntity(
                 userId = userId,
@@ -238,6 +241,7 @@ class ExampleRobolectricTest {
             delta = 5L, todayDateKey = todayKey, pushToCloud = false
         )
         // A group the user is NOT a member of — its ledger must not restore.
+        TestAuthSeed.signIn("fix322_other_user")
         val foreign = com.example.groups.GroupRepository.createGroup(
             context = context,
             creatorUserId = "fix322_other_user",
@@ -246,6 +250,7 @@ class ExampleRobolectricTest {
             type = com.example.groups.GroupType.MAIN_DUROOD,
             weeklyTargetCount = 115000L
         ).getOrThrow()
+        TestAuthSeed.signIn(userId)
         val backupLedger = mapOf(
             // Higher than local today (5) -> raises to 9; a new day rides along.
             group.id to mapOf(todayKey to 9L, yesterdayKey to 40L),
@@ -360,6 +365,7 @@ class ExampleRobolectricTest {
         // cell); the cloud-rejection rollback path is reasoning-verified.
         val ownerId = "fix323_d_owner_${System.nanoTime()}"
         val nonOwnerId = "fix323_d_nonowner_${System.nanoTime()}"
+        TestAuthSeed.signIn(ownerId)
         val group = com.example.groups.GroupRepository.createGroup(
             context = context,
             creatorUserId = ownerId,
@@ -369,6 +375,7 @@ class ExampleRobolectricTest {
             weeklyTargetCount = 115000L
         ).getOrThrow()
         val beforeTarget = group.weeklyTargetCount
+        TestAuthSeed.signIn(nonOwnerId)
         val result = com.example.groups.GroupRepository.setWeeklyTarget(
             context = context,
             userId = nonOwnerId,
@@ -475,6 +482,7 @@ class ExampleRobolectricTest {
     @Test
     fun `fix322 pendingDeletePersistsMemberList`() = runBlocking {
         val userId = "fix322_del_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         val group = com.example.groups.GroupRepository.createGroup(
             context = context,
             creatorUserId = userId,
@@ -1286,6 +1294,7 @@ class ExampleRobolectricTest {
 
     @Test
     fun `inactiveDays counts only durood days — daily app opens without counting stay inactive`() = runBlocking {
+        TestAuthSeed.signIn("u1")
         com.example.announcements.AnnouncementFrequencyStore.resetForTest(context)
         val zone = ZoneId.of("UTC")
         val todayNoon = LocalDate.of(2026, 11, 16).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
@@ -1342,6 +1351,7 @@ class ExampleRobolectricTest {
 
     @Test
     fun `editing an old history day does not refresh inactivity`() = runBlocking {
+        TestAuthSeed.signIn("u1")
         com.example.announcements.AnnouncementFrequencyStore.resetForTest(context)
         val zone = ZoneId.of("UTC")
         val todayNoon = LocalDate.of(2026, 11, 16).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
@@ -1592,6 +1602,7 @@ class ExampleRobolectricTest {
     @Test
     fun `oneCroreWidgetProvider renders Today and Total counts and all three buttons from shared Room database`() = runBlocking {
         val userId = "widget_shared_user_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         val appDb = AppDatabase.getInstance(context)
         appDb.userProfileDao().upsertProfile(
             UserProfileEntity(
@@ -1645,6 +1656,7 @@ class ExampleRobolectricTest {
     @Test
     fun `floatingButton tap flashes session count 1 to 21 and returns to logo updates shared DB and drags to bottom X to close`() = runBlocking {
         val userId = "floating_user_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         val appDb = AppDatabase.getInstance(context)
         appDb.userProfileDao().upsertProfile(
             UserProfileEntity(
@@ -1749,6 +1761,7 @@ class ExampleRobolectricTest {
 
     @Test
     fun `homeScreen floating button toggle row turns floating button on and off and widget Add Custom opens Counter popup`() {
+        TestAuthSeed.signIn("u1")
         Settings.Global.putFloat(
             context.contentResolver,
             Settings.Global.ANIMATOR_DURATION_SCALE,
@@ -1841,6 +1854,7 @@ class ExampleRobolectricTest {
     @Test
     fun `dataSavingAudit offlineFirst pendingCounts batchSyncEvery100Taps and UI pending badge`(): Unit = runBlocking {
         val userId = "audit_offline_user_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         val repo = DuroodRepository(
             localDb = db,
             firestore = FirebaseFirestore.getInstance(),
@@ -2320,6 +2334,7 @@ class ExampleRobolectricTest {
         shadowNm.setNotificationsEnabled(true)
 
         val uid = "u_rem_test"
+        TestAuthSeed.signIn(uid)
         val day1Zone = ZoneId.of("Asia/Karachi")
         val day1SixPm = java.time.ZonedDateTime.of(2026, 11, 16, 18, 0, 5, 0, day1Zone)
         val day1NinePm = java.time.ZonedDateTime.of(2026, 11, 16, 21, 0, 5, 0, day1Zone)
@@ -3495,6 +3510,7 @@ class ExampleRobolectricTest {
         )
         FloatingCounterManager.resetForTest(context)
         // Round 11 Area A P2-4: pill enable requires signed-in.
+        TestAuthSeed.signIn("u_run4_drag")
         WidgetAndFloatingBridge.setActiveUserId(context, "u_run4_drag")
         FloatingCounterManager.setOverlayPermissionOverrideForTest(true)
         assertTrue(FloatingCounterManager.requestEnableFloatingButton(context))
@@ -3583,6 +3599,7 @@ class ExampleRobolectricTest {
             0f
         )
         FloatingCounterManager.resetForTest(context)
+        TestAuthSeed.signIn("u_run4_widget")
         FloatingCounterManager.setOverlayPermissionOverrideForTest(true)
 
         // Simulate stale SharedPreferences KEY_IS_RUNNING=true from a dead background process while overlay is OFF:
@@ -3824,6 +3841,7 @@ class ExampleRobolectricTest {
         // Before scheduledAt, MainViewModel must NOT show the popup
         val auth = FirebaseAuth.getInstance()
         auth.signOut()
+        TestAuthSeed.signIn("u_run6_sched")
         val repo = DuroodRepository(localDb = db, firestore = FirebaseFirestore.getInstance(), auth = auth)
         val viewModel = com.example.ui.MainViewModel(
             repository = repo,
@@ -4338,6 +4356,7 @@ class ExampleRobolectricTest {
         shadowNm.setNotificationsEnabled(true)
 
         val uid = "u_run7_history"
+        TestAuthSeed.signIn(uid)
         val baseTime = 1_795_000_000_000L
 
         val pushedMsg = com.example.announcements.AnnouncementItem(
@@ -4889,6 +4908,7 @@ class ExampleRobolectricTest {
         val uidB = "run9_user_b"
         val auth = FirebaseAuth.getInstance()
         auth.signOut()
+        TestAuthSeed.signIn(uidA)
 
         runBlocking {
             db.userProfileDao().upsertProfile(
@@ -4947,6 +4967,7 @@ class ExampleRobolectricTest {
             assertNotNull(createdMainGroup)
             val inviteCode = createdMainGroup!!.inviteCode
 
+            TestAuthSeed.signIn(uidB)
             val joinResB = runBlocking {
                 com.example.groups.GroupRepository.joinGroupByCode(
                     context = context,
@@ -4961,6 +4982,7 @@ class ExampleRobolectricTest {
                 )
             }
             assertTrue(joinResB.isSuccess)
+            TestAuthSeed.signIn(uidA)
             org.robolectric.shadows.ShadowLooper.idleMainLooper()
 
             // Code-only WhatsApp invite contains ONLY group name + invite code (no link)
@@ -5051,6 +5073,7 @@ class ExampleRobolectricTest {
 
             // Fill remaining slots (3..5), then verify 6th group is blocked by 5-group limit
             listOf("Slot 3", "Slot 4", "Slot 5").forEach { slotName ->
+                TestAuthSeed.signIn("other_owner_$slotName")
                 val slotGroup = runBlocking {
                     com.example.groups.GroupRepository.createGroup(
                         context = context,
@@ -5061,6 +5084,7 @@ class ExampleRobolectricTest {
                         weeklyTargetCount = 115000L
                     ).getOrThrow()
                 }
+                TestAuthSeed.signIn(uidA)
                 val joinedSlot = runBlocking {
                     com.example.groups.GroupRepository.joinGroupByCode(
                         context = context,
@@ -5072,6 +5096,7 @@ class ExampleRobolectricTest {
                 assertTrue("Expected $slotName join to succeed under 5-group cap", joinedSlot.isSuccess)
             }
 
+            TestAuthSeed.signIn("sixth_owner")
             val extraGroup = runBlocking {
                 com.example.groups.GroupRepository.createGroup(
                     context = context,
@@ -5082,6 +5107,7 @@ class ExampleRobolectricTest {
                     weeklyTargetCount = 115000L
                 ).getOrThrow()
             }
+            TestAuthSeed.signIn(uidA)
             val blockedJoin = runBlocking {
                 com.example.groups.GroupRepository.joinGroupByCode(
                     context = context,
@@ -5190,6 +5216,7 @@ class ExampleRobolectricTest {
         val uid = "run9_badge_user"
         val auth = FirebaseAuth.getInstance()
         auth.signOut()
+        TestAuthSeed.signIn(uid)
 
         runBlocking {
             db.userProfileDao().upsertProfile(
@@ -5325,6 +5352,7 @@ class ExampleRobolectricTest {
         val uidB = "run9_followup_b"
         val auth = FirebaseAuth.getInstance()
         auth.signOut()
+        TestAuthSeed.signIn(uidA)
 
         runBlocking {
             db.userProfileDao().upsertProfile(
@@ -5538,6 +5566,7 @@ class ExampleRobolectricTest {
         val uid = "run9_batch_user"
         val auth = FirebaseAuth.getInstance()
         auth.signOut()
+        TestAuthSeed.signIn(uid)
 
         runBlocking {
             db.userProfileDao().upsertProfile(
@@ -6294,6 +6323,7 @@ class ExampleRobolectricTest {
         try {
             val creatorId = "run3_creator"
             val memberId = "run3_member"
+            TestAuthSeed.signIn(creatorId)
             val todayKey = java.time.LocalDate.now().toString()
             val now = System.currentTimeMillis()
             runBlocking {
@@ -6322,6 +6352,7 @@ class ExampleRobolectricTest {
                 ).getOrThrow()
             }
             runBlocking {
+                TestAuthSeed.signIn(memberId)
                 com.example.groups.GroupRepository.joinGroupByCode(
                     context = context,
                     userId = memberId,
@@ -6380,6 +6411,7 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithText("1 of 5 group slots used").assertIsDisplayed()
 
             // Add 4 more groups -> 5 of 5 slots used -> notice updates to 5
+            TestAuthSeed.signIn(creatorId)
             val extra4 = (2..5).map { idx ->
                 runBlocking {
                     com.example.groups.GroupRepository.createGroup(
@@ -6407,6 +6439,7 @@ class ExampleRobolectricTest {
             assertTrue(composeTestRule.onAllNodesWithTag("group_edit_name_button").fetchSemanticsNodes().isEmpty())
             assertTrue(composeTestRule.onAllNodesWithTag("group_delete_button").fetchSemanticsNodes().isEmpty())
 
+            TestAuthSeed.signIn(memberId)
             // Non-creator calling rename/delete in repository is also blocked
             assertTrue(
                 runBlocking {
@@ -6419,6 +6452,7 @@ class ExampleRobolectricTest {
                 }.isFailure
             )
 
+            TestAuthSeed.signIn(creatorId)
             // 3. Creator sees Edit Name icon in header + Delete Group below Leave Group, renames cleanly via dialog
             viewingUserId = creatorId
             composeTestRule.waitForIdle()
@@ -6490,6 +6524,7 @@ class ExampleRobolectricTest {
             val now = System.currentTimeMillis()
             val auth = com.google.firebase.auth.FirebaseAuth.getInstance()
             auth.signOut()
+            TestAuthSeed.signIn("host_user")
             runBlocking {
                 db.userProfileDao().upsertProfile(
                     com.example.data.local.UserProfileEntity(
@@ -6516,6 +6551,7 @@ class ExampleRobolectricTest {
             }
 
             // Verify invite message has ONLY group name and code, with zero links
+            TestAuthSeed.signIn(joinerId)
             val inviteText = com.example.groups.GroupLogic.buildMergedWhatsAppInviteMessage(hostGroup)
             assertEquals("Sixth Year\nJoin: https://gen-lang-client-0318050933.firebaseapp.com/join/${hostGroup.inviteCode}\nInvite Code: ${hostGroup.inviteCode}", inviteText)
             assertFalse(inviteText.contains("http://"))
@@ -6621,6 +6657,7 @@ class ExampleRobolectricTest {
             val now = System.currentTimeMillis()
             val auth = com.google.firebase.auth.FirebaseAuth.getInstance()
             auth.signOut()
+            TestAuthSeed.signIn(uid)
 
             runBlocking {
                 db.userProfileDao().upsertProfile(
@@ -7064,6 +7101,7 @@ class ExampleRobolectricTest {
             0f
         )
         val userId = "run7_task1_user_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         db.userProfileDao().upsertProfile(
             UserProfileEntity(
                 userId = userId,
@@ -7236,6 +7274,7 @@ class ExampleRobolectricTest {
             0f
         )
         val userId = "run7_task2_user_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         db.userProfileDao().upsertProfile(
             UserProfileEntity(
                 userId = userId,
@@ -7360,6 +7399,7 @@ class ExampleRobolectricTest {
             0f
         )
         val userId = "run8_task1_user_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         db.userProfileDao().upsertProfile(
             UserProfileEntity(
                 userId = userId,
@@ -9597,6 +9637,7 @@ class ExampleRobolectricTest {
     @Test
     fun `fix320 groupLedgerHoldsOnlyGroupAdds_newGroupTotalsZeroDespitePersonalHistory`() = runBlocking {
         val userId = "fix320_user_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         db.userProfileDao().upsertProfile(
             UserProfileEntity(
                 userId = userId,
@@ -9671,6 +9712,7 @@ class ExampleRobolectricTest {
     @Test
     fun `fix320 groupReduceClampsLedgerAndDropsZeroDay`() = runBlocking {
         val userId = "fix320_reduce_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         db.userProfileDao().upsertProfile(
             UserProfileEntity(
                 userId = userId,
@@ -9714,6 +9756,7 @@ class ExampleRobolectricTest {
     @Test
     fun `fix320 selfMemberHistoryComesFromGroupLedgerNotRoom`() = runBlocking {
         val userId = "fix320_self_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         db.userProfileDao().upsertProfile(
             UserProfileEntity(
                 userId = userId,
@@ -9738,6 +9781,7 @@ class ExampleRobolectricTest {
         )
         val auth = com.google.firebase.auth.FirebaseAuth.getInstance()
         auth.signOut()
+        TestAuthSeed.signIn(userId)
         val repo = DuroodRepository(
             localDb = db,
             firestore = com.google.firebase.firestore.FirebaseFirestore.getInstance(),
@@ -9771,6 +9815,7 @@ class ExampleRobolectricTest {
     fun `fix320 ownerCannotLeave_nonOwnerCanLeave_accountDeleteBypassWorks`() = runBlocking {
         val ownerId = "fix320_owner_${System.nanoTime()}"
         val memberId = "fix320_member_${System.nanoTime()}"
+        TestAuthSeed.signIn(ownerId)
         val todayKey = LocalDate.now().toString()
         val group = com.example.groups.GroupRepository.createGroup(
             context = context,
@@ -9786,6 +9831,7 @@ class ExampleRobolectricTest {
         assertTrue(blocked.exceptionOrNull()?.message?.contains("owner") == true)
         assertNotNull(com.example.groups.GroupRepository.getGroupById(context, group.id))
         // A plain member CAN leave.
+        TestAuthSeed.signIn(memberId)
         val joined = com.example.groups.GroupRepository.joinGroupByCode(
             context = context,
             userId = memberId,
@@ -9805,6 +9851,7 @@ class ExampleRobolectricTest {
         )
         // The delete-account bypass still removes an owner (sole owner:
         // the group is deleted with the last member out).
+        TestAuthSeed.signIn(ownerId)
         val group2 = com.example.groups.GroupRepository.createGroup(
             context = context,
             creatorUserId = ownerId,
@@ -9847,6 +9894,7 @@ class ExampleRobolectricTest {
     @Test
     fun `fix321 ledgerSeedingFromTodayCount_noDoubleCount`() = runBlocking {
         val userId = "fix321_seed_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         db.userProfileDao().upsertProfile(
             UserProfileEntity(
                 userId = userId,
@@ -9938,6 +9986,7 @@ class ExampleRobolectricTest {
     fun `fix324 groupLedgerIsScopedPerUser_twoAccountsOnePhone`() = runBlocking {
         val userA = "fix324_user_a_${System.nanoTime()}"
         val userB = "fix324_user_b_${System.nanoTime()}"
+        TestAuthSeed.signIn(userA)
         val todayKey = LocalDate.now().toString()
         val group = com.example.groups.GroupRepository.createGroup(
             context = context,
@@ -9948,12 +9997,14 @@ class ExampleRobolectricTest {
             weeklyTargetCount = 115000L
         ).getOrThrow()
         // B joins the same group (same phone, same context).
+        TestAuthSeed.signIn(userB)
         com.example.groups.GroupRepository.joinGroupByCodeLocked(
             context = context,
             userId = userB,
             displayName = "Bilal",
             rawInviteCode = group.inviteCode
         ).getOrThrow()
+        TestAuthSeed.signIn(userA)
         // A taps 5 inside the group — B's ledger must stay empty (R1:
         // the shared ledger let B mirror A's days as its own).
         com.example.groups.GroupRepository.adjustMainGroupCount(
@@ -9962,6 +10013,7 @@ class ExampleRobolectricTest {
         )
         assertEquals(mapOf(todayKey to 5L), com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userA))
         assertTrue(com.example.groups.GroupRepository.readGroupDailyLedgerForGroup(context, group.id, userB).isEmpty())
+        TestAuthSeed.signIn(userB)
         // B taps 3 — A's ledger is untouched, and the snapshot is
         // scoped to the exporting user.
         com.example.groups.GroupRepository.adjustMainGroupCount(
@@ -9986,6 +10038,7 @@ class ExampleRobolectricTest {
     @Test
     fun `traceFix alreadyMemberRejoinPreservesLedgerAndCounts`() = runBlocking {
         val userId = "fix324_rejoin_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         val todayKey = LocalDate.now().toString()
         val group = com.example.groups.GroupRepository.createGroup(
             context = context,
@@ -10018,6 +10071,7 @@ class ExampleRobolectricTest {
     @Test
     fun `traceFix createMainGroupRequiresWeeklyTargetInRepo`() = runBlocking {
         val userId = "tracefix_create_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         val missing = com.example.groups.GroupRepository.createGroup(
             context = context,
             creatorUserId = userId,
@@ -10050,6 +10104,7 @@ class ExampleRobolectricTest {
     @Test
     fun `traceFix adjustMainGroupCountRejectsCustomZikrGroup`() = runBlocking {
         val userId = "tracefix_adjust_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         val zikr = com.example.groups.GroupRepository.createGroup(
             context = context,
             creatorUserId = userId,
@@ -10097,6 +10152,7 @@ class ExampleRobolectricTest {
     @Test
     fun `fix324 targetPeriodRoundTripAndDefaultOmission`() = runBlocking {
         val userId = "fix324_period_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         val group = com.example.groups.GroupRepository.createGroup(
             context = context,
             creatorUserId = userId,
@@ -10140,6 +10196,7 @@ class ExampleRobolectricTest {
     @Test
     fun `fix324 createGroupValidatesCustomRangeAndIgnoresWeeklyForZikr`() = runBlocking {
         val userId = "fix324_create_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         // start > end is rejected.
         val bad = com.example.groups.GroupRepository.createGroup(
             context = context,
@@ -10300,6 +10357,7 @@ class ExampleRobolectricTest {
     @Test
     fun `fix321 memberHistoryGroupOnly_preCreationDaysDropped`() = runBlocking {
         val userId = "fix321_mh_${System.nanoTime()}"
+        TestAuthSeed.signIn(userId)
         db.userProfileDao().upsertProfile(
             UserProfileEntity(
                 userId = userId,
@@ -10331,6 +10389,7 @@ class ExampleRobolectricTest {
         )
         val auth = com.google.firebase.auth.FirebaseAuth.getInstance()
         auth.signOut()
+        TestAuthSeed.signIn(userId)
         val repo = DuroodRepository(
             localDb = db,
             firestore = com.google.firebase.firestore.FirebaseFirestore.getInstance(),
@@ -10449,6 +10508,7 @@ class ExampleRobolectricTest {
     fun `round1 widgetCache keyedByUser clearedOnSignOut pillTargetAndRefusedTap`() = runBlocking {
         val userA = "round1_widget_a_${System.nanoTime()}"
         val userB = "round1_widget_b_${System.nanoTime()}"
+        TestAuthSeed.signIn(userA)
         WidgetAndFloatingBridge.setActiveUserId(context, userA)
         WidgetAndFloatingBridge.cacheLatestCounts(context, 10L, 100L, userId = userA)
         assertEquals(10L to 100L, WidgetAndFloatingBridge.getCachedCounts(context))
@@ -10461,6 +10521,7 @@ class ExampleRobolectricTest {
         assertEquals(0L to 0L, WidgetAndFloatingBridge.getCachedCounts(context))
 
         // Switching back does not resurrect user A's cache either.
+        TestAuthSeed.signIn(userB)
         WidgetAndFloatingBridge.cacheLatestCounts(context, 3L, 30L, userId = userB)
         assertEquals(3L to 30L, WidgetAndFloatingBridge.getCachedCounts(context))
         WidgetAndFloatingBridge.setActiveUserId(context, userA)
@@ -10474,12 +10535,14 @@ class ExampleRobolectricTest {
             )
         )
         val todayKey = LocalDate.now().toString()
+        TestAuthSeed.signIn(userA)
         val snapshot = WidgetAndFloatingBridge.incrementCountAndSync(
             context = context, delta = 1L, db = db, userIdOverride = userA
         )
         assertTrue(snapshot.accepted)
         assertEquals(313, db.dailyCountDao().getDay(userA, todayKey)?.dailyTarget)
 
+        TestAuthSeed.signOut()
         // Signed-out tap is refused and does not bump/flash the pill.
         WidgetAndFloatingBridge.setActiveUserId(context, null)
         val (session, refused) = FloatingCounterManager.onFloatingButtonTapped(

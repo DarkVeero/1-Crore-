@@ -141,7 +141,14 @@ class GroupRound4AreaBTest {
         )!!
         val map = GroupRepository.groupFirestoreMapForTest(parsed)
         assertEquals(listOf("b", "a"), map["memberIds"])
-        assertEquals(2, (map["members"] as List<*>).size)
+        // Round 6 Area B P1: b's row was synthesized
+        // at parse (no members[] row in the doc) and
+        // a synthesized ZERO row is never written
+        // back — the uid stays in memberIds only, so
+        // the write cannot wipe b's real history doc.
+        @Suppress("UNCHECKED_CAST")
+        val rows = map["members"] as List<Map<String, Any?>>
+        assertEquals(listOf("a"), rows.map { it["userId"] })
         assertEquals(10L, map["serverTotalCount"])
     }
 

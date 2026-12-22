@@ -326,6 +326,23 @@ class AreaARound29Test {
             kotlinx.coroutines.Dispatchers.Main.immediate
         ).launch { vm.uiState.collect { } }
         try {
+            // Triage C (round-2): let VM init jobs
+            // settle BEFORE the sign-out fence —
+            // queued init launchTracked jobs hitting
+            // blockedByDelete() re-set the status
+            // after clearStatusMessage(), so the
+            // cleared state never appeared.
+            awaitTrue("VM initialized") {
+                !vm.uiState.value.isLoading
+            }
+            repeat(10) {
+                ShadowLooper.idleMainLooper()
+                Thread.sleep(50L)
+                vm.clearStatusMessage()
+            }
+            awaitTrue("status settled clear") {
+                vm.uiState.value.statusMessage == null
+            }
             setSignOutInFlightForTest(true)
             vm.triggerSync(silent = false)
             awaitTrue("manual sync refusal is shown") {
@@ -808,7 +825,12 @@ class AreaARound29Test {
                         .getDay(userId, today.toString())?.count == 1L
                 }
             }
-            assertEquals(1, vibrations)
+            // Triage C (round-2): the DB row lands
+            // before onAccepted fires in the tap
+            // coroutine — poll the callback too.
+            awaitTrue("accepted callback fired") {
+                vibrations == 1
+            }
             assertTrue(
                 vm.uiState.value.statusMessage
                     ?.contains("Maximum count reached") != true

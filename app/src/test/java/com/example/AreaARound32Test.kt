@@ -124,21 +124,21 @@ class AreaARound32Test {
         val dm = context.getSystemService(
             Context.DOWNLOAD_SERVICE
         ) as DownloadManager
-        // Triage C: shadow enqueue returns no usable
-        // id; seed the row via the shadow API.
-        val shadow = Shadows.shadowOf(dm)
-        val seed = shadow.javaClass.getDeclaredMethod(
-            "addCompletedDownload",
-            String::class.java, String::class.java,
-            Boolean::class.javaPrimitiveType, String::class.java,
-            String::class.java, Long::class.javaPrimitiveType,
-            Boolean::class.javaPrimitiveType
-        ).apply { isAccessible = true }
-        return seed.invoke(
-            shadow, "update", "update", false,
-            "application/vnd.android.package-archive",
-            "/tmp/update.apk", 1L, false
-        ) as Long
+        // Triage C (round-2): seed via enqueue —
+        // ShadowDownloadManager.remove() only
+        // removes enqueue rows (addCompletedDownload
+        // rows are invisible to it), and its first
+        // id is 0, which the app rightly refuses;
+        // enqueue until a positive id lands.
+        var id = 0L
+        while (id <= 0L) {
+            id = dm.enqueue(
+                DownloadManager.Request(
+                    Uri.parse("https://example.com/update.apk")
+                )
+            )
+        }
+        return id
     }
 
     // F1: a clear fenced to an older generation (the

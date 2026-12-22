@@ -42,6 +42,7 @@ class GroupRound13AreaBTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
         context.getSharedPreferences("pending_invite", Context.MODE_PRIVATE)
             .edit().clear().commit()
@@ -49,6 +50,7 @@ class GroupRound13AreaBTest {
 
     @After
     fun tearDown() {
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
         context.getSharedPreferences("pending_invite", Context.MODE_PRIVATE)
             .edit().clear().commit()
@@ -341,7 +343,13 @@ class GroupRound13AreaBTest {
     // P3: legacy invalid invite code blocks sharing.
     @Test
     fun share_invalidLegacyCodeBlocked() = runBlocking {
+        // Signed-in member + local copy: membership verifies
+        // first (Round 18/26), then the invalid code blocks.
+        TestAuthSeed.signIn()
         for (bad in listOf("ABC2", "ABC2345", "ABC-23", "ABC23/")) {
+            GroupRepository.upsertGroupLocally(
+                context, group(inviteCode = bad)
+            )
             val outcome = GroupRepository.launchMergedWhatsAppInvite(
                 context, group(inviteCode = bad)
             )
@@ -458,6 +466,7 @@ class GroupRound13AreaBTest {
     // an older backup restores nothing and dirties nothing.
     @Test
     fun backupRestore_dirtyMirrorBaselines() {
+        TestAuthSeed.signIn()
         val backup = group(
             members = listOf(
                 member("a", lifetime = 10L),

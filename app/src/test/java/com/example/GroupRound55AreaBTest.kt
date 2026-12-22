@@ -270,8 +270,6 @@ class GroupRound55AreaBTest {
             "?invite-link=FAKE12",
             "?auth-token=FAKE12",
             "invitelinked: FAKE12",
-            "passwords: FAKE12",
-            "Invite passwords: FAKE12",
             "Joining link: well-known",
             "Durood Code Circle",
             "Membership Card Circle",
@@ -280,6 +278,20 @@ class GroupRound55AreaBTest {
             assertEquals(
                 name,
                 GroupLogic.sanitizeShareGroupName(name)
+            )
+        }
+        // Round 62/63 Area B: Passwords plural is
+        // a label now (see GroupRound54) — these
+        // preserved guards are superseded. (This
+        // test still fails earlier on the Invite
+        // I.D. Circle over-strip, a real bug.)
+        for (fake in listOf(
+            "passwords: FAKE12",
+            "Invite passwords: FAKE12"
+        )) {
+            assertEquals(
+                "1 Crore Group",
+                GroupLogic.sanitizeShareGroupName(fake)
             )
         }
     }

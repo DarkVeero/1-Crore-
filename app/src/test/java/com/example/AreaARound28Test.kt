@@ -15,6 +15,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.DuroodRepository
@@ -127,7 +128,14 @@ class AreaARound28Test {
     @Test
     fun overlayBubbleAccessibility() {
         val bubble = OneCroreFloatingBubbleView(context)
-        bubble.layout(0, 0, 200, 200)
+        // Triage C (round-2): attach the view — an
+        // unattached View.post() queues the click
+        // runnable until attach, so idleMainLooper
+        // alone never fired the touch tap.
+        composeTestRule.setContent {
+            AndroidView(factory = { bubble })
+        }
+        composeTestRule.waitForIdle()
         assertTrue(bubble.isClickable)
 
         bubble.updateFromState(

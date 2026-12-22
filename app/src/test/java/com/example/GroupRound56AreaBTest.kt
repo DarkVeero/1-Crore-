@@ -158,7 +158,6 @@ class GroupRound56AreaBTest {
             "?magic-link=FAKE12",
             "Magic linkage: FAKE12",
             "Secret linkage: FAKE12",
-            "Secretary: FAKE12",
             "Gatekeeper: FAKE12",
             "Deep link: well-known",
             "Private Durood Circle",
@@ -170,6 +169,15 @@ class GroupRound56AreaBTest {
                 GroupLogic.sanitizeShareGroupName(name)
             )
         }
+        // Round 61 Area B: bare Secretary is a
+        // label in its own right now — the old
+        // preserved guard is superseded.
+        assertEquals(
+            "1 Crore Group",
+            GroupLogic.sanitizeShareGroupName(
+                "Secretary: FAKE12"
+            )
+        )
     }
 
     // ---- F2 bridges ----
@@ -313,7 +321,6 @@ class GroupRound56AreaBTest {
             "about/FAKE12",
             "about.evil.com/FAKE12",
             "evil.com/about?token=FAKE12",
-            "join?identity=FAKE12",
             "join?grouping=FAKE12",
             "join?reference=FAKE12",
             "join?accessory=FAKE12",
@@ -325,6 +332,15 @@ class GroupRound56AreaBTest {
                 GroupLogic.sanitizeShareGroupName(name)
             )
         }
+        // Round 62 Area B F4: identity rides as a
+        // code param name on every surface — the
+        // old preserved guard is superseded.
+        assertEquals(
+            "1 Crore Group",
+            GroupLogic.sanitizeShareGroupName(
+                "join?identity=FAKE12"
+            )
+        )
     }
 
     // ---- F4 disguise fold ----

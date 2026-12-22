@@ -227,8 +227,12 @@ class AreaARound40Test {
 
     @Test
     fun backupDecodeMegaFieldsBoundedPaddedValidKept() {
-        val paddedName = " ".repeat(50_000) + "Rza" +
-            " ".repeat(50_000)
+        // Triage A (round-2): pad INSIDE the
+        // 4096-char name strip window (Round 56) —
+        // a name first appearing after 50k spaces
+        // reads absent by design (see Round 41).
+        val paddedName = " ".repeat(2_000) + "Rza" +
+            " ".repeat(2_000)
         val json = JSONObject().apply {
             put("app", " ".repeat(10_000) + "1 Crore")
             put("version", 2)

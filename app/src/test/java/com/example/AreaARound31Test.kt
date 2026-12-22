@@ -172,22 +172,20 @@ class AreaARound31Test {
         val dm = context.getSystemService(
             Context.DOWNLOAD_SERVICE
         ) as DownloadManager
-        // Triage C: ShadowDownloadManager.enqueue
-        // returns no usable id; seed a row through
-        // the shadow's completed-download API.
-        val shadow = org.robolectric.Shadows.shadowOf(dm)
-        val seed = shadow.javaClass.getDeclaredMethod(
-            "addCompletedDownload",
-            String::class.java, String::class.java,
-            Boolean::class.javaPrimitiveType, String::class.java,
-            String::class.java, Long::class.javaPrimitiveType,
-            Boolean::class.javaPrimitiveType
-        ).apply { isAccessible = true }
-        val id = seed.invoke(
-            shadow, "update", "update", false,
-            "application/vnd.android.package-archive",
-            "/tmp/update.apk", 1L, false
-        ) as Long
+        // Triage C (round-2): seed via enqueue —
+        // ShadowDownloadManager.remove() only
+        // removes enqueue rows (addCompletedDownload
+        // rows are invisible to it), and its first
+        // id is 0, which the app rightly refuses;
+        // enqueue until a positive id lands.
+        var id = 0L
+        while (id <= 0L) {
+            id = dm.enqueue(
+                DownloadManager.Request(
+                    Uri.parse("https://example.com/update.apk")
+                )
+            )
+        }
         assertTrue(id > 0L)
 
         AppUpdateManager.cancelDownload(context, id, 150)

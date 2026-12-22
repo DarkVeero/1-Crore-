@@ -194,18 +194,31 @@ class GroupRound9AreaBTest {
         GroupRepository.upsertGroupLocally(
             context, group(todayCount = 99_999_999L, todayKey = todayKey)
         )
-        val first = GroupRepository.adjustMainGroupCount(
+        // Round 12 Area B P3-5: a partially-applied
+        // add is REPORTED as a failure carrying the
+        // applied delta + updated group, never a
+        // silent full success. Only 1 of 9,999,999
+        // fits under the day cap; that 1 persists.
+        val firstResult = GroupRepository.adjustMainGroupCount(
             context, "a", "a", "grp_r9b", 9_999_999L, todayDateKey = todayKey
-        ).getOrThrow()
+        )
+        assertTrue(firstResult.isFailure)
+        val firstPartial = firstResult.exceptionOrNull()
+            as GroupRepository.PartialGroupCountException
+        assertEquals(1L, firstPartial.appliedDelta)
+        assertEquals(9_999_999L, firstPartial.requestedDelta)
+        val first = firstPartial.group
         assertEquals(100_000_000L, first.members.first().todayCount)
         assertEquals(100_000_000L, first.members.first().weeklyCount)
+        // Round 11 Area B P3-8: a zero-applied add at
+        // the cap is a clear failure, not a success.
         val second = GroupRepository.adjustMainGroupCount(
             context, "a", "a", "grp_r9b", 9_999_999L, todayDateKey = todayKey
-        ).getOrThrow()
-        assertEquals(100_000_000L, second.members.first().todayCount)
+        )
+        assertTrue(second.isFailure)
         val ledgerDay = GroupRepository
             .readGroupDailyLedgerForGroup(context, "grp_r9b", "a")[todayKey] ?: 0L
-        assertTrue(ledgerDay in 1L..100_000_000L)
+        assertEquals(100_000_000L, ledgerDay)
 
         GroupRepository.upsertGroupLocally(
             context,
@@ -216,10 +229,17 @@ class GroupRound9AreaBTest {
                 todayKey = todayKey
             )
         )
-        val zikr = GroupRepository.incrementCustomZikrGroup(
+        // Same partial report on the custom-zikr path.
+        val zikrResult = GroupRepository.incrementCustomZikrGroup(
             context, "a", "a", "grp_r9b_zikr", 9_999_999L,
             todayDateKey = todayKey
-        ).getOrThrow()
+        )
+        assertTrue(zikrResult.isFailure)
+        val zikrPartial = zikrResult.exceptionOrNull()
+            as GroupRepository.PartialGroupCountException
+        assertEquals(1L, zikrPartial.appliedDelta)
+        assertEquals(9_999_999L, zikrPartial.requestedDelta)
+        val zikr = zikrPartial.group
         assertEquals(100_000_000L, zikr.members.first().todayCount)
         assertEquals(100_000_000L, zikr.members.first().weeklyCount)
     }
