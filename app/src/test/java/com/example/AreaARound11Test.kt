@@ -194,8 +194,12 @@ class AreaARound11Test {
             // Round 25 Area A F2: dropped-delete message is
             // status-only now (dual notice+status showed it
             // twice). uiState combine is async — poll it.
+            // Triage C: poll for THIS message — an init
+            // status landing first raced the old
+            // non-null poll.
             val deadline = System.currentTimeMillis() + 5_000L
-            while (vm.uiState.value.statusMessage == null &&
+            while (vm.uiState.value.statusMessage
+                    ?.contains("did not start") != true &&
                 System.currentTimeMillis() < deadline
             ) {
                 ShadowLooper.idleMainLooper()

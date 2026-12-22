@@ -116,9 +116,15 @@ class AreaCRound31Test {
                 linkUrls("link $url${mark}agla word")
             )
         }
-        // Fullwidth letters in a path stay (IRI letters).
+        // Fullwidth letters in a path stay (IRI
+        // letters), opened percent-encoded
+        // (Round 40 Area C NEW9), never truncated.
         assertEquals(
-            listOf("https://example.com/ｄｕｒｏｏｄ"),
+            listOf(
+                "https://example.com/" +
+                    "%EF%BD%84%EF%BD%95%EF%BD%92" +
+                    "%EF%BD%8F%EF%BD%8F%EF%BD%84"
+            ),
             linkUrls("go https://example.com/ｄｕｒｏｏｄ end")
         )
         assertEquals(

@@ -362,8 +362,14 @@ class AreaCRound18Test {
             category = "Madani Muzakra",
             keywordsNorm = listOf("khwb")
         )
+        // Two content tokens: "wala" is a stopword, so
+        // "khwab wala" tokenized to one token and the
+        // Q&A's own question word passed the one-token
+        // floor. "khwab ziyarat" keeps the ordinary
+        // Q&A under the two-signal floor while the
+        // Durood's single fazilat keyword still scores.
         val scored = repo.scoreQaEntries(
-            listOf(durood, qa), repo.tokenize("khwab wala")
+            listOf(durood, qa), repo.tokenize("khwab ziyarat")
         )
         assertEquals(listOf("d1"), scored.map { it.first.id })
     }
@@ -373,8 +379,12 @@ class AreaCRound18Test {
     // suppress fazilat/title words); import carries them.
     @Test
     fun keywordsNormPhrasesExpandAndSourcesMerge() {
+        // Round 31 Area C (P3-2): filler ("mein"/"mn")
+        // never derives into the stored norm/fetch
+        // text — the phrase expands to its content
+        // singles only.
         assertEquals(
-            listOf("khwb", "mn", "zyrt"),
+            listOf("khwb", "zyrt"),
             expandKeywordsNorm(listOf("khwab mein ziyarat"))
         )
         val derived = deriveKeywordsNorm(

@@ -277,19 +277,30 @@ class GroupRound40AreaBTest {
         val decoded = GroupRepository.decodeGroupFromBackup(
             groupJsonWithMembers(
                 listOf(
+                    // Placeholder-name rows: only a blank/"Friend"
+                    // winner inherits the losers' real name, so
+                    // the non-Rza rows must not carry a real
+                    // name of their own (the rowJson default is
+                    // the userId, which is a real name to the
+                    // merge and rightly wins as the newer row).
                     rowJson(
                         "a", 900L, base + 1_000L,
+                        displayName = "Friend",
                         joinedAt = base - 50_000L
                     ),
                     rowJson(
                         "a", 900L, base + 2_000L,
+                        displayName = "Friend",
                         stamps = listOf("stamp-1")
                     ),
                     rowJson(
                         "a", 900L, base + 3_000L,
                         displayName = "Rza"
                     ),
-                    rowJson("a", 900L, base + 4_000L),
+                    rowJson(
+                        "a", 900L, base + 4_000L,
+                        displayName = "Friend"
+                    ),
                     rowJson(
                         "a", 10L, base + 5_000L,
                         displayName = "Friend",

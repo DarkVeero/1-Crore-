@@ -82,7 +82,13 @@ class AreaCRound2Test {
     // P2: only genuine expiry tombstones; paused/future/already-shown do not.
     @Test
     fun directTapRefusalOnlyExpiredTombstones() {
-        val cases = mapOf(
+        // A list, not a map: two cases returning the
+        // same refusal would collide as map keys and
+        // silently drop one assertion. The show-once
+        // case starts NOW — a show-once item that
+        // started yesterday is EXPIRED by design
+        // (Fix 298, start-day rule), not ALREADY_SHOWN.
+        val cases = listOf(
             refusal(item()) to AnnouncementFrequencyStore.DirectTapRefusal.NONE,
             refusal(item(active = false)) to
                 AnnouncementFrequencyStore.DirectTapRefusal.PAUSED,
@@ -90,7 +96,9 @@ class AreaCRound2Test {
                 AnnouncementFrequencyStore.DirectTapRefusal.FUTURE,
             refusal(item(start = now - 2 * day, end = now - day)) to
                 AnnouncementFrequencyStore.DirectTapRefusal.EXPIRED,
-            refusal(item(showOnce = true), shown = true) to
+            refusal(
+                item(showOnce = true, start = now), shown = true
+            ) to
                 AnnouncementFrequencyStore.DirectTapRefusal.ALREADY_SHOWN
         )
         cases.forEach { (actual, expected) -> assertEquals(expected, actual) }

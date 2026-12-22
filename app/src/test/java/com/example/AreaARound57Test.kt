@@ -51,8 +51,10 @@ class AreaARound57Test {
             assertTrue(
                 isInvisibleFormatCodePoint(mark[0].code)
             )
+            // Round 61: embedded invisible space-
+            // converts in the name predicate.
             assertEquals(
-                "Noor",
+                "No or",
                 stripInvisibleNameChars("No${mark}or")
             )
             assertEquals(

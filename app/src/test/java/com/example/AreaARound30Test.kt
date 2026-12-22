@@ -35,6 +35,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import java.io.ByteArrayInputStream
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -427,9 +428,11 @@ class AreaARound30Test {
         assertEquals(listOf("Reminder"), remainingTexts())
     }
 
-    // F4: a stale tray tap (check settled, nothing
-    // ready) retracts the item and surfaces the
-    // already-on-latest message instead of silence.
+    // F4 + Round 32 F4: a stale tray tap with NO
+    // completed check must not claim latest — it
+    // keeps the tray item and says it could not
+    // check (only a proven no-update may claim
+    // latest / retract).
     @Test
     fun staleUpdateInstallTapMessagesAndRetracts() {
         post(7001, "Tap to install", "one_crore_updates")
@@ -448,23 +451,31 @@ class AreaARound30Test {
         )
         val store = androidx.lifecycle.ViewModelStore()
         store.put("r30_stale_tap_vm", vm)
+        val uiCollector = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.Dispatchers.Main.immediate
+        ).launch { vm.uiState.collect { } }
         try {
             vm.onStaleUpdateInstallTap()
             val deadline = System.currentTimeMillis() + 3_000L
             while (System.currentTimeMillis() < deadline &&
                 vm.uiState.value.statusMessage !=
-                "You are already on the latest version."
+                "Could not check for updates right now. " +
+                "Please check your connection and try again."
             ) {
                 ShadowLooper.idleMainLooper()
                 Thread.sleep(20L)
             }
             ShadowLooper.idleMainLooper()
             assertEquals(
-                "You are already on the latest version.",
+                "Could not check for updates right now. " +
+                    "Please check your connection and try again.",
                 vm.uiState.value.statusMessage
             )
-            assertEquals(emptyList<String>(), remainingTexts())
+            assertEquals(
+                listOf("Tap to install"), remainingTexts()
+            )
         } finally {
+            uiCollector.cancel()
             store.clear()
         }
     }

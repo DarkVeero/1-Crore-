@@ -512,6 +512,10 @@ class AreaARound16Test {
     // XML rules exclude only the identity file.
     @Test
     fun identityPrefsSplitAndBackupRules() {
+        // Triage C: a lingering VM job from an earlier
+        // test can set identity_migrated_v1 after setUp;
+        // reset again so this seeds a pre-split file.
+        WidgetAndFloatingBridge.resetForTest(context)
         val countsPrefs = context.getSharedPreferences(
             "one_crore_widget_floating_prefs", Context.MODE_PRIVATE
         )

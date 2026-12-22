@@ -18,9 +18,13 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Date
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 // Round 61 Area A regression tests (written, not
 // run here — Gradle is blocked in this cell).
+// Triage C: org.json / SettingsScreen clinit need Android shadows.
+@RunWith(RobolectricTestRunner::class)
 class AreaARound61Test {
 
     // F1: sync repair bounds cap at the 2100

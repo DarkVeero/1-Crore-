@@ -317,12 +317,14 @@ class AreaARound4Test {
         val profile = db.userProfileDao().getProfile(userId)!!
         assertTrue(profile.setupCompleted)
         assertEquals("profile keeps backup time", exported, profile.updatedAtMillis)
+        // Row stamp is the newest backup evidence
+        // (export time), never restore-time now.
         assertEquals(
-            "day keeps backup edit time", dayTime,
+            "day keeps backup time", exported,
             db.dailyCountDao().getDay(userId, today)!!.updatedAtMillis
         )
         assertEquals(
-            "counter keeps backup edit time", dayTime,
+            "counter keeps backup time", exported,
             db.customCounterDao().getCounter("c1")!!.updatedAtMillis
         )
     }

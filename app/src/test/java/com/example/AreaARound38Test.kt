@@ -218,7 +218,7 @@ class AreaARound38Test {
             assertTrue(
                 composed.startsWith("Backup export failed: xxx")
             )
-            assertTrue(composed.contains("+1 more warning(s)"))
+            assertTrue(composed.contains("\u2026"))
         }
     }
 

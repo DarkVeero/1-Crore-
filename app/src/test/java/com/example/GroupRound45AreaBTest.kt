@@ -402,10 +402,12 @@ class GroupRound45AreaBTest {
 
     @Test
     fun audit_pendingSlotSeparateKeys_boundUidUnchanged() {
-        // The pending slot is separate keys, never
-        // joined or split: a bound uid carrying a
-        // separator still binds, hides, and clears
-        // exactly — only the joined stores reject it.
+        // Round 47 Area B F2 superseded the Round 45 audit: a
+        // separator-carrying actor uid is no account at all.
+        // The pending slot is separate keys, but the binding
+        // judge now refuses to bind to such an actor — the
+        // save lands UNBOUND, the separator actor cannot claim
+        // or hide it, and a real account claims it normally.
         assertEquals(
             PendingInviteSaveResult.SAVED,
             PendingInviteStore.save(
@@ -413,23 +415,37 @@ class GroupRound45AreaBTest {
             )
         )
         assertEquals(
-            "a|b",
+            "",
             prefs().getString("pending_bound_user_id", null)
         )
+        // Unbound: readable, but the separator actor's peek
+        // binds nothing.
         assertEquals(
             "ABC234",
             PendingInviteStore.peek(context, "a|b", now + 1)
         )
-        assertNull(
-            PendingInviteStore.peek(context, "a", now + 1)
+        assertEquals(
+            "",
+            prefs().getString("pending_bound_user_id", null)
         )
-        assertNull(
+        // A real account claims and binds it; then the
+        // separator actor is hidden from it like anyone else.
+        assertEquals(
+            "ABC234",
             PendingInviteStore.peek(context, "userB", now + 1)
         )
-        PendingInviteStore.clear(context, "ABC234", "a|b")
-        assertNull(
-            PendingInviteStore.peek(context, "a|b", now + 2)
+        assertEquals(
+            "userB",
+            prefs().getString("pending_bound_user_id", null)
         )
+        assertNull(
+            PendingInviteStore.peek(context, "a|b", now + 1)
+        )
+        PendingInviteStore.clear(context, "ABC234", "userB")
+        assertNull(
+            PendingInviteStore.peek(context, "userB", now + 2)
+        )
+        // Newline actor: same unbound save.
         assertEquals(
             PendingInviteSaveResult.SAVED,
             PendingInviteStore.save(
@@ -437,13 +453,14 @@ class GroupRound45AreaBTest {
             )
         )
         assertEquals(
+            "",
+            prefs().getString("pending_bound_user_id", null)
+        )
+        assertEquals(
             "XYZ789",
             PendingInviteStore.peek(context, "a\nb", now + 1)
         )
     }
-
-    // ---- Khas full-link copy ----
-
     @Test
     fun khas_copyIsFullLinkProvenPublishedExactOnly() {
         assertEquals(

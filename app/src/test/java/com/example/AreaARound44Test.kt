@@ -17,6 +17,7 @@ import com.example.ui.shouldEnqueueAfterIncrement
 import com.example.widget.OneCroreWidgetProvider
 import com.example.widget.WidgetAndFloatingBridge
 import kotlinx.coroutines.runBlocking
+import com.google.firebase.FirebaseApp
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -352,6 +353,7 @@ class AreaARound44Test {
     // pending; legit cap writes nothing.
     @Test
     fun widgetZeroAddedHealWritesPending() = runBlocking {
+        FirebaseApp.getApps(context).forEach { it.delete() }
         val userId = "r44_widget_user"
         val today = LocalDate.now()
         WidgetAndFloatingBridge.setActiveUserId(context, userId)
@@ -463,6 +465,10 @@ class AreaARound44Test {
     // push; legit totals unchanged.
     @Test
     fun widgetTotalClampedWriteReadRender() {
+        // Triage C: FirebaseApp left initialized with
+        // no user by an earlier class makes the
+        // Round 3 identity guard refuse caching.
+        FirebaseApp.getApps(context).forEach { it.delete() }
         assertEquals(
             MAX_DISPLAY_TOTAL, boundedDisplayTotal(Long.MAX_VALUE)
         )

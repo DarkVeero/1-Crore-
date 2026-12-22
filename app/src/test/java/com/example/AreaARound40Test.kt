@@ -18,8 +18,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 // Round 40 Area A regression tests (written, not run here).
+// Triage C: org.json / SettingsScreen clinit need Android shadows.
+@RunWith(RobolectricTestRunner::class)
 class AreaARound40Test {
 
     private val mega = "x".repeat(100_000)

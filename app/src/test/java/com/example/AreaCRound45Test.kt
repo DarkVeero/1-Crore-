@@ -208,8 +208,10 @@ class AreaCRound45Test {
                 "\"title\":\"T\"}," +
                 "\"recordedAtMillis\":\"١٧٠٠٠٠٠٠٠٠٠٠٠\"," +
                 "\"status\":\"shown\"}]"
+        // Round 50/51: Nd digits fold in the
+        // one stamp judge, Arabic-Indic too.
         assertEquals(
-            0L,
+            1_700_000_000_000L,
             AnnouncementHistoryStore
                 .cheapHistorySlotRecency(arabicDigits, now)
         )

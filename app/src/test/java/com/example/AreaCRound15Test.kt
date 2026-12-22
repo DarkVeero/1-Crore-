@@ -286,16 +286,22 @@ class AreaCRound15Test {
             )
         )
 
-        // An unrelated launch keeps its generic extras.
+        // An unrelated launch keeps its extras. (The
+        // bare "id"/"title" keys are announcement
+        // aliases since Round 16 — a raw FCM tap
+        // carries them — so an unrelated launch is
+        // judged on keys no announcement path reads.)
         val unrelated = Intent().apply {
-            putExtra("id", "keep")
-            putExtra("title", "keep")
+            putExtra("deep_link_id", "keep")
+            putExtra("deep_link_title", "keep")
         }
         assertNull(
             consumeAnnouncementLaunchRequest(unrelated, isFreshCreate = true)
         )
-        assertEquals("keep", unrelated.getStringExtra("id"))
-        assertEquals("keep", unrelated.getStringExtra("title"))
+        assertEquals("keep", unrelated.getStringExtra("deep_link_id"))
+        assertEquals(
+            "keep", unrelated.getStringExtra("deep_link_title")
+        )
     }
 
     // P3-4: the schedule-store sync compare covers every cloud
@@ -371,6 +377,16 @@ class AreaCRound15Test {
     // so the inactive audience still matches.
     @Test
     fun futureCountDoesNotRefreshInactivity() = runBlocking {
+        // Identity seam: Firebase is initialised and
+        // signed out in this sandbox, so resolveUserId
+        // returns FALLBACK_USER_ID despite the override
+        // (verifiedUserId refuses a non-matching
+        // override). Seed and resolve under the
+        // fallback id so the audience is judged on the
+        // future-count rule, not the sandbox identity.
+        val userId =
+            com.example.widget.WidgetAndFloatingBridge
+                .FALLBACK_USER_ID
         val zone = ZoneId.of("UTC")
         val today = LocalDate.of(2026, 11, 16)
         val todayNoon = today.atTime(12, 0).atZone(zone)
@@ -380,7 +396,7 @@ class AreaCRound15Test {
 
         db.dailyCountDao().upsertDay(
             DailyCountEntity(
-                userId = "u1", dateKey = sixDaysAgo.toString(),
+                userId = userId, dateKey = sixDaysAgo.toString(),
                 count = 100L,
                 updatedAtMillis = sixDaysAgo.atTime(12, 0).atZone(zone)
                     .toInstant().toEpochMilli()
@@ -389,7 +405,7 @@ class AreaCRound15Test {
         // Future count, stamped in the future.
         db.dailyCountDao().upsertDay(
             DailyCountEntity(
-                userId = "u1", dateKey = futureDay.toString(),
+                userId = userId, dateKey = futureDay.toString(),
                 count = 100L,
                 updatedAtMillis = futureDay.atTime(12, 0).atZone(zone)
                     .toInstant().toEpochMilli()
@@ -398,7 +414,7 @@ class AreaCRound15Test {
 
         val (_, audience) = AnnouncementScheduledDispatcher
             .resolveAudienceContextFromDatabase(
-                context = context, db = db, userIdOverride = "u1",
+                context = context, db = db, userIdOverride = userId,
                 nowMillis = todayNoon, zoneId = zone
             )
         assertTrue(audience.lastActiveAtMillis in 1L..todayNoon)

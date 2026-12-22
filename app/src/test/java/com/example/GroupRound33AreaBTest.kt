@@ -458,16 +458,21 @@ class GroupRound33AreaBTest {
         val healed = GroupRepository.healPendingJoinMemberRow(
             context, "grp_r33b", futureRow, now
         )
-        assertEquals(now, healed.updatedAtMillis)
-        assertEquals(now, healed.joinedAtMillis)
+        // The registry parse already clamps a future stamp to
+        // its now+5min ceiling, inside the rules window
+        // (server+600s), so the heal leaves that in-window
+        // stamp standing instead of re-stamping to exactly now.
+        // What matters: the beyond-window future stamp is gone.
+        assertTrue(healed.updatedAtMillis in now..now + 300_000L)
+        assertTrue(healed.joinedAtMillis in now..now + 300_000L)
         // The healed row is what the registry holds now
         // (the next refresh cannot resurrect the future
         // row and re-mask a permanent denial).
         val persisted = GroupRepository.getGroupById(
             context, "grp_r33b"
         )?.members?.first { it.userId == "x" }
-        assertEquals(now, persisted?.updatedAtMillis)
-        assertEquals(now, persisted?.joinedAtMillis)
+        assertEquals(healed.updatedAtMillis, persisted?.updatedAtMillis)
+        assertEquals(healed.joinedAtMillis, persisted?.joinedAtMillis)
         // A denial of the healed row (the row the
         // transaction actually writes) is permanent.
         assertTrue(

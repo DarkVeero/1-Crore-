@@ -418,6 +418,11 @@ class AreaCRound36Test {
             JSONArray().put(
                 JSONObject()
                     .put("id", "q1")
+                    // Blank-core rows reject at import
+                    // (Round 42 Area C F4) — a real
+                    // question/answer rides along.
+                    .put("question", "Q")
+                    .put("answer", "A")
                     .put("bookDownloadUrl", huge)
                     .put("bookPageUrl", atCap)
             )
@@ -429,6 +434,8 @@ class AreaCRound36Test {
             JSONArray().put(
                 JSONObject()
                     .put("docId", "b1")
+                    // Blank book title rejects the row.
+                    .put("title", "Book")
                     .put("driveUrl", huge)
                     .put("downloadUrl", huge)
                     .put("coverUrl", huge)
@@ -542,7 +549,16 @@ class AreaCRound36Test {
         val history = AnnouncementHistoryStore
             .getHistoryNewestFirst(context, "user1")
         assertEquals(100, history.size)
-        assertTrue(history.all { it.recordedAtMillis <= now })
+        // The MAX stamp clamps to the READ-time now,
+        // which is after the captured `now` above —
+        // judge against a fresh clock, and far below
+        // the stored Long.MAX_VALUE.
+        assertTrue(
+            history.all {
+                it.recordedAtMillis <=
+                    System.currentTimeMillis()
+            }
+        )
         assertTrue(
             history.all {
                 it.status in setOf(

@@ -112,17 +112,27 @@ jobs:
 
       - name: Unit tests
         # Init script sirf CI ke liye: failFast band taake poori
-        # suite gini ja sake (pehli failure par rukna nahi), aur
-        # 2-minute task timeout barha kar 90 minute (1949 tests
-        # pehli dafa asal mein chal rahe hain). App/build files
-        # bilkul nahi chhuay.
+        # suite gini ja sake (pehli failure par rukna nahi),
+        # 2-minute task timeout barha kar 240 minute, aur
+        # maxParallelForks=4 (run 51022217626 single-fork 90-min
+        # timeout par ~259 tests reh gaye thay). Full exception
+        # logging taake har fail ki wajah log mein mile.
+        # App/build files bilkul nahi chhuay.
+        timeout-minutes: 300
         run: |
           cat > /tmp/ci-test-init.gradle <<'INIT'
           allprojects {
               afterEvaluate {
                   tasks.withType(Test).configureEach {
                       failFast = false
-                      timeout = java.time.Duration.ofMinutes(90)
+                      maxParallelForks = 4
+                      timeout = java.time.Duration.ofMinutes(240)
+                      testLogging {
+                          events "failed", "skipped"
+                          exceptionFormat = "full"
+                          showCauses = true
+                          showStackTraces = true
+                      }
                   }
               }
           }

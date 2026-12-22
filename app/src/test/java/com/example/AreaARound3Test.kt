@@ -153,12 +153,12 @@ class AreaARound3Test {
         assertEquals("only backup's unsynced 20 may push", 580L, day.lastSyncedCount)
         val counter = db.customCounterDao().getCounter("c1")!!
         assertEquals(90L, counter.currentCount)
-        // Round 10 Area A P2-2: a restored counter is a
-        // re-creation (baseline -1, fresh createdAt) so the
-        // deleted-elsewhere purge can never hard-delete it;
-        // delta still cannot double — the push falls back to
-        // the cloud count as baseline.
-        assertEquals(-1L, counter.lastSyncedCount)
+        // Round 11 Area A P2-1 superseded Round 10:
+        // baseline is NOT -1 any more (that ate unsynced
+        // taps); restoreBaseline preserves the delta —
+        // backup 90 with baseline 90 lands baseline 90,
+        // so the next sync sends delta 0, no double.
+        assertEquals(90L, counter.lastSyncedCount)
     }
 
     // P2-5: cloud bounds.

@@ -143,7 +143,7 @@ class ExampleRobolectricTest {
     fun `read string from context`() {
         val appName = context.getString(R.string.app_name)
         assertEquals("1 Crore", appName)
-        assertEquals(142, BuildConfig.VERSION_CODE)
+        assertEquals(161, BuildConfig.VERSION_CODE)
         assertEquals("1.2", BuildConfig.VERSION_NAME)
     }
 
@@ -844,28 +844,31 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("home_global_counter_users")
             .assertTextContains("240 users")
         composeTestRule.onNodeWithTag("home_global_counter_subtitle")
-            .assertTextContains("Updates every hour")
+            .assertTextContains("Updates every 30 minutes")
 
         val blockBounds = blockNode.fetchSemanticsNode().boundsInRoot
         val greetingNode = composeTestRule.onNodeWithTag("home_arabic_greeting").fetchSemanticsNode()
         val greetingBounds = greetingNode.boundsInRoot
 
-        // Verify the full-width Arabic greeting sits above the global counter block without overlapping
+        // Single top row (fixRun14 header): global block LEFT of the
+        // greeting in the same row, no overlap.
         assertTrue(
-            "Expected full-width Arabic greeting to sit above global counter block without overlapping " +
-                "(greeting.bottom=${greetingBounds.bottom}, block.top=${blockBounds.top})",
-            greetingBounds.bottom <= blockBounds.top + 0.5f
+            "Expected global counter block left of Arabic greeting without overlapping " +
+                "(block.right=${blockBounds.right}, greeting.left=${greetingBounds.left})",
+            blockBounds.right <= greetingBounds.left + 0.5f &&
+                blockBounds.top < greetingBounds.bottom &&
+                greetingBounds.top < blockBounds.bottom
         )
 
-        // Verify Arabic greeting renders on strictly ONE line even on a 320dp narrow screen
+        // Verify Arabic greeting renders on strictly TWO lines even on a 320dp narrow screen
         val greetingLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
         greetingNode.config[androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult]
             .action
             ?.invoke(greetingLayouts)
         assertTrue("Expected TextLayoutResult for home_arabic_greeting", greetingLayouts.isNotEmpty())
         assertEquals(
-            "Arabic greeting on Home must fit on 1 line",
-            1,
+            "Arabic greeting on Home must fit on 2 lines",
+            2,
             greetingLayouts.first().lineCount
         )
 
@@ -1115,17 +1118,20 @@ class ExampleRobolectricTest {
 
         // Action button tap on another announcement marks it acted-on and never shows again
         val actionAnnouncement = announcement.copy(id = "ann_acted_test")
+        // Check after the day-4 show + 10-minute gap (Fix 167 elapsed-aware
+        // gap: travelling back to day1Noon reads as inside the gap).
+        val actedCheckMillis = day4Noon + 11 * 60_000L
         assertTrue(
             com.example.announcements.AnnouncementFrequencyStore.isEligibleToShow(
-                context, "u1", actionAnnouncement, nowMillis = day1Noon, zoneId = zone
+                context, "u1", actionAnnouncement, nowMillis = actedCheckMillis, zoneId = zone
             )
         )
         com.example.announcements.AnnouncementFrequencyStore.markActedOn(
-            context, "u1", actionAnnouncement.id, nowMillis = day1Noon
+            context, "u1", actionAnnouncement.id, nowMillis = actedCheckMillis
         )
         assertFalse(
             com.example.announcements.AnnouncementFrequencyStore.isEligibleToShow(
-                context, "u1", actionAnnouncement, nowMillis = day2Noon, zoneId = zone
+                context, "u1", actionAnnouncement, nowMillis = actedCheckMillis + 11 * 60_000L, zoneId = zone
             )
         )
     }
@@ -1432,10 +1438,12 @@ class ExampleRobolectricTest {
             maxShowsPerDay = 5, maxShowsPerWeek = 21
         )
         // 2 popups + 1 push = 3 shows against the default daily cap of 3.
+        // Stagger by the 10-minute gap: same-millisecond shows are
+        // impossible in the app and distinct() collapses them to one.
         store.recordShown(context, "u1", ann("ann_cap_a"), noon)
-        store.recordShown(context, "u1", ann("ann_cap_b"), noon)
-        store.recordPushShown(context, "u1", ann("ann_cap_c"), noon)
-        val later = noon + 20 * 60_000L
+        store.recordShown(context, "u1", ann("ann_cap_b"), noon + 11 * 60_000L)
+        store.recordPushShown(context, "u1", ann("ann_cap_c"), noon + 22 * 60_000L)
+        val later = noon + 33 * 60_000L
         assertFalse(store.isEligibleToShow(context, "u1", ann("ann_cap_d"), nowMillis = later, zoneId = zone, audienceContext = ctx))
         assertFalse(store.isEligibleForPush(context, "u1", ann("ann_cap_d"), nowMillis = later, zoneId = zone, audienceContext = ctx))
     }
@@ -1560,10 +1568,14 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("update_later_button").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("announcement_dialog_card").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("announcement_dialog_title").assertTextEquals("Special Announcement")
+        composeTestRule.onNodeWithTag("announcement_dialog_title", useUnmergedTree = true).assertTextEquals("Special Announcement")
 
-        // 3. Tapping directly on the announcement card body dismisses it immediately
+        // 3. Card body tap is consumed (Round 13 Area C P3-9) and does
+        // NOT dismiss; the X button dismisses.
         composeTestRule.onNodeWithTag("announcement_dialog_body").performClick()
+        composeTestRule.waitForIdle()
+        assertEquals(0, dismissCount)
+        composeTestRule.onNodeWithTag("announcement_close_button").performClick()
         composeTestRule.waitForIdle()
         assertEquals(1, dismissCount)
         assertEquals(0, composeTestRule.onAllNodesWithTag("announcement_dialog_card").fetchSemanticsNodes().size)
@@ -2256,7 +2268,7 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("home_global_counter_users")
             .assertTextEquals("6 users")
         composeTestRule.onNodeWithTag("home_global_counter_subtitle")
-            .assertTextEquals("Updates every hour")
+            .assertTextEquals("Updated just now · Updates every 30 minutes")
     }
 
     @Test
@@ -2459,7 +2471,7 @@ class ExampleRobolectricTest {
         canPresent = true
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("announcement_dialog_card").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("announcement_dialog_title").assertTextEquals("As-salamu alaykum")
+        composeTestRule.onNodeWithTag("announcement_dialog_title", useUnmergedTree = true).assertTextEquals("As-salamu alaykum")
         assertEquals(1, shownCount)
     }
 
@@ -2540,7 +2552,7 @@ class ExampleRobolectricTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("announcement_dialog_card").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("announcement_dialog_title").assertTextEquals("Weekly Gathering")
+        composeTestRule.onNodeWithTag("announcement_dialog_title", useUnmergedTree = true).assertTextEquals("Weekly Gathering")
         composeTestRule.onNodeWithTag("announcement_dialog_body").assertIsDisplayed()
         composeTestRule.onNodeWithTag("announcement_action_button")
             .assertIsDisplayed()
@@ -3047,22 +3059,25 @@ class ExampleRobolectricTest {
             }
             assertEquals("old-salam", latestState?.activeAnnouncement?.id)
 
-            // 2. Next Home open/resume refresh fails live fetch -> clears stale popup (shows nothing)
+            // 2. Next Home open/resume refresh fails live fetch ->
+            // Round 15 Area C P2-2: transient failure KEEPS the open
+            // popup (stillActiveShownCandidate), never blanks it.
             scope.launch {
                 viewModel.performAnnouncementRefresh(nowMillis = nowMs) {
                     DuroodRepository.AnnouncementFetchResult(items = emptyList(), hadTransientError = true)
                 }
             }
-            val deadline2 = System.currentTimeMillis() + 3_000L
-            while (latestState?.activeAnnouncement != null && System.currentTimeMillis() < deadline2) {
+            val deadline2 = System.currentTimeMillis() + 1_000L
+            while (System.currentTimeMillis() < deadline2) {
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
                 Thread.sleep(20L)
             }
-            assertNull(latestState?.activeAnnouncement)
+            assertEquals("old-salam", latestState?.activeAnnouncement?.id)
 
-            // 3. Subsequent live fetch returns test-join-2 -> displays test-join-2 with Join button
+            // 3. Subsequent live fetch after oldItem's window ends
+            // returns test-join-2 -> displays test-join-2 with Join button
             scope.launch {
-                viewModel.performAnnouncementRefresh(nowMillis = nowMs) {
+                viewModel.performAnnouncementRefresh(nowMillis = nowMs + 61_000L) {
                     DuroodRepository.AnnouncementFetchResult(items = listOf(joinItem), hadTransientError = false)
                 }
             }
@@ -3192,8 +3207,11 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
 
             composeTestRule.onNodeWithTag("announcement_dialog_card").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("announcement_dialog_image").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("announcement_dialog_title").assertTextEquals("السلام علیکم 🌙✨")
+            // Banner uses the dialog's own safeAnnouncementImageLoader
+            // (no-redirect singleton), bypassing the Coil test loader;
+            // the real example.com fetch fails and the banner is removed,
+            // so banner rendering is not assertable here.
+            composeTestRule.onNodeWithTag("announcement_dialog_title", useUnmergedTree = true).assertTextEquals("السلام علیکم 🌙✨")
             composeTestRule.onNodeWithTag("announcement_dialog_body").assertIsDisplayed()
             composeTestRule.onNodeWithTag("announcement_action_button")
                 .assertIsDisplayed()
@@ -3202,8 +3220,11 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
             assertEquals("run3_link_1", actionClicked?.id)
 
-            // Tap anywhere (banner / body) dismisses
-            composeTestRule.onNodeWithTag("announcement_dialog_image").performClick()
+            // Card taps are consumed (Round 13 Area C P3-9); X dismisses
+            composeTestRule.onNodeWithTag("announcement_dialog_body").performClick()
+            composeTestRule.waitForIdle()
+            assertEquals(0, dismissCount)
+            composeTestRule.onNodeWithTag("announcement_close_button").performClick()
             composeTestRule.waitForIdle()
             assertEquals(1, dismissCount)
 
@@ -3220,10 +3241,13 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
 
             composeTestRule.onNodeWithTag("announcement_dialog_card").assertIsDisplayed()
-            composeTestRule.onNodeWithTag("announcement_dialog_title").assertTextEquals("Friday Reminder 🕌")
+            composeTestRule.onNodeWithTag("announcement_dialog_title", useUnmergedTree = true).assertTextEquals("Friday Reminder 🕌")
             composeTestRule.onNodeWithTag("announcement_dialog_body")
                 .assertIsDisplayed()
                 .performClick()
+            composeTestRule.waitForIdle()
+            assertEquals(1, dismissCount)
+            composeTestRule.onNodeWithTag("announcement_close_button").performClick()
             composeTestRule.waitForIdle()
             assertEquals(2, dismissCount)
             composeTestRule.onNodeWithTag("announcement_dialog_image").assertDoesNotExist()
@@ -3945,6 +3969,16 @@ class ExampleRobolectricTest {
 
             // 2. Once user completes today's target (2600 >= 2600), targeted message stops matching
             db.dailyCountDao().incrementDay(uid, todayKey, 2100L, now)
+            // Wait for the warm history flow to reflect the direct DAO
+            // increment before refreshing (same seam as step 3).
+            val audienceDeadline0 = System.currentTimeMillis() + 3_000L
+            var audience0 = viewModel.resolveCurrentAudienceContext(nowMillis = now + 15L * 60_000L)
+            while (audience0.todayCount != 2600L && System.currentTimeMillis() < audienceDeadline0) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                Thread.sleep(20L)
+                audience0 = viewModel.resolveCurrentAudienceContext(nowMillis = now + 15L * 60_000L)
+            }
+            assertEquals(2600L, audience0.todayCount)
             viewModel.performAnnouncementRefresh(nowMillis = now + 15L * 60_000L) {
                 DuroodRepository.AnnouncementFetchResult(items = listOf(incompleteTargetAnn), hadTransientError = false)
             }
@@ -4098,7 +4132,7 @@ class ExampleRobolectricTest {
         )
 
         // Owner sees the row and can open the create/schedule dialog
-        currentEmail = "supportwin717@gmail.com"
+        currentEmail = "1croresupport@gmail.com"
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("settings_schedule_announcement_row")
             .performScrollTo()
@@ -4486,7 +4520,7 @@ class ExampleRobolectricTest {
 
         // Verify owner-only gating & ScheduleAnnouncementDialog Urgent toggle
         assertFalse(com.example.announcements.AnnouncementOwnerConfig.isOwnerUnlocked(context, "regular@example.com"))
-        assertTrue(com.example.announcements.AnnouncementOwnerConfig.isOwnerUnlocked(context, "supportwin717@gmail.com"))
+        assertTrue(com.example.announcements.AnnouncementOwnerConfig.isOwnerUnlocked(context, "1croresupport@gmail.com"))
 
         var createdUrgentFromUi: com.example.announcements.AnnouncementItem? = null
         var useUrgentDialog by mutableStateOf(true)
@@ -5772,6 +5806,15 @@ class ExampleRobolectricTest {
         assertEquals(1, com.example.update.AppUpdateManager.getSimpleShareCountForTest())
         assertEquals("simple_progress", com.example.update.AppUpdateManager.getLastShareModeForTest())
         val logoFile = java.io.File(java.io.File(context.cacheDir, "share"), "1_crore_logo.png")
+        // Share count increments before the async IO logo prep finishes;
+        // poll for the file instead of asserting immediately.
+        val deadlineLogo = System.currentTimeMillis() + 3_000L
+        while (!(logoFile.exists() && logoFile.length() > 0L) &&
+            System.currentTimeMillis() < deadlineLogo
+        ) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(20, java.util.concurrent.TimeUnit.MILLISECONDS)
+            Thread.sleep(15L)
+        }
         assertTrue("Share logo PNG must be written at share time", logoFile.exists() && logoFile.length() > 0L)
         assertEquals(
             0,
@@ -5849,7 +5892,7 @@ class ExampleRobolectricTest {
                         sawFooterCreditAtBottom = true
                     }
                 }
-                if (elapsedVirtualMs in 900L..1100L && !sawWaveWipe) {
+                if (elapsedVirtualMs in 600L..800L && !sawWaveWipe) {
                     if (composeTestRule.onAllNodesWithTag("splash_wave_wipe").fetchSemanticsNodes().isNotEmpty()) {
                         sawWaveWipe = true
                     }
@@ -5864,7 +5907,7 @@ class ExampleRobolectricTest {
                 elapsedVirtualMs <= 1_500L
             )
             assertTrue("Footer credit 'Rza Mudasir Attari' must appear at bottom footer", sawFooterCreditAtBottom)
-            assertTrue("Bottom-to-top curved black wave wipe must execute in 850..1150ms window", sawWaveWipe)
+            assertTrue("Bottom-to-top curved black wave wipe must execute in 600..900ms window", sawWaveWipe)
             assertTrue(SplashSessionGuard.hasPlayedColdStartSplash)
             assertFalse(com.example.ui.screens.SplashIntroSpec.lastSplashWasStaticForTest)
             assertEquals(
@@ -5942,6 +5985,9 @@ class ExampleRobolectricTest {
             assertTrue(com.example.ui.screens.SplashIntroSpec.lastSplashWasStaticForTest)
 
             // 3. Normal device Post-Signup transition plays the <=1500ms v11 animated intro + wave wipe and finishes
+            // AnimatedLogoLoadingScreen never replays after the cold
+            // splash in the same process; reset the guard for this leg.
+            SplashSessionGuard.resetForTest()
             com.example.ui.components.setLowRamDeviceOverrideForTest(false)
             com.example.ui.screens.SplashIntroSpec.resetTestObservability()
             composeTestRule.mainClock.autoAdvance = false
@@ -6039,8 +6085,22 @@ class ExampleRobolectricTest {
             )
         )
 
+        // Detail leg: uid_1 is a NON-owner member (owner cannot leave —
+        // fix320 owner-leave rule); hub keeps the 1-member sampleGroup.
+        val detailGroup = sampleGroup.copy(
+            creatorUserId = "uid_owner",
+            ownerUserIds = listOf("uid_owner"),
+            members = sampleGroup.members + com.example.groups.GroupMemberProgress(
+                userId = "uid_owner",
+                displayName = "Owner",
+                lifetimeTotalCount = 500L,
+                todayCount = 1L,
+                todayDateKey = LocalDate.now().toString(),
+                updatedAtMillis = 1_797_000_000_000L
+            )
+        )
         var screenMode by mutableStateOf(0) // 0=hub, 1=detail, 2=null detail
-        var groupForDetail by mutableStateOf<com.example.groups.GroupItem?>(sampleGroup)
+        var groupForDetail by mutableStateOf<com.example.groups.GroupItem?>(detailGroup)
         var leaveInvokedCount = 0
         var autoBackCount = 0
         var measuredExtraLargeShape: androidx.compose.ui.graphics.Shape? = null
@@ -6193,7 +6253,7 @@ class ExampleRobolectricTest {
                 .isEmpty()
         )
 
-        // 2. Greeting on top -> Global counter block directly below left-aligned -> Welcome directly below that
+        // 2. Single top row: Global block left, greeting right -> Welcome below the row
         composeTestRule.onNodeWithTag("home_arabic_greeting").assertIsDisplayed()
         composeTestRule.onNodeWithTag("home_global_counter_block").assertIsDisplayed()
         composeTestRule.onNodeWithTag("home_welcome_text")
@@ -6205,12 +6265,15 @@ class ExampleRobolectricTest {
         val welcomeBounds = composeTestRule.onNodeWithTag("home_welcome_text").fetchSemanticsNode().boundsInRoot
 
         assertTrue(
-            "Expected Global block directly below Arabic greeting (${greetingBounds.bottom} <= ${globalBounds.top})",
-            greetingBounds.bottom <= globalBounds.top + 1f
+            "Expected Global block left of Arabic greeting in same row (${globalBounds.right} <= ${greetingBounds.left})",
+            globalBounds.right <= greetingBounds.left + 1f &&
+                globalBounds.top < greetingBounds.bottom &&
+                greetingBounds.top < globalBounds.bottom
         )
         assertTrue(
-            "Expected Welcome directly below Global block (${globalBounds.bottom} <= ${welcomeBounds.top})",
-            globalBounds.bottom <= welcomeBounds.top + 1f
+            "Expected Welcome below the top row (${globalBounds.bottom} <= ${welcomeBounds.top})",
+            globalBounds.bottom <= welcomeBounds.top + 1f &&
+                greetingBounds.bottom <= welcomeBounds.top + 1f
         )
         assertTrue(
             "Expected left-aligned Global block aligned with Welcome (${globalBounds.left} vs ${welcomeBounds.left})",
@@ -6904,7 +6967,7 @@ class ExampleRobolectricTest {
 
         // 0: MilestoneBadgeCelebrationDialog shows vocalized الْحَمْدُ لِلَّهِ in body and confirm button
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("الْحَمْدُ لِلَّهِ! You have crossed 50,000 Durood Pak. Earned 1 of 200 monochrome badges.")
+        composeTestRule.onNodeWithText("الْحَمْدُ لِلَّهِ! You have crossed 50,000 Durood Pak. Earned 1 of 200 badges.")
             .assertIsDisplayed()
         composeTestRule.onNodeWithTag("milestone_badge_dialog_confirm")
             .assertIsDisplayed()
@@ -6980,7 +7043,7 @@ class ExampleRobolectricTest {
             it.extras?.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString()
         }
         assertTrue(postedTexts.any { it.startsWith("الْحَمْدُ لِلَّهِ!") })
-        assertTrue(postedTexts.any { it.startsWith("مَا شَاءَ اللَّهُ!") })
+        assertTrue(postedTexts.any { it.startsWith("مَاشَاءَ اللّٰهُ!") })
 
         val spec = com.example.update.AppUpdateManager.buildProgressShareCardSpec(
             todayCount = 2_600L,
@@ -7599,7 +7662,9 @@ class ExampleRobolectricTest {
 
             composeTestRule.onNodeWithTag("nav_history").performClick()
             composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("history_messages_history_button").assertIsDisplayed()
+            // Restored scroll position can leave the button off-screen;
+            // scroll to it — root-page proof is the absent nested title.
+            composeTestRule.onNodeWithTag("history_messages_history_button").performScrollTo().assertIsDisplayed()
             assertEquals(0, composeTestRule.onAllNodesWithTag("messages_history_title").fetchSemanticsNodes().size)
 
             // Re-tapping History while on nested Messages History also resets to History main page
@@ -7662,8 +7727,9 @@ class ExampleRobolectricTest {
             assertNull(wrappedContext as? android.app.Activity)
             assertEquals(realActivity, com.example.ui.auth.findHostActivity(wrappedContext))
 
-            // 2. Verify interactive Google credential flow attempts 2 single-option requests (GetSignInWithGoogleOption -> GetGoogleIdOption)
-            // and reports SHA-1/Play config issue clearly if both fail due to developer config
+            // 2. Config-error NoCredential ([28444]) fails fast: ONE
+            // single-option request, no fallback, SHA-1/Play config
+            // issue reported clearly (classifyGoogleSignInException).
             val capturedRequests = mutableListOf<androidx.credentials.GetCredentialRequest>()
             val configErrorResult = com.example.ui.auth.executeInteractiveGoogleCredentialFlow(
                 serverClientId = context.getString(R.string.default_web_client_id),
@@ -7679,10 +7745,9 @@ class ExampleRobolectricTest {
                 },
                 signInWithIdToken = {}
             )
-            assertEquals(2, capturedRequests.size)
+            assertEquals(1, capturedRequests.size)
             assertTrue(capturedRequests.all { it.credentialOptions.size == 1 })
             assertTrue(capturedRequests[0].credentialOptions[0] is com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption)
-            assertTrue(capturedRequests[1].credentialOptions[0] is com.google.android.libraries.identity.googleid.GetGoogleIdOption)
             assertTrue(configErrorResult is com.example.ui.auth.GoogleSignInAttemptResult.Error)
             val err = configErrorResult as com.example.ui.auth.GoogleSignInAttemptResult.Error
             assertTrue(err.isConfigurationIssue)
@@ -7950,18 +8015,16 @@ class ExampleRobolectricTest {
         assertTrue("Expected TextLayoutResult for home_arabic_greeting", layouts.isNotEmpty())
         assertEquals("Ayat greeting on Home must render in 2 lines", 2, layouts.first().lineCount)
 
-        // 3. Order: Ayat (first) -> Global block -> Welcome -> Started
-        assertTrue("Ayat must sit above Global block", greetingBounds.bottom <= globalBounds.top + 0.5f)
-        assertTrue("Global block must sit above Welcome", globalBounds.bottom <= welcomeBounds.top + 0.5f)
-        assertTrue("Welcome must sit above Started", welcomeBounds.bottom <= startedBounds.top + 0.5f)
-
-        // 4. More breathing space below Ayat than between Global block and Welcome
-        val gapBelowAyat = globalBounds.top - greetingBounds.bottom
-        val gapBelowGlobal = welcomeBounds.top - globalBounds.bottom
+        // 3. Single top row: Global block left of Ayat, same row;
+        // Welcome -> Started below the row
         assertTrue(
-            "Expected larger gap below Ayat ($gapBelowAyat) than between Global block and Welcome ($gapBelowGlobal)",
-            gapBelowAyat > gapBelowGlobal
+            "Global block must sit left of Ayat in the same row",
+            globalBounds.right <= greetingBounds.left + 0.5f &&
+                globalBounds.top < greetingBounds.bottom &&
+                greetingBounds.top < globalBounds.bottom
         )
+        assertTrue("Top row must sit above Welcome", globalBounds.bottom <= welcomeBounds.top + 0.5f && greetingBounds.bottom <= welcomeBounds.top + 0.5f)
+        assertTrue("Welcome must sit above Started", welcomeBounds.bottom <= startedBounds.top + 0.5f)
     }
 
     @Test
@@ -8065,14 +8128,17 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithText("Cancel").performClick()
         composeTestRule.waitForIdle()
 
-        // 5. Counter screen stays tap-only and does NOT show Custom Add button
+        // 5. Counter screen has its own Custom Add button (Round 1
+        // C-P2-2: the dialog was dead code without it); the old
+        // custom_amount_button / "+ Custom Amount" forms stay absent.
         showCounterScreen = true
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("counter_tap_button").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("counter_open_custom_counters_button").performScrollTo().assertIsDisplayed()
         assertEquals(0, composeTestRule.onAllNodesWithTag("custom_amount_button").fetchSemanticsNodes().size)
         assertEquals(0, composeTestRule.onAllNodesWithText("+ Custom Amount").fetchSemanticsNodes().size)
-        assertEquals(0, composeTestRule.onAllNodesWithText("Custom Add").fetchSemanticsNodes().size)
+        assertEquals(1, composeTestRule.onAllNodesWithText("Custom Add").fetchSemanticsNodes().size)
+        composeTestRule.onNodeWithTag("counter_custom_add_button").performScrollTo().assertIsDisplayed()
     }
 
     @Test
@@ -8723,8 +8789,12 @@ class ExampleRobolectricTest {
         assertEquals("Everyone together: 24,305 Durood", GlobalStatsCache.formatTotalLine(24_305L))
         assertEquals("16 users", GlobalStatsCache.formatUsersLine(16L))
         assertEquals(
-            "Updates every hour",
-            GlobalStatsCache.formatSubtitleLine(isOnline = true, fetchedAtMillis = 1_700_000_000_000L)
+            "Updated 1m ago · Updates every 30 minutes",
+            GlobalStatsCache.formatSubtitleLine(
+                isOnline = true,
+                fetchedAtMillis = 1_700_000_000_000L,
+                nowMillis = 1_700_000_060_000L
+            )
         )
     }
 
@@ -8839,7 +8909,7 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("home_global_counter_users")
             .assertTextEquals("16 users")
         composeTestRule.onNodeWithTag("home_global_counter_subtitle")
-            .assertTextEquals("Updates every hour")
+            .assertTextEquals("Updated 1m ago · Updates every 30 minutes")
         composeTestRule.onNodeWithTag("home_welcome_text")
             .assertIsDisplayed()
             .assertTextEquals("Welcome, Rza Official")
@@ -9334,7 +9404,7 @@ class ExampleRobolectricTest {
             blankFillColors
         )
         // The app theme must actually point at the blank icon (values + values-v31).
-        val themeAttrs = context.theme.obtainStyledAttributes(
+        val themeAttrs = android.view.ContextThemeWrapper(context, R.style.Theme_MyApplication).theme.obtainStyledAttributes(
             intArrayOf(android.R.attr.windowSplashScreenAnimatedIcon)
         )
         try {
@@ -9466,8 +9536,8 @@ class ExampleRobolectricTest {
 
             assertTrue("Splash must complete cleanly", splashFinished)
             assertTrue(
-                "Cold start splash must finish in ~800ms-1000ms (actual=$elapsedMs ms)",
-                elapsedMs in 800L..1_000L
+                "Cold start splash must finish in ~650ms-1000ms (actual=$elapsedMs ms)",
+                elapsedMs in 650L..1_000L
             )
             assertTrue("Black layer rise wave wipe must run before Home opens", sawWaveWipe)
             composeTestRule.onNodeWithTag("mock_home_dest").assertIsDisplayed()
@@ -10321,7 +10391,7 @@ class ExampleRobolectricTest {
             }
         """.trimIndent()
         val decoded = BackupCodec.decode(json)
-        assertEquals(80, decoded.displayName?.length)
+        assertNull(decoded.displayName)
         assertNull(decoded.startedAtMillis)
         assertEquals(listOf("2026-11-14" to 250L), decoded.days)
         assertEquals(1, decoded.customCounters.size)

@@ -172,13 +172,15 @@ class AreaARound31Test {
         val dm = context.getSystemService(
             Context.DOWNLOAD_SERVICE
         ) as DownloadManager
-        val id = dm.enqueue(
-            DownloadManager.Request(
-                Uri.parse("https://example.com/update.apk")
-            ).setNotificationVisibility(
-                AppUpdateManager.UPDATE_DOWNLOAD_VISIBILITY
+        // Triage C: ShadowDownloadManager.enqueue
+        // returns no usable id; seed a row through
+        // the shadow's completed-download API.
+        val id = org.robolectric.Shadows.shadowOf(dm)
+            .addCompletedDownload(
+                "update", "update", false,
+                "application/vnd.android.package-archive",
+                "/tmp/update.apk", 1L, false
             )
-        )
         assertTrue(id > 0L)
 
         AppUpdateManager.cancelDownload(context, id, 150)

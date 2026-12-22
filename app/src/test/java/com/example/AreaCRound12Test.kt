@@ -78,7 +78,11 @@ class AreaCRound12Test {
     // blank values keep the drive/ur defaults.
     @Test
     fun bookSourceAndLanguageNormalizedAtImport() = runBlocking {
+        // A notes row rides along: the Round 3
+        // empty-category guard rejects a starter with
+        // no notes in the file or on the phone.
         val json = """{"qa":[{"id":"q1","question":"Q","answer":"A"}],
+            "notes":[{"id":"n1","title":"Notes","type":"notes"}],
             "books":[
               {"id":"b1","title":"Book One","type":"book",
                "source":" DawatEIslami ","language":" UR "},

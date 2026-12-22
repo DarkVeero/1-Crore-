@@ -294,10 +294,21 @@ class GroupRound13AreaBTest {
         val g = group()
         GroupRepository.upsertGroupLocally(context, g)
         val futureKey = today.plusDays(3).toString()
-        GroupRepository.restoreGroupDailyLedgerFromBackup(
-            context, "a", mapOf(g.id to mapOf(futureKey to 50L))
-        )
+        // Seed the future ledger day with a future-dated tap.
+        // (restoreGroupDailyLedgerFromBackup now refuses
+        // signed-out at the Round 29 actor fence, and this
+        // Robolectric session has no signed-in Firebase user;
+        // the restore path itself is not under test here.)
+        runBlocking {
+            GroupRepository.adjustMainGroupCount(
+                context, "a", "a", g.id, 50L,
+                todayDateKey = futureKey
+            ).getOrThrow()
+        }
         prefs().edit()
+            // The seeding tap also marked the group dirty; that
+            // is not the pending state under test.
+            .remove("dirty_group_sync_ids")
             .putStringSet(
                 "pending_mirror_sync_ids", setOf("${g.id}|a")
             )

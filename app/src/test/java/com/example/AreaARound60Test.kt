@@ -19,9 +19,13 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Locale
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 // Round 60 Area A regression tests (written, not
 // run here — Gradle is blocked in this cell).
+// Triage C: org.json / SettingsScreen clinit need Android shadows.
+@RunWith(RobolectricTestRunner::class)
 class AreaARound60Test {
 
     // F1: 2100 ceiling on every plausible bound;

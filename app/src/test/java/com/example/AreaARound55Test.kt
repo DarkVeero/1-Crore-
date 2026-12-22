@@ -389,7 +389,7 @@ class AreaARound55Test {
             GlobalStatsCache.parseMilestoneAliases(
                 mapOf(
                     "sentMilestones" to listOf("junk", 0L, -5L),
-                    "milestonesSent" to 42,
+                    "milestonesSent" to listOf("junk"), // 42 is a valid scalar alias and would win first-valid
                     "milestones" to listOf(200_000L)
                 )
             )

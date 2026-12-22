@@ -478,7 +478,13 @@ class GroupRound42AreaBTest {
         // Profile: legit verbatim, blank/mega fall back.
         assertEquals(" Ali ", boundedNonBlankOrNull(" Ali "))
         assertNull(boundedNonBlankOrNull(megaPad))
-        assertNull(boundedNonBlankOrNull(mega))
+        // Round 56 Area A F4: past the padded bound the larger
+        // strip window recovers the real name, capped at the
+        // writer cap, instead of reading absent.
+        assertEquals(
+            "x".repeat(80),
+            boundedNonBlankOrNull(mega)
+        )
         assertNull(boundedNonBlankOrNull("   "))
         // Leave-owner status name.
         assertEquals(

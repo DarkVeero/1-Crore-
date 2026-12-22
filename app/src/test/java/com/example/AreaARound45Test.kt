@@ -353,7 +353,7 @@ class AreaARound45Test {
             .putString("k#corrupt_raw#2", "def")
             .commit()
         assertEquals("abcdef", prefs.readPreservedCorruptRaw("k"))
-        prefs.preserveCorruptRaw("k", "abc")
+        prefs.preserveCorruptRaw("k", "abcdef")
         val marker = prefs.getString("k#corrupt_raw#marker", null)!!
         assertTrue(marker.startsWith("v2:2"))
         assertEquals("abcdef", prefs.readPreservedCorruptRaw("k"))
@@ -365,7 +365,7 @@ class AreaARound45Test {
             .putString("b#corrupt_raw#marker", "1\n999:stale")
             .commit()
         assertEquals("abcdef", prefs.readPreservedCorruptRaw("b"))
-        prefs.preserveCorruptRaw("b", "abc")
+        prefs.preserveCorruptRaw("b", "abcdef")
         assertTrue(
             prefs.getString("b#corrupt_raw#marker", null)!!
                 .startsWith("v2:2")

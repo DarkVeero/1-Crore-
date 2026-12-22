@@ -286,7 +286,9 @@ class AreaARound37Test {
             "\uFF11\uFF12.\uFF15", "abc", " 2 . 5 ", "..5",
             "1,2,3", "\u06F1\u06F0.\u06F5\u06F4",
             "\u0967.\u096B", "9".repeat(100_000),
-            "x".repeat(100_000) + "1,5",
+            // Round 61 refuse-whole: letter paste no
+            // longer yields the old pipeline's 1.5
+            // (asserted separately below).
             " ".repeat(100_000),
             "1" + " ".repeat(100_000) + "5"
         )
@@ -295,6 +297,9 @@ class AreaARound37Test {
                 oldPipeline(sample), normalizeYearsInput(sample)
             )
         }
+        assertEquals(
+            "", normalizeYearsInput("x".repeat(100_000) + "1,5")
+        )
     }
 
     // F2: acceptNameInput outcomes are unchanged for

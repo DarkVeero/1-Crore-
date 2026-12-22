@@ -21,6 +21,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -40,6 +41,7 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.OneCroreTheme
 import com.example.update.AppUpdateInfo
 import com.example.widget.WidgetAndFloatingBridge
+import com.google.firebase.FirebaseApp
 import java.time.LocalDate
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -87,6 +89,11 @@ class AreaARound27Test {
         ).allowMainThreadQueries().build()
         try {
             FloatingCounterManager.resetForTest(context)
+            // Triage C: an earlier class may have left
+            // FirebaseApp initialized with no signed-in
+            // user; hasRealUserId then refuses the pill.
+            // This class never initializes Firebase.
+            FirebaseApp.getApps(context).forEach { it.delete() }
             WidgetAndFloatingBridge.setActiveUserId(
                 context, "u_r27_bubble"
             )
@@ -301,10 +308,15 @@ class AreaARound27Test {
                 "Expand December 2026"
             ).fetchSemanticsNodes().size
         )
+        // Triage C: touch injection failed on this
+        // node in Robolectric; invoke the same
+        // OnClick semantics action TalkBack uses.
         composeTestRule.onNode(
             hasClickAction() and
                 hasAnyDescendant(hasText("December 2026"))
-        ).performClick()
+        ).performSemanticsAction(
+            androidx.compose.ui.semantics.SemanticsActions.OnClick
+        )
         assertEquals(1, headerClicks)
 
         val dayRow =

@@ -576,6 +576,9 @@ class AreaCRound53Test {
             "حوالہ نمبر کتاب",
             "Reference: کتاب",
             "reference: کتاب",
+            // Round 58: plural References:
+            // strips like the singular.
+            "References: کتاب",
             "Ref: کتاب",
             "المرجع: کتاب",
             "Reference: حوالہ: کتاب"
@@ -589,8 +592,7 @@ class AreaCRound53Test {
         // Content guards.
         for (raw in listOf(
             "حوالہ نمبر کی کتاب",
-            "Reference book is here",
-            "References: کتاب"
+            "Reference book is here"
         )) {
             assertEquals(
                 raw, raw,

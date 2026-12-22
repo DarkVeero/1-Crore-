@@ -140,6 +140,8 @@ class AreaARound15Test {
     fun encodeRefusesOversizeBackup() {
         val hugeGroup = JSONObject()
             .put("id", "group-1")
+            // Round 56: group name is required at encode.
+            .put("name", "G")
             .put("blob", "x".repeat(BackupCodec.MAX_BACKUP_BYTES))
         try {
             BackupCodec.encode(

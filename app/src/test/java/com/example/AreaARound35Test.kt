@@ -92,7 +92,7 @@ class AreaARound35Test {
     @Test
     fun updateTextCappedAtParse() {
         val hugeName = "v" + "9".repeat(50_000)
-        val hugeLog = "x".repeat(250_000)
+        val hugeLog = "x".repeat(200_000) // Round 39 input bound: whole JSON must fit MAX_VERSION_JSON_BYTES
         val json = """{"versionCode":200,""" +
             """"versionName":"$hugeName",""" +
             """"apkUrl":"https://example.com/a.apk",""" +

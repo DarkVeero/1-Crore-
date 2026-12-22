@@ -8,6 +8,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.room.Room
@@ -46,6 +47,7 @@ import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.time.LocalDate
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -389,6 +391,9 @@ class AreaARound33Test {
             }
         }
         val vm = viewModel(uid)
+        val uiCollector = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.Dispatchers.Main.immediate
+        ).launch { vm.uiState.collect { } }
         awaitTrue("1000 counters in uiState") {
             vm.uiState.value.customCounters.size == 1000
         }
@@ -399,6 +404,7 @@ class AreaARound33Test {
             vm.uiState.value.statusMessage
                 ?.contains("limit of 1000") == true
         }
+        uiCollector.cancel()
     }
 
     // F5: custom-counter amount at cap shows the cap
@@ -429,13 +435,18 @@ class AreaARound33Test {
             }
         }
         composeTestRule.waitForIdle()
+        // Triage C: button sits below the fold in the
+        // scrolling detail column; scroll it in, and
+        // use text replacement (input injection
+        // failed on the dialog field).
         composeTestRule
             .onNodeWithTag("custom_counter_amount_button")
+            .performScrollTo()
             .performClick()
         composeTestRule.waitForIdle()
         composeTestRule
             .onNodeWithTag("custom_counter_amount_input")
-            .performTextInput("10")
+            .performTextReplacement("10")
         composeTestRule
             .onNodeWithTag(
                 "confirm_custom_counter_amount_button"

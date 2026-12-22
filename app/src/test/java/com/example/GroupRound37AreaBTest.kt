@@ -230,9 +230,11 @@ class GroupRound37AreaBTest {
             ),
             preserved
         )
-        // Cap keeps the newest, never over the bound.
+        // Cap keeps the newest corrupt day, never over the
+        // bound (nothing computed here, so 2025-01-05 is the
+        // newest corrupt entry).
         assertEquals(
-            mapOf<String, Any>("2025-01-02" to "5"),
+            mapOf<String, Any>("2025-01-05" to 2.5),
             GroupRepository.preservedCorruptHistoryDays(
                 existingRawDays = raw,
                 computedDateKeys = emptySet(),

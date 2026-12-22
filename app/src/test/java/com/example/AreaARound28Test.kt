@@ -49,6 +49,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import java.time.LocalDate
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -166,6 +167,8 @@ class AreaARound28Test {
         val up = MotionEvent.obtain(0L, 50L, MotionEvent.ACTION_UP, 50f, 50f, 0)
         bubble.dispatchTouchEvent(down)
         bubble.dispatchTouchEvent(up)
+        // Triage C: View posts the click runnable.
+        ShadowLooper.idleMainLooper()
         down.recycle()
         up.recycle()
         assertEquals(2, taps)
@@ -721,6 +724,9 @@ class AreaARound28Test {
         val vm = viewModel(userId)
         val store = androidx.lifecycle.ViewModelStore()
         store.put("r28_cap_vm", vm)
+        val uiCollector = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.Dispatchers.Main.immediate
+        ).launch { vm.uiState.collect { } }
         try {
             var vibrations = 0
             vm.onAddCustomAmount(5L) { vibrations++ }
@@ -753,6 +759,7 @@ class AreaARound28Test {
             assertEquals(before.updatedAtMillis, after.updatedAtMillis)
             assertEquals(before.pendingSync, after.pendingSync)
         } finally {
+            uiCollector.cancel()
             store.clear()
         }
     }

@@ -9,9 +9,13 @@ import com.example.update.DriveVersionJsonUpdateSource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 // Round 52 Area A regression tests (written, not
 // run here — Gradle blocked in this cell).
+// Triage C: org.json / SettingsScreen clinit need Android shadows.
+@RunWith(RobolectricTestRunner::class)
 class AreaARound52Test {
 
     // F1 P4: versionName/changelog were length-

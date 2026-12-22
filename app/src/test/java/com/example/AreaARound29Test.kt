@@ -58,6 +58,7 @@ import com.google.firebase.firestore.FirebaseFirestore
 import java.time.LocalDate
 import kotlin.math.roundToInt
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -217,15 +218,19 @@ class AreaARound29Test {
         settingsContent(settingsUiState(isDeletingAccount = true))
         composeTestRule.onNodeWithTag("settings_sync_now_button")
             .assertIsNotEnabled()
+        // Triage C: merged tree matched an enabled
+        // ancestor; judge the row itself unmerged.
         composeTestRule.onNode(
             hasClickAction() and
-                hasAnyDescendant(hasText("Display Name"))
+                hasAnyDescendant(hasText("Display Name")),
+            useUnmergedTree = true
         ).assertIsNotEnabled()
         composeTestRule.onNodeWithTag("settings_change_plan")
             .assertIsNotEnabled()
         composeTestRule.onNode(
             hasClickAction() and
-                hasAnyDescendant(hasText("Reminder 1"))
+                hasAnyDescendant(hasText("Reminder 1")),
+            useUnmergedTree = true
         ).assertIsNotEnabled()
     }
 
@@ -258,7 +263,8 @@ class AreaARound29Test {
         composeTestRule.waitForIdle()
         composeTestRule.onNode(
             hasClickAction() and
-                hasAnyDescendant(hasText("Display Name"))
+                hasAnyDescendant(hasText("Display Name")),
+            useUnmergedTree = true
         ).performScrollTo().performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("Update Name").assertExists()
@@ -316,6 +322,9 @@ class AreaARound29Test {
         val vm = viewModel("r29_sync_user")
         val store = androidx.lifecycle.ViewModelStore()
         store.put("r29_sync_vm", vm)
+        val uiCollector = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.Dispatchers.Main.immediate
+        ).launch { vm.uiState.collect { } }
         try {
             setSignOutInFlightForTest(true)
             vm.triggerSync(silent = false)
@@ -331,6 +340,7 @@ class AreaARound29Test {
             ShadowLooper.idleMainLooper()
             assertEquals(null, vm.uiState.value.statusMessage)
         } finally {
+            uiCollector.cancel()
             setSignOutInFlightForTest(false)
             store.clear()
         }
@@ -779,6 +789,9 @@ class AreaARound29Test {
         val vm = viewModel(userId)
         val store = androidx.lifecycle.ViewModelStore()
         store.put("r29_rollover_vm", vm)
+        val uiCollector = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.Dispatchers.Main.immediate
+        ).launch { vm.uiState.collect { } }
         try {
             // Park the VM on yesterday so its persisted
             // "today" is the capped day, like the phone
@@ -807,6 +820,7 @@ class AreaARound29Test {
                     .getDay(userId, yesterday.toString())?.count
             )
         } finally {
+            uiCollector.cancel()
             store.clear()
         }
     }

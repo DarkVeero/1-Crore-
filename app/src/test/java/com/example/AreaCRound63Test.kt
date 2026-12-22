@@ -121,7 +121,8 @@ class AreaCRound63Test {
                 result["lastShownAtMillis"]
             )
             assertEquals(
-                raw, 0L, result["timestamps"]
+                raw, 0L,
+                result["timestamps"] ?: 0L
             )
         }
         // Scalar-only scan (no array field

@@ -20,7 +20,9 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import com.example.data.local.UserProfileEntity
 import com.example.groups.GroupItem
@@ -209,8 +211,10 @@ class AreaARound25Test {
             }
         }
 
-        composeTestRule.onNodeWithTag("group_card_g12")
-            .performScrollTo()
+        // Triage C: g12 is not composed yet in the
+        // LazyColumn; scroll the list to it.
+        composeTestRule.onNodeWithTag("groups_list")
+            .performScrollToNode(hasTestTag("group_card_g12"))
             .assertIsDisplayed()
         composeTestRule.onNodeWithTag("groups_status_banner")
             .assertIsDisplayed()

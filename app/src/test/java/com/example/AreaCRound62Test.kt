@@ -89,7 +89,7 @@ class AreaCRound62Test {
                     maxScanChars = maxScanChars,
                     arrayStampFields =
                         setOf("timestamps")
-                )["timestamps"]
+                )["timestamps"] ?: 0L
         for (raw in listOf(
             "{\"timestamps\":[$now]} garbage",
             "{\"timestamps\":[$now]}{\"x\":1}",

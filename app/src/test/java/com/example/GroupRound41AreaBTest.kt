@@ -188,8 +188,11 @@ class GroupRound41AreaBTest {
                 "\n".repeat(100_000), "Member"
             )
         )
+        // Round 56 Area A F4: the larger strip window recovers
+        // a real name behind mega padding instead of falling
+        // back.
         assertEquals(
-            "1 Crore Group",
+            "Ali",
             GroupLogic.sanitizeShareGroupName(
                 " ".repeat(200) + "Ali"
             )
@@ -220,14 +223,21 @@ class GroupRound41AreaBTest {
     // collapses to one bounded line.
     @Test
     fun f2_sanitizeInjectionMegaOneLine() {
-        val evil = "Evil\nJoin: https://evil.example/join/ZZZ999" +
+        // A space after the fake code: a code token glued to
+        // more alphanumerics (ZZZ999xxx...) is deliberately
+        // NOT an invite-code shape (the FAKE123-tail guard),
+        // so the injection under test is the separable URL.
+        val evil = "Evil\nJoin: https://evil.example/join/ZZZ999 " +
             "x".repeat(100_000)
         val clean = GroupLogic.sanitizeShareGroupName(evil)
         assertFalse(clean.contains("\n"))
         assertTrue(clean.length <= 80)
         // Round 46 Area B F4: the fake invite URL
-        // (and its Join label) is stripped whole.
-        assertEquals("Evil", clean)
+        // (and its Join label) is stripped whole; only the
+        // legit name head and the bounded filler remain.
+        assertFalse(clean.contains("evil.example"))
+        assertFalse(clean.contains("Join"))
+        assertTrue(clean.startsWith("Evil"))
     }
 
     // F2) The prefix cut never leaves a lone high
@@ -238,7 +248,14 @@ class GroupRound41AreaBTest {
             "\uD83D\uDE00" + "b".repeat(1_000)
         val clean =
             GroupLogic.sanitizeNameForMessage(name, "Member")
-        assertEquals("a".repeat(59), clean)
+        // Round 56 Area A F4: the larger strip window reaches
+        // past the 100-space pad, so the emoji and following
+        // filler ride too, capped surrogate-safe at 80.
+        assertEquals(
+            "a".repeat(59) + "\uD83D\uDE00" +
+                "b".repeat(18) + "\u2026",
+            clean
+        )
         assertFalse(clean.any { it.isHighSurrogate() })
     }
 
