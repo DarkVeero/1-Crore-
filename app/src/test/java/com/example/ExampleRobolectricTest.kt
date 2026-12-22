@@ -6957,18 +6957,24 @@ class ExampleRobolectricTest {
                 assertTrue(composeTestRule.onAllNodesWithTag("floating_counter_button").fetchSemanticsNodes().isEmpty())
 
                 // Main counter tap still MUST NOT affect this group.
-                // Cluster A round 2 (flaky, CI 51101885982:
-                // expected 2501 was 2500; passed both prior
-                // runs, and no merged cluster touches the tap
-                // path): a tap can be refused synchronously
-                // by the delete/sign-out fence leaked from a
-                // prior test in the same process, and a
-                // refused tap never retries itself. Re-tap
-                // only while the total is still unchanged
-                // after a full second of main-looper drain —
-                // an accepted tap shows its optimistic +1
-                // on the main thread well inside that second,
-                // so a re-tap can never double-count.
+                // Cluster A round 4 (flaky, CI 51101885982 +
+                // 51114272707: expected 2501 was 2500): the
+                // round-2 fence theory was wrong — pass/fail
+                // durations (12.609s/12.865s) prove this loop
+                // exited on the optimistic 2,501 in both, and
+                // the assert below then raced the tap job's
+                // optimistic-delta rollback, which landed
+                // before Room's emission of the persisted
+                // 2,501 and dropped the shown total back to
+                // 2,500 for a frame. The VM now holds an
+                // optimistic floor until the persisted total
+                // catches up, so the shown value cannot drop
+                // after an accepted tap. The bounded re-tap
+                // stays only as a guard against a tap refused
+                // synchronously by the delete/sign-out fence:
+                // re-tap only while the total is still
+                // unchanged after a full second of main-looper
+                // drain, so a re-tap can never double-count.
                 val personalTickDeadline = System.currentTimeMillis() + 10_000L
                 var lastTapAtMillis = 0L
                 while ((latestState?.totalCount ?: 0L) != 2_501L && System.currentTimeMillis() < personalTickDeadline) {
