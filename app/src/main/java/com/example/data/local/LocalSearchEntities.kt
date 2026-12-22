@@ -2110,7 +2110,7 @@ private fun bareOrdinalVolumeField(clean: String): Int? {
 // in a title/query, a digit must follow the
 // separator ("jild 3 and counting", "jild 3
 // till further notice" stay single).
-internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
+internal const val BOOK_VOLUME_PUNCT_RANGE_SEPARATOR_PATTERN =
     "-|–|—|~|\\uFF5E|\\u301C|\\u2053|\\u223C|" +
         "\\u2212|\\u2010|\\u2011|\\u2012|\\u2015|" +
         // Round 53 Area C (F1): the "se le
@@ -2133,8 +2133,20 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         "\\u2A2A|" +
         // Round 62 Area C (F5): \u2A29
         // range between digits.
-        "\\u2A29|" +
-        "سے\\s+لے\\s*کر|سے\\s+لي\\s*كر|" +
+        "\\u2A29"
+
+// Round 52-56 Area C (F1) root fix: the WORD
+// range separators as their own pattern, so
+// the bare title/query phrase ("Bahar 3 tak 5",
+// "Bahar 3 se le kar 5 tak" — no volume word)
+// extracts through the same table the field
+// form reads. Punctuation ranges stay
+// volume-word-gated (a bare "2020-2024" year
+// span is never a volume range); a word range
+// between two bounded volumes names the range
+// by itself, exactly as the field form does.
+internal const val BOOK_VOLUME_WORD_RANGE_SEPARATOR_PATTERN =
+    "سے\\s+لے\\s*کر|سے\\s+لي\\s*كر|" +
         // Round 54 Area C (F1): سے لیکر /
         // سے لے کے beside سے لے کر.
         "سے\\s+لیکر|سے\\s+لے\\s+کے|" +
@@ -2143,6 +2155,16 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         // Round 56 Area C (F1): سے لےکے /
         // bare لےکے glued forms.
         "سے\\s+لےکے|لےکے|" +
+        // Round 51 Area C (F1) root fix:
+        // Devanagari से/तक (and ले कर kin)
+        // range like سے/تک — the digit
+        // scripts folded (جلد ३) but the
+        // separator words did not, so
+        // "جلد ३ से ५ तक" read no range
+        // while its Urdu-script twin did.
+        "से\\s+ले\\s*कर|से\\s+लेकर|" +
+        "से\\s+ले\\s+के|ले\\s*कर|लेकर|" +
+        "ले\\s+के|से|तक|" +
         "لے\\s*کر|لے\\s+کے|لیکر|تا|سے|تک|" +
         // Round 52 Area C (F1): Arabic إلى/حتى
         // (raw + folded الى/حتی spellings) and
@@ -2241,6 +2263,13 @@ internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
         "laikr|" +
         "to|ta|se|till|until|through|thru|" +
         "tak|up\\s+to|upto)"
+
+// The full range pattern: punctuation family
+// (above) plus the word family — one table
+// every combined judge reads, as before.
+internal const val BOOK_VOLUME_RANGE_SEPARATOR_PATTERN =
+    BOOK_VOLUME_PUNCT_RANGE_SEPARATOR_PATTERN + "|" +
+        BOOK_VOLUME_WORD_RANGE_SEPARATOR_PATTERN
 internal const val BOOK_VOLUME_LIST_SEPARATOR_PATTERN =
     "/|&|\\+|\\uFF06|\\uFF0B|;|\\u061B|\\uFF1B|" +
         // Round 60 Area C (F13): † * ×
@@ -2383,12 +2412,12 @@ private fun combinedVolumeBody(clean: String): String {
     // 5 tak"); the letter lookahead guards
     // takleef.
     body = body.replace(
-        Regex("(?i)(?<=[\\d)])\\s*(?:تک|tak(?![a-z]))$"),
+        Regex("(?i)(?<=[\\d)])\\s*(?:تک|तक|tak(?![a-z]))$"),
         ""
     ).trim().removeSurrounding("(", ")").trim()
         .replace(
             Regex(
-                "(?i)(?<=[\\d)])\\s*(?:تک|tak(?![a-z]))$"
+                "(?i)(?<=[\\d)])\\s*(?:تک|तक|tak(?![a-z]))$"
             ),
             ""
         )
@@ -2600,7 +2629,7 @@ internal fun combinedLikePhraseBody(text: String?): String? {
     // Round 52 Area C (F1): Roman tak rides
     // the same tail ("jild 3 se 5 tak").
     val takTail =
-        "(?:\\s*(?:تک|(?i:tak))(?![a-z\\u0600-\\u06FF]))?"
+        "(?:\\s*(?:تک|तक|(?i:tak))(?![a-z\\u0600-\\u06FF\\u0900-\\u097F]))?"
     Regex(
         // Round 39 Area C (F6): جلد نمبر 3/4 extracts
         // like جلد 3/4 (paren stays in the capture).
@@ -2618,12 +2647,47 @@ internal fun combinedLikePhraseBody(text: String?): String? {
     // separator may be a colon or nothing at all
     // (bounded glued: "3/4jild", "(3/4)جلد"), like
     // the word-first colon/glued forms.
-    return Regex(
+    Regex(
         "(?i)(\\(?\\s*(?:$body)\\s*\\)?$takTail)" +
             "[\\s\\-_:]*" +
             "(?:$BOOK_VOLUME_REVERSED_WORD_PATTERN)" +
             "(?![a-z\\u0600-\\u06FF])"
     ).find(normalized)?.groupValues?.getOrNull(1)?.trim()
+        ?.let { return it }
+    // Round 52-56 Area C (F1) root fix: a BARE
+    // word range in a title/query — "Bahar 3 tak
+    // 5", "Bahar 3 se le kar 5 tak", "Bahar 3 lay
+    // ke 5" — names its volumes with no volume
+    // word, exactly as the field form ("3 tak 5")
+    // already parsed; the extractor demanded a
+    // volume word, so the title read no combined
+    // volume and the query read its last number
+    // alone. Word separators only: a bare
+    // punctuation span ("2020-2024", "Bahar 3-5")
+    // still names nothing here, and both
+    // endpoints must be bounded volumes, so a
+    // year word-span ("2020 to 2024") is no
+    // volume range either. A digit must follow
+    // the separator (takleef / today guard, as
+    // in the field form).
+    val bareWordRange = Regex(
+        "(?<![\\p{L}\\p{N}.])" +
+            "(\\d+)\\s*(?:" +
+            BOOK_VOLUME_WORD_RANGE_SEPARATOR_PATTERN +
+            ")\\s*(\\d+)(?!\\d)(?!\\.\\d)" +
+            takTail
+    )
+    for (match in bareWordRange.findAll(normalized)) {
+        val lo = match.groupValues[1].toIntOrNull()
+        val hi = match.groupValues[2].toIntOrNull()
+        if (lo != null && hi != null &&
+            lo in 1..MAX_BOOK_VOLUME &&
+            hi in 1..MAX_BOOK_VOLUME
+        ) {
+            return match.value.trim()
+        }
+    }
+    return null
 }
 
 // Round 35 Area C (F4): the combined phrase inside a
