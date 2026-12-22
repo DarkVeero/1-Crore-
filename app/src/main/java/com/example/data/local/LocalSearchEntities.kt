@@ -650,6 +650,21 @@ internal fun stripArabicDiacritics(text: String): String =
                     // label judge reads the same
                     // table, so they cannot drift.
                     isSharedFoldMark(ch) -> Unit
+                // Cluster C (R49): whitespace Cc
+                // (tab/LF/VT/FF/CR, FS/GS/RS/US —
+                // the codes isSharedFoldMark
+                // deliberately exempts) is a
+                // SEPARATOR, folded to a plain
+                // space like every other
+                // separator the fold emits. Left
+                // as a raw tab it survived the
+                // fold whole ("general\tgirls"
+                // never read "general girls"),
+                // so a folded-text compare
+                // against a space-joined form
+                // missed.
+                ch.code in 9..13 ||
+                    ch.code in 28..31 -> append(' ')
                 // Round 29 Area C (P3): presentation forms.
                 ch == '\uFDF2' -> append("\u0627\u0644\u0644\u06C1") // ﷲ -> اللہ
                 ch == '\uFDFA' -> append("\u0635\u0644\u0648\u06C1") // ﷺ -> صلوہ

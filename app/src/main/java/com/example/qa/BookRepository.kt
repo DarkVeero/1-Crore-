@@ -2347,6 +2347,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // chhatha / aathwan are
             // darja words, never tokens.
             "chhatha", "aathwan",
+            // Cluster C (R64): satvin /
+            // paanchveen joined the darja
+            // trigger phrases (satvin darja,
+            // paanchveen saal/darja) but
+            // never this token table, so
+            // parseSmartFilters kept them
+            // as book tokens and the name
+            // gate demanded them in every
+            // title. Trigger/token parity.
+            "satvin", "paanchveen",
             "ایک", "دو", "تین", "چار",
             "پانچ", "چھ", "سات", "آٹھ",
             // Round 40 Area C (NEW1): shipped Roman
@@ -5272,15 +5282,40 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // 2). Fewer name words = more exact. Type words (notes/paper/
     // sharh), darja words, audience words, volume words and digits
     // never count as name words.
-    // Content-word count of a name/title for the
-    // exact-book tie-breaks below. Only izafat
-    // single letters (e/و) drop; other single
-    // letters are real title words.
-    private fun contentWordCount(name: String): Int =
-            stripArabicDiacritics(name.lowercase(Locale.ROOT))
-                .split(Regex("[^\\p{L}\\p{N}]+"))
-                .filter { it.isNotEmpty() &&
-                    it !in TYPE_WORDS &&
+    // Cluster C (R41): (content words, type
+    // words) of the effective name. Type words
+    // never count as content (Fix 306 above),
+    // but they are not free either: "Bahar
+    // Shariat Guidebook" tied the exact
+    // "Bahar-e-Shariat" / "Bahar Shariat
+    // Mukammal Set" at 2 content words and
+    // stable sort kept the guidebook first.
+    // Izafat (e/و) and set want-words
+    // (mukammal/set/poori/all) carry no
+    // penalty at all; a type word in the
+    // name is the secondary tie-break, so
+    // the plain exact name wins. A
+    // requested type still wins first in
+    // scoreEntries, before either count.
+    private fun nameWordCounts(
+        entry: BookEntry
+    ): Pair<Int, Int> {
+        // Round 42 Area C (F9): generic bookName
+        // ("Books"/"Book"/"Kitab"/کتاب, 28 shipped
+        // rows) is absent — fall back to the title;
+        // a name with no content words never wins
+        // the tie-break with zero. Only izafat
+        // single letters (e/و) drop; other single
+        // letters are real title words.
+        fun countsOf(name: String): Pair<Int, Int> {
+            val words =
+                stripArabicDiacritics(
+                    name.lowercase(Locale.ROOT)
+                ).split(Regex("[^\\p{L}\\p{N}]+"))
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+            val content = words.count {
+                it !in TYPE_WORDS &&
                     it !in AUDIENCE_WORDS &&
                     it !in DARJA_TOKEN_WORDS &&
                     it !in STOPWORDS &&
@@ -5295,16 +5330,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                         "العاشر"
                     ) &&
                     it.none { ch -> ch.isDigit() }
-                }
-            .distinct()
-            .size
-
-    private fun nameWordCount(entry: BookEntry): Int {
-        // Round 42 Area C (F9): generic bookName
-        // ("Books"/"Book"/"Kitab"/کتاب, 28 shipped
-        // rows) is absent — fall back to the title;
-        // a name with no content words never wins
-        // the tie-break with zero.
+            }
+            val typeWords = words.count {
+                it in TYPE_WORDS
+            }
+            return content to typeWords
+        }
         val generic = setOf(
             "books", "book", "kitab", "kitaab", "کتاب"
         )
@@ -5312,27 +5343,23 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val fromBookName = if (
             stripArabicDiacritics(bookName.lowercase(Locale.ROOT))
                 in generic
-        ) 0 else contentWordCount(bookName)
-        val count = if (fromBookName > 0) {
+        ) 0 to 0 else countsOf(bookName)
+        val counts = if (fromBookName.first > 0) {
             fromBookName
-        } else contentWordCount(entry.title)
-        return if (count > 0) count else 999
+        } else countsOf(entry.title)
+        return (if (counts.first > 0) {
+            counts.first
+        } else 999) to counts.second
     }
 
-    // Cluster A fix (fix322 volumes buried): the
-    // bookName tie-break alone tied 2=2 between the
-    // Bahar-e-Shariat volumes (bookName بہار شریعت)
-    // and chapter excerpts whose short chapter
-    // bookName (تجہیز و تکفین) also counts 2, so
-    // fetch order filled take(10) with excerpts.
-    // The TITLE breaks that tie the same way: a
-    // volume title is the book name + volume word
-    // (2 content words), an excerpt title carries
-    // its chapter wording (more). Fewer title
-    // content words = more exact, after nameWordCount.
+    // Cluster A fix (fix322 volumes buried): title
+    // content-word count breaks the name tie
+    // (volume title 2-3 vs excerpt chapter >=4).
     private fun titleWordCount(entry: BookEntry): Int {
-        val count = contentWordCount(entry.title)
-        return if (count > 0) count else 999
+        val count = nameWordCounts(
+            entry.copy(bookName = entry.title)
+        ).first
+        return if (count > 0 && count != 999) count else 999
     }
 
     internal fun scoreEntries(
@@ -5343,7 +5370,28 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         return entries.mapNotNull { entry ->
             // Fix 252: a valid link depends on the source — a Dawat-e-Islami
             // book needs its downloadUrl, a Drive book needs its driveUrl.
-            val hasLink = if (entry.source == "dawateislami") entry.downloadUrl.isNotEmpty() else entry.driveUrl.isNotEmpty()
+            // Cluster C (R42): a Drive book's
+            // downloadUrl counts too — the UI
+            // opens downloadUrl, and
+            // toBookEntry() synthesises it
+            // from the stored driveUrl's file
+            // id (or the doc id) even when
+            // driveUrl itself is blank. The
+            // scorer demanded driveUrl alone,
+            // so a blank-driveUrl row the
+            // audience-darja stage had
+            // correctly fetched (boys rows
+            // behind 40 girls rows) scored
+            // zero and the search answered
+            // empty. DI still needs its own
+            // downloadUrl: a stray driveUrl
+            // there opens nothing.
+            val hasLink = if (entry.source == "dawateislami") {
+                entry.downloadUrl.isNotEmpty()
+            } else {
+                entry.driveUrl.isNotEmpty() ||
+                    entry.downloadUrl.isNotEmpty()
+            }
             if (!entry.active || entry.title.isEmpty() || !hasLink) {
                 return@mapNotNull null
             }
@@ -5397,14 +5445,23 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // plain type order breaks ties. (Before: type rank decided
             // first, so a 1-keyword match could outrank the right book.)
             // Fix 306: the exact book wins the TIE on keyword count —
-            // see nameWordCount above. (Matched count still decides
+            // see nameWordCounts above. (Matched count still decides
             // first: a 1-word name matching half the query must never
             // outrank the full book matching all of it.)
             compareBy<Pair<BookEntry, Int>> { (entry, _) ->
                 if (requested != null && entry.type == requested) 0 else 1
             }
                 .thenByDescending { (_, matched) -> matched }
-                .thenBy { (entry, _) -> nameWordCount(entry) }
+                .thenBy { (entry, _) ->
+                    nameWordCounts(entry).first
+                }
+                // Cluster C (R41): type words
+                // in the name break the
+                // content-word tie (guidebook
+                // extra vs plain exact name).
+                .thenBy { (entry, _) ->
+                    nameWordCounts(entry).second
+                }
                 .thenBy { (entry, _) -> titleWordCount(entry) }
                 .thenBy { (entry, _) -> typeRank(entry.type, requested) }
         )

@@ -8670,7 +8670,18 @@ object AnnouncementFrequencyStore {
                 Instant.ofEpochMilli(nowMillis).atZone(zoneId).toLocalDate().toString()
             )
         }
-        prefs.edit().putString(audienceContextKey(userId), obj.toString()).apply()
+        // Cluster C (R54): the write also
+        // drops the legacy slot — left
+        // behind, a stale legacy cache
+        // beside the fresh v2 one made
+        // freshness ambiguous on read.
+        prefs.edit()
+            .putString(audienceContextKey(userId), obj.toString())
+            .remove(
+                legacyUserKey(
+                    "ann_audience_ctx_", userId
+                )
+            ).apply()
         }
     }
 
@@ -8686,22 +8697,76 @@ object AnnouncementFrequencyStore {
         // overwrites the slot, like every other slot
         // in this store (a stale-but-valid cache is
         // not corrupt and overwrites as before).
-        var raw = readFrequencyRaw(
+        // Cluster C (R54): BOTH slots are
+        // judged, fresher cachedAtMillis
+        // wins. The v2 slot alone decided
+        // before: the first read migrated
+        // the legacy cache to v2 and
+        // removed the legacy slot, so a
+        // later legacy write (an older
+        // build's cache, todayCount 2.0)
+        // was shadowed whole by the stale
+        // migrated copy (2.9, read as the
+        // fractional default 0). A tie
+        // goes to the legacy slot: it can
+        // only reappear after migration /
+        // a v2 cache write removed it, so
+        // its presence is the later write.
+        // The loser slot is dropped, the
+        // winner lands on v2 — the same
+        // both-slots rule readFrequencyObject
+        // applies to the record slots.
+        val currentRaw = readFrequencyRaw(
             prefs, audienceContextKey(userId)
         )
-        if (raw == null) {
-            raw = readFrequencyRaw(
-                prefs,
-                legacyUserKey("ann_audience_ctx_", userId)
-            )
-            if (raw != null) {
+        val legacyKey =
+            legacyUserKey("ann_audience_ctx_", userId)
+        val legacyRaw = readFrequencyRaw(
+            prefs, legacyKey
+        )
+        fun cachedStamp(raw: String?): Long =
+            if (raw == null) {
+                Long.MIN_VALUE
+            } else {
+                try {
+                    OrderedIdListStore.stampValueOrZero(
+                        JSONObject(raw)
+                            .opt("cachedAtMillis")
+                    )
+                } catch (_: Exception) {
+                    Long.MIN_VALUE
+                }
+            }
+        val raw = when {
+            legacyRaw == null -> currentRaw
+            currentRaw == null ||
+                cachedStamp(legacyRaw) >=
+                cachedStamp(currentRaw) -> {
                 prefs.edit()
-                    .putString(audienceContextKey(userId), raw)
-                    .remove(
-                        legacyUserKey(
-                            "ann_audience_ctx_", userId
-                        )
-                    ).apply()
+                    .putString(
+                        audienceContextKey(userId),
+                        legacyRaw
+                    )
+                    .remove(legacyKey).apply()
+                legacyRaw
+            }
+            else -> {
+                // Stale legacy beside a
+                // fresher v2 cache: drop it
+                // so it is not re-judged (or
+                // resurrected) on every read.
+                // A corrupt legacy raw is
+                // preserved aside first, like
+                // readFrequencyObject does.
+                if (cachedStamp(legacyRaw) ==
+                    Long.MIN_VALUE
+                ) {
+                    prefs.preserveCorruptRaw(
+                        legacyKey, legacyRaw
+                    )
+                }
+                prefs.edit().remove(legacyKey).apply()
+                currentRaw
             }
         }
         if (raw == null) return null
