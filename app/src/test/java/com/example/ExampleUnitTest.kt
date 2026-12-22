@@ -533,8 +533,16 @@ class ExampleUnitTest {
             "315 users",
             com.example.data.GlobalStatsCache.formatUsersLine(315L)
         )
+        // Cluster A round 2 reclassification (stale, not
+        // a regression): "Updates every hour" predates
+        // the owner-ordered 30-minute cache (30 Nov,
+        // a9d004b) and the Fix 160/215 server-age prefix.
+        // The deliberate current line is asserted exact
+        // in fixRun14Task1_homeHeader_unitFormatting and
+        // two Home render tests; at exactly 2h the line
+        // is the stale warning instead.
         assertEquals(
-            "Updates every hour",
+            "Updated 1m ago · Updates every 30 minutes",
             com.example.data.GlobalStatsCache.formatSubtitleLine(
                 isOnline = true,
                 fetchedAtMillis = now,
@@ -546,8 +554,8 @@ class ExampleUnitTest {
             fetchedAtMillis = now,
             nowMillis = now + 2 * 3_600_000L
         )
-        assertTrue(offlineSubtitle.contains("Updates every hour"))
         assertTrue(offlineSubtitle.contains("Updated 2h ago"))
+        assertTrue(offlineSubtitle.contains("may be out of date"))
     }
 
     @Test

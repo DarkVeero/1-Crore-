@@ -24,7 +24,11 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,6 +47,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -53,6 +58,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -60,6 +66,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -334,6 +346,78 @@ fun BlackPillButton(
         animationSpec = tween(durationMillis = if (reduceMotion) 0 else 150, easing = FastOutSlowInEasing),
         label = "pill_scale"
     )
+
+    if (visualDisabled) {
+        // Round 25 Area A F5, cluster A round 2: the
+        // attempt-state pill must carry NO click
+        // semantics of its own. A Material Button is a
+        // merging-semantics boundary: the wrapper's
+        // clearAndSetSemantics absorbs it in the merged
+        // tree, but the unmerged tree still held TWO
+        // clickable nodes for one control (wrapper +
+        // Button), so keyboard/TalkBack could land
+        // twice. This branch is a plain tap surface —
+        // pointer + key handling, ripple, focus — with
+        // no OnClick/Role semantics at all; the
+        // SubmitAttemptWrapper node is the single
+        // clickable in both trees. Touch and Enter/
+        // Space still route to onClick (the attempt).
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = modifier
+                .defaultMinSize(minHeight = 48.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(palette.hairline)
+                .indication(interactionSource, ripple())
+                .focusable(
+                    enabled = enabled,
+                    interactionSource = interactionSource
+                )
+                .onKeyEvent { event ->
+                    if (enabled &&
+                        event.type == KeyEventType.KeyDown &&
+                        (event.key == Key.Enter ||
+                            event.key == Key.NumPadEnter ||
+                            event.key == Key.Spacebar)
+                    ) {
+                        onClick()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                .pointerInput(enabled) {
+                    if (!enabled) return@pointerInput
+                    detectTapGestures(
+                        onPress = { offset ->
+                            val press =
+                                PressInteraction.Press(offset)
+                            interactionSource.emit(press)
+                            val released = tryAwaitRelease()
+                            interactionSource.emit(
+                                if (released) {
+                                    PressInteraction.Release(press)
+                                } else {
+                                    PressInteraction.Cancel(press)
+                                }
+                            )
+                        },
+                        onTap = { onClick() }
+                    )
+                }
+                .padding(contentPadding)
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = palette.onCardSubtext,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        return
+    }
 
     Button(
         onClick = onClick,

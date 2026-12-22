@@ -6956,10 +6956,29 @@ class ExampleRobolectricTest {
                 composeTestRule.onNodeWithTag("group_main_custom_button").performScrollTo().assertIsDisplayed()
                 assertTrue(composeTestRule.onAllNodesWithTag("floating_counter_button").fetchSemanticsNodes().isEmpty())
 
-                // Main counter tap still MUST NOT affect this group
-                vm.onTapPlusOne()
-                val personalTickDeadline = System.currentTimeMillis() + 2_000L
+                // Main counter tap still MUST NOT affect this group.
+                // Cluster A round 2 (flaky, CI 51101885982:
+                // expected 2501 was 2500; passed both prior
+                // runs, and no merged cluster touches the tap
+                // path): a tap can be refused synchronously
+                // by the delete/sign-out fence leaked from a
+                // prior test in the same process, and a
+                // refused tap never retries itself. Re-tap
+                // only while the total is still unchanged
+                // after a full second of main-looper drain —
+                // an accepted tap shows its optimistic +1
+                // on the main thread well inside that second,
+                // so a re-tap can never double-count.
+                val personalTickDeadline = System.currentTimeMillis() + 10_000L
+                var lastTapAtMillis = 0L
                 while ((latestState?.totalCount ?: 0L) != 2_501L && System.currentTimeMillis() < personalTickDeadline) {
+                    val nowMillis = System.currentTimeMillis()
+                    if ((latestState?.totalCount ?: 0L) == 2_500L &&
+                        nowMillis - lastTapAtMillis >= 1_000L
+                    ) {
+                        vm.onTapPlusOne()
+                        lastTapAtMillis = nowMillis
+                    }
                     org.robolectric.shadows.ShadowLooper.idleMainLooper()
                     Thread.sleep(20L)
                 }
@@ -8037,7 +8056,17 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("home_my_groups_card").performScrollTo().performClick()
             composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithTag("groups_create_button").assertIsDisplayed()
+            // Cluster A round 2: the History legs above now
+            // land on the root (pre-fix this test died at
+            // the Stats -> History waitUntil), exposing
+            // this leg for the first time. The create
+            // button is the second LazyColumn item under
+            // the header + join card (+ any status
+            // banner), below the fold in the scaffold's
+            // Robolectric viewport — scroll it into view
+            // like the other below-fold asserts in this
+            // test (settings_change_plan, counter tap).
+            composeTestRule.onNodeWithTag("groups_create_button").performScrollTo().assertIsDisplayed()
 
             composeTestRule.onNodeWithTag("nav_settings").performClick()
             composeTestRule.waitForIdle()

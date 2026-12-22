@@ -162,9 +162,14 @@ internal fun submitAttemptContentDescription(
  * wrapper now clearAndSetSemantics into ONE node
  * carrying label + text + Role.Button + OnClick
  * delegating to [onAttempt] (the same attempt the
- * pill's touch tap routes to); descendant semantics
- * are cleared, so exactly one clickable node exists
- * in either tree. Touch still lands on the pill.
+ * pill's touch tap routes to). Round 2: clearing
+ * alone left the inner Button's OnClick in the
+ * UNMERGED tree (a merging boundary survives
+ * clearing there), so the attempt-state pill
+ * (BlackPillButton visualDisabled) is now a
+ * semantics-free tap surface — exactly one
+ * clickable node exists in either tree. Touch
+ * still lands on the pill.
  */
 @Composable
 internal fun SubmitAttemptWrapper(
