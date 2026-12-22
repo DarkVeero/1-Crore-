@@ -240,6 +240,50 @@ class InviteLinkTest {
         )
     }
 
+    // Owner report 22 Dec 2026: the FULL invite link
+    // pasted into the "Enter invite code or paste
+    // invite link" box answered "Invalid code" while
+    // the bare code joined. Every realistic pasted
+    // form of our own link must extract the code;
+    // tails that make the value not exactly six
+    // chars still reject.
+    @Test
+    fun pastedFullInviteLink_allRealisticFormsExtract() {
+        val host = "gen-lang-client-0318050933.firebaseapp.com"
+        val accepted = listOf(
+            "https://$host/join/GV2HH8",
+            "https://$host/join/GV2HH8/",
+            "http://$host/join/GV2HH8",
+            "https://gen-lang-client-0318050933.web.app/join/GV2HH8",
+            "https://gen-lang-client-0318050933.web.app/join/GV2HH8/",
+            "https://$host/join/GV2HH8?x=1",
+            "https://$host/join/GV2HH8/?x=1",
+            "https://$host/join/GV2HH8#top",
+            "Join my group https://$host/join/GV2HH8 now",
+            "HTTPS://GEN-LANG-CLIENT-0318050933.FIREBASEAPP.COM/join/GV2HH8",
+            "HTTPS://$host/JOIN/GV2HH8",
+            "https://$host/join/GV2HH8.",
+            " https://$host/join/GV2HH8 \n",
+            "https://$host/join/gv2hh8",
+            "https://$host/join?code=GV2HH8",
+            "https://gen-lang-client-0318050933.web.app/join?code=GV2HH8",
+            "onecrore://join/GV2HH8/",
+        )
+        for (input in accepted) {
+            assertEquals(input, "GV2HH8", GroupLogic.extractInviteCodeInput(input))
+        }
+        val rejected = listOf(
+            "https://$host/join/GV2HH8/extra",
+            "https://$host/join/GV2HH8-XYZ",
+            "https://$host/join/GV2HH8.json",
+            "https://example.com/join/GV2HH8",
+            "https://gen-lang-client-0318050933.firebaseapp.com.evil.com/join/GV2HH8",
+        )
+        for (input in rejected) {
+            assertTrue(input, GroupLogic.extractInviteCodeInput(input) != "GV2HH8")
+        }
+    }
+
     // Owner rule (16 Dec 2026): a handled invite (joined /
     // dismissed / already member) never prompts again —
     // no TTL expiry, unlike the clipboard dismissal.

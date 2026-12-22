@@ -555,12 +555,26 @@ object GroupLogic {
             INVITE_EXTRACT_HARD_MARKS + """])""" +
             """(?![${INVITE_EXTRACT_SOFT_MARKS}?#&？＃＆]+""" +
             """[A-Za-z0-9Ａ-Ｚａ-ｚ０-９])"""
+    // Owner report 22 Dec 2026: pasting the FULL invite
+    // link into the join box answered "Invalid code"
+    // while the bare code worked. The exact link
+    // extracted, but the forms a phone actually pastes
+    // did not: a trailing slash after the code (browser
+    // address-bar copy), the .web.app host (Firebase's
+    // other default domain for the same site), http://,
+    // and a sentence dot after the code. All four are
+    // the same genuine invite link, so the path forms
+    // accept them; /extra, .json and -XYZ tails still
+    // reject via the boundary (the optional slash/dot
+    // only consume when no alphanumeric follows them).
+    private val INVITE_LINK_TAIL =
+        """(?:/(?![A-Za-z0-9]))?(?:\.(?![A-Za-z0-9]))?"""
     private val HTTPS_JOIN_LINK =
-        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/([A-Za-z0-9]{6})""" +
-            INVITE_EXTRACT_PATH_BOUNDARY)
+        Regex("""(?i)https?://gen-lang-client-0318050933\.(?:firebaseapp\.com|web\.app)/join/([A-Za-z0-9]{6})""" +
+            INVITE_LINK_TAIL + INVITE_EXTRACT_PATH_BOUNDARY)
     private val SCHEME_JOIN_LINK =
         Regex("""(?i)onecrore://join/([A-Za-z0-9]{6})""" +
-            INVITE_EXTRACT_PATH_BOUNDARY)
+            INVITE_LINK_TAIL + INVITE_EXTRACT_PATH_BOUNDARY)
     // Round 11 Area B P3-2: the query form the landing page
     // and InviteLink already accept — /join?code=CODE (and
     // /join/?code=CODE) pasted into the manual join box used
@@ -575,7 +589,7 @@ object GroupLogic {
     // those parsers. The lookaheads reject a duplicate
     // code= on EITHER side of the matched one.
     private val HTTPS_JOIN_QUERY_LINK =
-        Regex("""(?i)https://gen-lang-client-0318050933\.firebaseapp\.com/join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})""" +
+        Regex("""(?i)https?://gen-lang-client-0318050933\.(?:firebaseapp\.com|web\.app)/join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})""" +
             INVITE_EXTRACT_QUERY_BOUNDARY)
     private val SCHEME_JOIN_QUERY_LINK =
         Regex("""(?i)onecrore://join/?\?(?!(?:[^&\s]*&)*?(?-i:code)=[^&\s]*&(?:[^&\s]*&)*?(?-i:code)=)(?:[^&\s]*&)*?(?-i:code)=([A-Za-z0-9]{6})""" +
