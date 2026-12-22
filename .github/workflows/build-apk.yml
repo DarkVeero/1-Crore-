@@ -101,6 +101,15 @@ jobs:
       # release APK pehle hi ban/upload ho chuka hoga.
       # Sirf debug variant: release variant wohi test source
       # dobara chalata hai.
+      # Robolectric Android SDK 36 sandbox ko Java 21 chahiye
+      # (run 51014844802: Java 17 par har classMethod fail).
+      # APK Java 17 se ban chuka hai; sirf tests ke liye 21.
+      - name: Set up JDK 21 for unit tests
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
       - name: Unit tests
         run: gradle :app:testDebugUnitTest --no-daemon --console=plain
         env:
