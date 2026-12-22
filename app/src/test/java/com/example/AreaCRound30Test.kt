@@ -245,8 +245,10 @@ class AreaCRound30Test {
         assertEquals(
             listOf("$url/x"), linkUrls("link $url/x\u060Cagla")
         )
+        // Round 40 Area C (NEW9): percent-encoded
+        // opened form, whole path.
         assertEquals(
-            listOf("$url/اردو"),
+            listOf("https://example.com/%D8%A7%D8%B1%D8%AF%D9%88"),
             linkUrls("go $url/اردو end")
         )
     }

@@ -2,7 +2,6 @@ package com.example
 
 import android.content.Context
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.ui.test.assertDoesNotExist
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -93,7 +92,7 @@ class AreaARound35Test {
     @Test
     fun updateTextCappedAtParse() {
         val hugeName = "v" + "9".repeat(50_000)
-        val hugeLog = "x".repeat(250_000)
+        val hugeLog = "x".repeat(200_000) // Round 39 input bound: whole JSON must fit MAX_VERSION_JSON_BYTES
         val json = """{"versionCode":200,""" +
             """"versionName":"$hugeName",""" +
             """"apkUrl":"https://example.com/a.apk",""" +

@@ -172,13 +172,20 @@ class AreaARound31Test {
         val dm = context.getSystemService(
             Context.DOWNLOAD_SERVICE
         ) as DownloadManager
-        val id = dm.enqueue(
-            DownloadManager.Request(
-                Uri.parse("https://example.com/update.apk")
-            ).setNotificationVisibility(
-                AppUpdateManager.UPDATE_DOWNLOAD_VISIBILITY
+        // Triage C (round-2): seed via enqueue —
+        // ShadowDownloadManager.remove() only
+        // removes enqueue rows (addCompletedDownload
+        // rows are invisible to it), and its first
+        // id is 0, which the app rightly refuses;
+        // enqueue until a positive id lands.
+        var id = 0L
+        while (id <= 0L) {
+            id = dm.enqueue(
+                DownloadManager.Request(
+                    Uri.parse("https://example.com/update.apk")
+                )
             )
-        )
+        }
         assertTrue(id > 0L)
 
         AppUpdateManager.cancelDownload(context, id, 150)

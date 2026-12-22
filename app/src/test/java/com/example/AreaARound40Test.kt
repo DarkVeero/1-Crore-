@@ -18,8 +18,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 // Round 40 Area A regression tests (written, not run here).
+// Triage C: org.json / SettingsScreen clinit need Android shadows.
+@RunWith(RobolectricTestRunner::class)
 class AreaARound40Test {
 
     private val mega = "x".repeat(100_000)
@@ -223,8 +227,12 @@ class AreaARound40Test {
 
     @Test
     fun backupDecodeMegaFieldsBoundedPaddedValidKept() {
-        val paddedName = " ".repeat(50_000) + "Rza" +
-            " ".repeat(50_000)
+        // Triage A (round-2): pad INSIDE the
+        // 4096-char name strip window (Round 56) —
+        // a name first appearing after 50k spaces
+        // reads absent by design (see Round 41).
+        val paddedName = " ".repeat(2_000) + "Rza" +
+            " ".repeat(2_000)
         val json = JSONObject().apply {
             put("app", " ".repeat(10_000) + "1 Crore")
             put("version", 2)

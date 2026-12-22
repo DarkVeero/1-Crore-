@@ -264,15 +264,15 @@ class AreaARound56Test {
     @Test
     fun stripLargerWindowBeforeCap() {
         val buried = "R" + "\u202E".repeat(200) + "za"
-        assertEquals("Rza", boundedCleanedNameOrNull(buried))
+        assertEquals("R za", boundedCleanedNameOrNull(buried)) // Round 61 space-convert
         assertEquals(
-            "Rza", boundedNameForDisplay(buried, "Friend")
+            "R za", boundedNameForDisplay(buried, "Friend")
         )
         assertEquals(
-            "Rza", BackupCodec.boundedBackupNameSpan(buried)
+            "R za", BackupCodec.boundedBackupNameSpan(buried)
         )
         assertEquals(
-            "Rza",
+            "R za",
             GroupLogic.sanitizeNameForMessage(
                 buried, "Member"
             )

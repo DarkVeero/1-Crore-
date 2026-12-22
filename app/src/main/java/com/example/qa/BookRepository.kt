@@ -9,6 +9,8 @@ import com.example.data.local.BOOK_VOLUME_WORD_PATTERN
 import com.example.data.local.BOOK_VOLUME_REVERSED_WORD_PATTERN
 import com.example.data.local.BOOK_VOLUME_REVERSED_SINGULAR_PATTERN
 import com.example.data.local.BOOK_VOLUME_WORD_NUMBER_GAP
+import com.example.data.local.BOOK_VOLUME_EXPONENT_TAIL_GUARD
+import com.example.data.local.BOOK_VOLUME_CAPTURE_LOOKBEHIND
 import com.example.data.local.BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN
 import com.example.data.local.SHARED_BRACKET_PAIRS
 import com.example.data.local.SHARED_LABEL_SEPARATOR_CHARS
@@ -2347,6 +2349,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // chhatha / aathwan are
             // darja words, never tokens.
             "chhatha", "aathwan",
+            // Cluster C (R64): satvin /
+            // paanchveen joined the darja
+            // trigger phrases (satvin darja,
+            // paanchveen saal/darja) but
+            // never this token table, so
+            // parseSmartFilters kept them
+            // as book tokens and the name
+            // gate demanded them in every
+            // title. Trigger/token parity.
+            "satvin", "paanchveen",
             "ایک", "دو", "تین", "چار",
             "پانچ", "چھ", "سات", "آٹھ",
             // Round 40 Area C (NEW1): shipped Roman
@@ -2617,15 +2629,31 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         query: String
     ): String? {
         val words = foldedQueryTokens(query)
+        // Round 38 Area C (NEW-5) root fix: a
+        // number word before a SINGULAR volume
+        // noun ("teen jild") is no first-N count
+        // — the count forms are the plural/set
+        // nouns ("teen jilden" / "teen set",
+        // Rounds 40/41) and the pehli/first
+        // phrase ("pehli teen jild", judged in
+        // firstNumberWordCount). Round 42 widened
+        // this reader to every VOLUME_NOUNS entry
+        // and silently re-broke the Round 38
+        // guard. Oblique plurals still count.
+        val singularNouns = setOf(
+            "jild", "volume", "vol", "hissa",
+            "part", "جلد", "حصہ", "المجلد",
+            "مجلد", "الجز", "جز"
+        ).map { stripArabicDiacritics(it) }.toSet()
         for (i in 0 until words.size - 1) {
-            // Round 42 Area C (F8): singular/oblique/
-            // vol nouns count like plurals; Roman
-            // do=2 ONLY beside a volume/set noun
-            // (elsewhere it is the verb/stopword).
+            // Roman do=2 ONLY beside a volume/set
+            // noun (elsewhere it is the
+            // verb/stopword).
             val isCount = words[i] in FIRST_N_NUMBER_WORDS ||
                 words[i] == "do"
             if (isCount &&
-                words[i + 1] in VOLUME_NOUNS
+                words[i + 1] in VOLUME_NOUNS &&
+                words[i + 1] !in singularNouns
             ) return words[i]
         }
         return null
@@ -4313,8 +4341,27 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     "lay\\s+kr|lai-kar|" +
                     "ley-kr|se\\s+lai-kar|" +
                     "se\\s+ley-kr|" +
-                    "ta|to|se|till|until|through|thru|" +
-                    "tak|up\\s+to|upto)"
+                    // Round 63/64 Area C (F13/F11)
+                    // root fix: the lai-ke family
+                    // strips whole like the digit
+                    // pattern and the ordinal parse
+                    // already read it — "hissa
+                    // awwal lai ke soum tak" parsed
+                    // {1,2,3} but stranded
+                    // "laikesoumtak" in the dedup
+                    // base, so its twin missed.
+                    "se-lai-ker|se-lai-kar|" +
+                    "se\\s+lai\\s+ker|" +
+                    "se-lai-kr|lai-kr|lai-ker|" +
+                    "se\\s+lai\\s+ke|lai\\s+ke|" +
+                    "se\\s+laikar|se\\s+laike|" +
+                    "se\\s+laikr|laikar|laike|" +
+                    "laikr|" +
+                    // Longest first: "tak"
+                    // before its prefix "ta"
+                    // (the unsafe-key root).
+                    "tak|ta|to|se|till|until|" +
+                    "through|thru|up\\s+to|upto)"
             val ordinalSep =
                 "(?:\\s*(?:[$ordinalSepChars]\\s*)+" +
                     "(?:$ordinalSepWords" +
@@ -4391,7 +4438,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
                     BOOK_VOLUME_WORD_NUMBER_GAP +
                     "(?:\\(\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\s*\\)" +
-                    "|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)"
+                    "|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                    // Round 62-64 root fix:
+                    // a not-e exponent tail
+                    // (jild 2ⓠ0) never strips
+                    // its truncated prefix.
+                    BOOK_VOLUME_EXPONENT_TAIL_GUARD
             ),
             ""
         )
@@ -4405,7 +4457,8 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             base = base.replace(
                 Regex(
                     "(?i)(?:\\(\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\s*\\)" +
-                        "|(?<![\\d.])\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                        "|" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                        BOOK_VOLUME_EXPONENT_TAIL_GUARD +
                         "[\\s\\-_:]*" +
                         "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
                         "(?![a-z\\u0600-\\u06FF])"
@@ -4509,7 +4562,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val phrase = Regex(
             "\\(?\\s*(\\d+)(?:\\s*(?:" +
                 BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN +
-                ")\\s*(\\d+))+\\s*\\)?"
+                ")\\s*(\\d+))+\\s*\\)?" +
+                // Round 52-56 Area C (F1) root
+                // fix: the tak postposition
+                // strips with its bare range
+                // ("Bahar 3 se le kar 5 tak"),
+                // never stranded in the base —
+                // the word-first/reversed strips
+                // already consume it.
+                "(?:\\s*(?:تک|तक|tak)" +
+                "(?![a-z\\u0600-\\u06FF\\u0900-\\u097F]))?"
         )
         return phrase.replace(base) { match ->
             val numbers = Regex("\\d+").findAll(match.value)
@@ -4554,6 +4616,21 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // 3/3" is volume 3, judged by the match below
         // once the guard lets it through.)
         if (hasUnsafeCombinedLikeQuery(query)) return null
+        // Round 38 Area C (NEW-4) root fix: an
+        // all-equal combined phrase that survived
+        // the guard above ("(3/3)جلد" / "3/3jild" /
+        // "3/3: jild") IS that single volume, in
+        // every order/form the shared extractor
+        // reads — the single-volume regexes below
+        // only met some forms by accident (the
+        // second 3 of "3/3: jild") and read the
+        // parenthesised reversed form as no
+        // volume at all.
+        combinedLikePhraseBody(query)?.let { body ->
+            boundedBookVolumeNumber(body)?.let {
+                return it
+            }
+        }
         // Round 40 Area C (NEW10): an ordinal-pair
         // request (حصہ اول و دوم) names both volumes,
         // never volume 1 alone.
@@ -4601,10 +4678,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // Round 53 Area C (F9): captures carry
         // the sign — jild ⁻2 / ⁻2 jild is no
         // volume like jild -2, never 2.
+        // Round 62-64 root fix: the exponent-
+        // tail guard on every capture — a
+        // not-e mark (jild 2ⓠ0) is no volume,
+        // never the truncated 2, like the
+        // field/manifest judges.
         val match = Regex(
             "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
                 "$BOOK_VOLUME_WORD_NUMBER_GAP\\(?\\s*" +
-                "(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)"
+                "(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                BOOK_VOLUME_EXPONENT_TAIL_GUARD
         ).find(normalized)
             // Round 54 Area C (F8): a spaced
             // minus signs the reversed form
@@ -4613,14 +4696,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // volume. The capture carries
             // the sign, spaced or glued.
             ?: Regex(
-                "(?i)\\(\\s*(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\s*\\)" +
+                "(?i)\\(\\s*(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                    BOOK_VOLUME_EXPONENT_TAIL_GUARD +
+                    "\\s*\\)" +
                     "[\\s\\-_:]*" +
                     "($BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
                     "(?![a-zےیوں])"
             ).find(normalized)
-            ?: Regex("(?i)(?<![\\d.])(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)[\\s\\-_:]+(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
-            ?: Regex("(?i)(?<![\\d.])(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
-            ?: Regex("(?i)(?<![\\d.])(-\\s*\\d+|\\d+)(?:st|nd|rd|th)[\\s\\-_]*(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" + BOOK_VOLUME_EXPONENT_TAIL_GUARD + "[\\s\\-_:]+(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" + BOOK_VOLUME_EXPONENT_TAIL_GUARD + "(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "(-\\s*\\d+|\\d+)(?:st|nd|rd|th)[\\s\\-_]*(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
             // Round 16 Area C (P3-3): bare trailing volume —
             // "Bahar-e-Shariat 2" names jild 2 without the word
             // jild. Only a trailing number after a real name,
@@ -4718,12 +4803,24 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // bare-trailing, to the 5 after the dot). Bounded as
     // before (Round 14): overflow / 0 read as no volume.
     private fun parseQueryVolumeMatch(match: MatchResult?): Int? {
+        // Round 59-64 Area C (F5/F11) root fix:
+        // the capture carries an exponent
+        // ("jild 2e1" after the ᴱ/ᴇ/Ⓔ/ₑ/ᵉ/𝐞
+        // fold in normalizeVolumeDigits, judged
+        // volume 20 on the stored side), but
+        // this numeric-group judge rejected the
+        // e/E/+ chars, so the query read no
+        // volume at all. A volume word group
+        // ("volume") still never qualifies —
+        // it carries no digit.
         val digits = match?.groupValues?.drop(1)
             ?.firstOrNull { group ->
                 group.isNotEmpty() &&
                     group.all {
                         c -> c.isDigit() || c == '.' ||
-                            c == '-' || c.isWhitespace()
+                            c == '-' || c == '+' ||
+                            c == 'e' || c == 'E' ||
+                            c.isWhitespace()
                     } &&
                     group.any { c -> c.isDigit() }
             } ?: return null
@@ -4851,7 +4948,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // "pehli 2.5 jild" truncated to first 2; a
         // fractional count is unparseable (null = all
         // volumes, the no-number meaning), never first 2.
-        val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
+        val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+(?:\\.\\d+)?)" + BOOK_VOLUME_EXPONENT_TAIL_GUARD).find(normalized)
             // Round 33 Area C (P3-3): the reversed count
             // reads hissa/part forms too ("3 hissay" /
             // "3 parts" / ۳ حصے), like jild.
@@ -4871,7 +4968,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Round 39 Area C (F7): the set noun in the
             // reversed count too — "3 set" / "3 sets" /
             // "۳ سیٹ" read no count while "3 jild" did.
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(المجلد|الجزء|مجلد|جزء|الجز|جز|jildon|jildoun|jild|jilden|جلدوں|جلدیں|جلد|volume|volumes|hisson|hissoun|hissa|hissay|hissain|hisse|حصہ|حصے|حصوں|part|parts|volumes|volume|vols|vol|sets|set|سیٹ)(?![a-z\\u0600-\\u06FF])").find(normalized)
+            ?: Regex("(?i)" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "(\\d+(?:\\.\\d+)?)" + BOOK_VOLUME_EXPONENT_TAIL_GUARD + "\\s*(المجلد|الجزء|مجلد|جزء|الجز|جز|jildon|jildoun|jild|jilden|جلدوں|جلدیں|جلد|volume|volumes|hisson|hissoun|hissa|hissay|hissain|hisse|حصہ|حصے|حصوں|part|parts|volumes|volume|vols|vol|sets|set|سیٹ)(?![a-z\\u0600-\\u06FF])").find(normalized)
         if (match == null) {
             // Round 32 Area C (P4-1): the suffix block is
             // not Latin-only — پہلی جلدیں / پہلی جلدوں
@@ -5028,22 +5125,29 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // single title read unnumbered while its
         // combined twin parsed). Singular + tail
         // guard on the reversed side, as in the query.
+        // Round 62-64 root fix: exponent-tail
+        // guard on every capture, as in the
+        // query (title jild 2ⓠ0 is no volume 2).
         val match = Regex(
             "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
                 "$BOOK_VOLUME_WORD_NUMBER_GAP\\(?\\s*" +
-                "(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)"
+                "(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                BOOK_VOLUME_EXPONENT_TAIL_GUARD
         ).find(normalized)
             // Round 54 Area C (F8): spaced
             // minus signs the reversed title
             // form like the query form.
             ?: Regex(
-                "(?i)\\(\\s*(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\s*\\)" +
+                "(?i)\\(\\s*(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                    BOOK_VOLUME_EXPONENT_TAIL_GUARD +
+                    "\\s*\\)" +
                     "[\\s\\-_:]*" +
                     "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
                     "(?![a-z\\u0600-\\u06FF])"
             ).find(normalized)
             ?: Regex(
-                "(?i)(?<![\\d.])(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                "(?i)" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                    BOOK_VOLUME_EXPONENT_TAIL_GUARD +
                     "[\\s\\-_:]+" +
                     "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
                     "(?![a-z\\u0600-\\u06FF])"
@@ -5272,7 +5376,24 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // 2). Fewer name words = more exact. Type words (notes/paper/
     // sharh), darja words, audience words, volume words and digits
     // never count as name words.
-    private fun nameWordCount(entry: BookEntry): Int {
+    // Cluster C (R41): (content words, type
+    // words) of the effective name. Type words
+    // never count as content (Fix 306 above),
+    // but they are not free either: "Bahar
+    // Shariat Guidebook" tied the exact
+    // "Bahar-e-Shariat" / "Bahar Shariat
+    // Mukammal Set" at 2 content words and
+    // stable sort kept the guidebook first.
+    // Izafat (e/و) and set want-words
+    // (mukammal/set/poori/all) carry no
+    // penalty at all; a type word in the
+    // name is the secondary tie-break, so
+    // the plain exact name wins. A
+    // requested type still wins first in
+    // scoreEntries, before either count.
+    private fun nameWordCounts(
+        entry: BookEntry
+    ): Pair<Int, Int> {
         // Round 42 Area C (F9): generic bookName
         // ("Books"/"Book"/"Kitab"/کتاب, 28 shipped
         // rows) is absent — fall back to the title;
@@ -5280,11 +5401,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // the tie-break with zero. Only izafat
         // single letters (e/و) drop; other single
         // letters are real title words.
-        fun countOf(name: String): Int =
-            stripArabicDiacritics(name.lowercase(Locale.ROOT))
-                .split(Regex("[^\\p{L}\\p{N}]+"))
-                .filter { it.isNotEmpty() &&
-                    it !in TYPE_WORDS &&
+        fun countsOf(name: String): Pair<Int, Int> {
+            val words =
+                stripArabicDiacritics(
+                    name.lowercase(Locale.ROOT)
+                ).split(Regex("[^\\p{L}\\p{N}]+"))
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+            val content = words.count {
+                it !in TYPE_WORDS &&
                     it !in AUDIENCE_WORDS &&
                     it !in DARJA_TOKEN_WORDS &&
                     it !in STOPWORDS &&
@@ -5299,9 +5424,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                         "العاشر"
                     ) &&
                     it.none { ch -> ch.isDigit() }
-                }
-                .distinct()
-                .size
+            }
+            val typeWords = words.count {
+                it in TYPE_WORDS
+            }
+            return content to typeWords
+        }
         val generic = setOf(
             "books", "book", "kitab", "kitaab", "کتاب"
         )
@@ -5309,11 +5437,23 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val fromBookName = if (
             stripArabicDiacritics(bookName.lowercase(Locale.ROOT))
                 in generic
-        ) 0 else countOf(bookName)
-        val count = if (fromBookName > 0) {
+        ) 0 to 0 else countsOf(bookName)
+        val counts = if (fromBookName.first > 0) {
             fromBookName
-        } else countOf(entry.title)
-        return if (count > 0) count else 999
+        } else countsOf(entry.title)
+        return (if (counts.first > 0) {
+            counts.first
+        } else 999) to counts.second
+    }
+
+    // Cluster A fix (fix322 volumes buried): title
+    // content-word count breaks the name tie
+    // (volume title 2-3 vs excerpt chapter >=4).
+    private fun titleWordCount(entry: BookEntry): Int {
+        val count = nameWordCounts(
+            entry.copy(bookName = entry.title)
+        ).first
+        return if (count > 0 && count != 999) count else 999
     }
 
     internal fun scoreEntries(
@@ -5324,7 +5464,28 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         return entries.mapNotNull { entry ->
             // Fix 252: a valid link depends on the source — a Dawat-e-Islami
             // book needs its downloadUrl, a Drive book needs its driveUrl.
-            val hasLink = if (entry.source == "dawateislami") entry.downloadUrl.isNotEmpty() else entry.driveUrl.isNotEmpty()
+            // Cluster C (R42): a Drive book's
+            // downloadUrl counts too — the UI
+            // opens downloadUrl, and
+            // toBookEntry() synthesises it
+            // from the stored driveUrl's file
+            // id (or the doc id) even when
+            // driveUrl itself is blank. The
+            // scorer demanded driveUrl alone,
+            // so a blank-driveUrl row the
+            // audience-darja stage had
+            // correctly fetched (boys rows
+            // behind 40 girls rows) scored
+            // zero and the search answered
+            // empty. DI still needs its own
+            // downloadUrl: a stray driveUrl
+            // there opens nothing.
+            val hasLink = if (entry.source == "dawateislami") {
+                entry.downloadUrl.isNotEmpty()
+            } else {
+                entry.driveUrl.isNotEmpty() ||
+                    entry.downloadUrl.isNotEmpty()
+            }
             if (!entry.active || entry.title.isEmpty() || !hasLink) {
                 return@mapNotNull null
             }
@@ -5378,14 +5539,24 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // plain type order breaks ties. (Before: type rank decided
             // first, so a 1-keyword match could outrank the right book.)
             // Fix 306: the exact book wins the TIE on keyword count —
-            // see nameWordCount above. (Matched count still decides
+            // see nameWordCounts above. (Matched count still decides
             // first: a 1-word name matching half the query must never
             // outrank the full book matching all of it.)
             compareBy<Pair<BookEntry, Int>> { (entry, _) ->
                 if (requested != null && entry.type == requested) 0 else 1
             }
                 .thenByDescending { (_, matched) -> matched }
-                .thenBy { (entry, _) -> nameWordCount(entry) }
+                .thenBy { (entry, _) ->
+                    nameWordCounts(entry).first
+                }
+                // Cluster C (R41): type words
+                // in the name break the
+                // content-word tie (guidebook
+                // extra vs plain exact name).
+                .thenBy { (entry, _) ->
+                    nameWordCounts(entry).second
+                }
+                .thenBy { (entry, _) -> titleWordCount(entry) }
                 .thenBy { (entry, _) -> typeRank(entry.type, requested) }
         )
     }

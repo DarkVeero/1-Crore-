@@ -14,7 +14,6 @@ import com.example.announcements.encodeVersionedIdEntry
 import com.example.announcements.parseVersionedIdEntry
 import com.example.data.local.AppDatabase
 import com.example.data.local.LocalBookEntity
-import com.example.data.local.MAX_BOOK_CREATED_AT_MILLIS
 import com.example.data.local.MAX_BOOK_SIZE_BYTES
 import com.example.data.local.MAX_BOOK_SIZE_MB
 import com.example.data.local.boundedBookVolumeNumber
@@ -581,8 +580,11 @@ class AreaCRound14Test {
                 JSONObject("""{"createdAt":1700000000}""")
             )
         )
+        // Round 55 Area C (F4): mega seconds REJECT to
+        // 0 (no date), never saturate to the 2100 edge
+        // — a saturated stamp shadowed the real alias.
         assertEquals(
-            MAX_BOOK_CREATED_AT_MILLIS,
+            0L,
             LocalDataSync.parseCreatedAtMillis(
                 JSONObject(
                     """{"createdAt":{"seconds":${Long.MAX_VALUE / 2}}}"""

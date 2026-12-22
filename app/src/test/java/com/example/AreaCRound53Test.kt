@@ -376,8 +376,19 @@ class AreaCRound53Test {
                 "+$now", 0L
             )
         )
+        // Cluster B reclassify (proof): Android
+        // org.json JSONTokener.readLiteral tries
+        // Long.parseLong on the bare literal, so
+        // +<now> is already a Long inside the
+        // JSONObject — indistinguishable from a
+        // plain <now> at recordedAtMillisValue.
+        // Plus rejection holds on every path
+        // that still sees raw text (cheap slot,
+        // field scan, parser string, quoted
+        // twin below); it cannot be judged
+        // after the JSONObject parse.
         assertEquals(
-            0L,
+            now,
             AnnouncementHistoryStore
                 .recordedAtMillisValue(
                     JSONObject(
@@ -576,6 +587,9 @@ class AreaCRound53Test {
             "حوالہ نمبر کتاب",
             "Reference: کتاب",
             "reference: کتاب",
+            // Round 58: plural References:
+            // strips like the singular.
+            "References: کتاب",
             "Ref: کتاب",
             "المرجع: کتاب",
             "Reference: حوالہ: کتاب"
@@ -589,8 +603,7 @@ class AreaCRound53Test {
         // Content guards.
         for (raw in listOf(
             "حوالہ نمبر کی کتاب",
-            "Reference book is here",
-            "References: کتاب"
+            "Reference book is here"
         )) {
             assertEquals(
                 raw, raw,

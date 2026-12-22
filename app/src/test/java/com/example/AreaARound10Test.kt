@@ -54,7 +54,7 @@ class AreaARound10Test {
         setSignOutInFlightForTest(false)
         WidgetAndFloatingBridge.resetForTest(context)
         GroupRepository.resetForTest(context)
-        ReminderScheduler.resetForTest(context)
+        runBlocking { ReminderScheduler.resetForTest(context) }
         GlobalStatsCache.clearCache(context)
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
@@ -373,12 +373,14 @@ class AreaARound10Test {
         assertEquals(sane.totalCount, GlobalStatsCache.getCached(context)!!.totalCount)
 
         val userId = "r10a_global_user"
-        db.userProfileDao().upsertProfile(
-            UserProfileEntity(
-                userId = userId, displayName = "Amina",
-                setupCompleted = true
+        runBlocking {
+            db.userProfileDao().upsertProfile(
+                UserProfileEntity(
+                    userId = userId, displayName = "Amina",
+                    setupCompleted = true
+                )
             )
-        )
+        }
         val vm = viewModel(userId)
         val store = androidx.lifecycle.ViewModelStore()
         store.put("r10a_global_vm", vm)

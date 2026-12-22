@@ -310,7 +310,6 @@ class GroupRound54AreaBTest {
         for (name in listOf(
             "?password=FAKE12",
             "?token=FAKE12",
-            "passwords: FAKE12",
             "Password: well-known",
             "Group link: well-known",
             "Access key circle",
@@ -321,6 +320,15 @@ class GroupRound54AreaBTest {
                 GroupLogic.sanitizeShareGroupName(name)
             )
         }
+        // Round 62/63 Area B: the Passwords plural
+        // is a label in its own right now — the
+        // old preserved guard is superseded.
+        assertEquals(
+            "1 Crore Group",
+            GroupLogic.sanitizeShareGroupName(
+                "passwords: FAKE12"
+            )
+        )
     }
 
     @Test

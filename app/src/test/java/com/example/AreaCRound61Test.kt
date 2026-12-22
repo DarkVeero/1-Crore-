@@ -85,7 +85,7 @@ class AreaCRound61Test {
                     maxScanChars = maxScanChars,
                     arrayStampFields =
                         setOf("timestamps")
-                )["timestamps"]
+                )["timestamps"] ?: 0L
         for (raw in listOf(
             ":{\"timestamps\":[$now]}",
             "={\"timestamps\":[$now]}",
@@ -708,7 +708,7 @@ class AreaCRound61Test {
             "[\"item_1\" #=] =#]",
             "[\"item_1\" <#] #>]",
             "[\"item_1\" {{!--] --}}]",
-            "[\"item_1\" #[[ ] ]]"
+            "[\"item_1\" #[[ ] ]] ]"
         )) {
             assertEquals(
                 raw, listOf("item_1"),

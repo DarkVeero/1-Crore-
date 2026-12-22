@@ -52,6 +52,15 @@ class AreaCRound8Test {
         AnnouncementScheduleStore.resetForTest(context)
         AnnouncementHistoryStore.resetForTest(context)
         WidgetAndFloatingBridge.setActiveUserId(context, "u_a")
+        // POST_NOTIFICATIONS is denied by default at
+        // SDK 33+ in Robolectric; without the grant
+        // canDeliverNotification() refuses every tray
+        // post and the live controls below can never
+        // post (Round 1/2 tests grant it the same way).
+        Shadows.shadowOf(context as android.app.Application)
+            .grantPermissions(
+                android.Manifest.permission.POST_NOTIFICATIONS
+            )
     }
 
     @After
@@ -329,6 +338,18 @@ class AreaCRound8Test {
         AnnouncementScheduleStore.saveAnnouncement(context, pendingB)
         AnnouncementScheduleStore.stampStoreOwner(context, "u_a")
         AnnouncementScheduleStore.stampStoreOwner(context, "u_b")
+        // Identity seam: with Firebase initialised and
+        // signed out in the test sandbox, resolveUserId
+        // returns FALLBACK_USER_ID despite the override
+        // (verifiedUserId refuses an override that does
+        // not match the signed-in uid), and the tray
+        // gate requires the stored active uid to agree
+        // with the resolved one. Stamp the fallback so
+        // the post is judged on the owner partition,
+        // not on the sandbox identity.
+        WidgetAndFloatingBridge.setActiveUserId(
+            context, WidgetAndFloatingBridge.FALLBACK_USER_ID
+        )
 
         val dispatched = AnnouncementScheduledDispatcher.dispatchDueAnnouncements(
             context, nowMillis = now, db = db, userIdOverride = "u_b"

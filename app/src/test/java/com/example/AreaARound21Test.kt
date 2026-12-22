@@ -132,7 +132,7 @@ class AreaARound21Test {
             setOf(key),
             DuroodRepository.pendingClearRetryRemovals(
                 mapOf(key to mapOf(key to "old")),
-                emptyMap()
+                emptyMap<String, String>()
             )
         )
         // Integration: retry entry for the old value, a

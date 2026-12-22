@@ -61,8 +61,17 @@ class AreaARound41Test {
     // blank reads absent (never the fallback) in salvage.
     @Test
     fun boundedNameCleaning() {
+        // Bounded strip window (Round 56): padding
+        // inside the window cleans to the name; a
+        // mega pad past it reads absent -> fallback.
         assertEquals(
             "Rza",
+            DuroodRepository.cleanProfileName(
+                " ".repeat(2_000) + "Rza" + megaSpace
+            )
+        )
+        assertEquals(
+            "Friend",
             DuroodRepository.cleanProfileName(megaSpace + "Rza" + megaSpace)
         )
         assertEquals(

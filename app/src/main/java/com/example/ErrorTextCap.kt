@@ -333,6 +333,15 @@ internal fun stripInvisibleNameChars(text: String): String {
     // space (padding included) rides verbatim
     // exactly as before.
     val converted = mutableSetOf<Int>()
+    // Cluster A fix: a combining mark whose only
+    // preceding neighbour was a stripped invisible
+    // and which has no base after it is an orphan
+    // at the edge ("Ali<034F><064B>" kept the tanwin
+    // riding nothing). Track the previous code
+    // point's invisibility to drop exactly that run;
+    // airaab on a real base, and a mark before a
+    // next base, ride verbatim as before.
+    var prevWasInvisible = false
     var i = 0
     while (i < text.length) {
         val cp = Character.codePointAt(text, i)
@@ -436,7 +445,20 @@ internal fun stripInvisibleNameChars(text: String): String {
             }
             result
         }
-        if (isBoundaryInvisibleNameCodePoint(cp) &&
+        val cpType = Character.getType(cp)
+        val isCombiningMark =
+            cpType == Character.NON_SPACING_MARK.toInt() ||
+                cpType == Character.ENCLOSING_MARK.toInt() ||
+                cpType ==
+                Character.COMBINING_SPACING_MARK.toInt()
+        val dropOrphanEdgeMark = isCombiningMark &&
+            !isInvisibleNameCodePoint(cp) &&
+            prevWasInvisible &&
+            !nextBaseIsLetterOrDigit
+        if (dropOrphanEdgeMark) {
+            // Orphan tanwin/airaab at the edge after a
+            // stripped invisible: drop, append nothing.
+        } else if (isBoundaryInvisibleNameCodePoint(cp) &&
             out.isNotEmpty() &&
             prevBaseIsLetterOrDigit &&
             nextBaseIsLetterOrDigit
@@ -474,6 +496,8 @@ internal fun stripInvisibleNameChars(text: String): String {
         } else if (!isInvisibleNameCodePoint(cp)) {
             out.append(text, i, i + len)
         }
+        prevWasInvisible = isInvisibleNameCodePoint(cp) ||
+            dropOrphanEdgeMark
         i += len
     }
     // Collapse any space run that contains a

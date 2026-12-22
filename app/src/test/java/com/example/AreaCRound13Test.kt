@@ -169,7 +169,15 @@ class AreaCRound13Test {
         )
         assertEquals(MAX_ANNOUNCEMENT_TITLE_LENGTH, item?.title?.length)
         assertEquals(MAX_ANNOUNCEMENT_BODY_LENGTH, item?.body?.length)
-        assertEquals(MAX_ANNOUNCEMENT_BUTTON_LENGTH, item?.buttonText?.length)
+        // A LINK whose URL is dropped (host-less) takes
+        // the whole button with it — action NONE, no
+        // dead button text left behind. The button cap
+        // itself is judged on the good item below.
+        assertNull(item?.buttonText)
+        assertEquals(
+            com.example.announcements.AnnouncementAction.NONE,
+            item?.buttonAction
+        )
         assertNull(item?.buttonUrl)
         assertNull(item?.imageUrl)
 
@@ -177,11 +185,15 @@ class AreaCRound13Test {
             id = "a2",
             data = mapOf(
                 "title" to "T", "body" to "B",
-                "buttonText" to "Join", "buttonAction" to "link",
+                "buttonText" to "j".repeat(100),
+                "buttonAction" to "link",
                 "buttonUrl" to "https://example.com/join",
                 "imageUrl" to "https://example.com/banner.png"
             ),
             allowInactiveOrExpired = true
+        )
+        assertEquals(
+            MAX_ANNOUNCEMENT_BUTTON_LENGTH, good?.buttonText?.length
         )
         assertEquals("https://example.com/join", good?.buttonUrl)
         assertEquals("https://example.com/banner.png", good?.imageUrl)

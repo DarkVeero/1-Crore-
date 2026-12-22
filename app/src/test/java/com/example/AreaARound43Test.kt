@@ -104,12 +104,22 @@ class AreaARound43Test {
         val first = base + "yyyy"
         val second = base + "zzzz"
         prefs.preserveCorruptRaw("s", first)
-        val firstLength =
-            prefs.readPreservedCorruptRaw("s")!!.length
+        val firstMarker =
+            prefs.getString("s#corrupt_raw#marker", null)!!
         prefs.preserveCorruptRaw("s", second)
         val secondLength =
             prefs.readPreservedCorruptRaw("s")!!.length
-        assertTrue(secondLength > firstLength)
+        // The bounded reprs are identical (the
+        // differing entry sits past the repr cap),
+        // so length/text cannot grow; the distinct
+        // fingerprint must still be recorded — a
+        // skipped repeat would leave the marker as-is.
+        val secondMarker =
+            prefs.getString("s#corrupt_raw#marker", null)!!
+        assertTrue(secondMarker != firstMarker)
+        assertEquals(
+            2, secondMarker.lines().drop(1).size
+        )
         // Exact repeat still short-circuits.
         prefs.preserveCorruptRaw("s", second)
         assertEquals(

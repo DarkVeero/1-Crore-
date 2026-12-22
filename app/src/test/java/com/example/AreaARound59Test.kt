@@ -16,9 +16,13 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 // Round 59 Area A regression tests (written, not
 // run here — Gradle is blocked in this cell).
+// Triage C: org.json / SettingsScreen clinit need Android shadows.
+@RunWith(RobolectricTestRunner::class)
 class AreaARound59Test {
 
     // F1: enable_ai / enable-ai / gemini_enabled

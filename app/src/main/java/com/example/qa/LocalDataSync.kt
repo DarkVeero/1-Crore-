@@ -1836,9 +1836,24 @@ object LocalDataSync {
                     "المراجع",
                     "مصادر", "حوالے",
                     "bibliography", "کتابیات"
-                ).firstOrNull { label ->
-                    matchWord(i, label) >= 0
-                }
+                // Round 63/64 Area C (F12) root
+                // fix: LONGEST label wins. The
+                // hand-ordered list let an early
+                // prefix shadow a longer label
+                // behind it — "sources" claimed
+                // "Sources cited:" and
+                // "references" claimed
+                // "References cited:", the
+                // separator check then failed on
+                // the stranded word and the whole
+                // label kept. Sorting by length
+                // makes every longer form win
+                // over its prefixes, whatever
+                // order rounds appended them in.
+                ).sortedByDescending { it.length }
+                    .firstOrNull { label ->
+                        matchWord(i, label) >= 0
+                    }
             }
             val labelEnd = if (hawalaEnd >= 0) {
                 hawalaEnd
@@ -2655,7 +2670,31 @@ object LocalDataSync {
                 }
                 val d = folded.toDoubleOrNull()
                 when {
-                    d == null -> default
+                    // Round 62-64 Area C
+                    // (F5/F11) root fix: a
+                    // digit-bearing string
+                    // that does not parse
+                    // whole is a MALFORMED
+                    // number, not an absent
+                    // one — "12ⓠ0" / "12ə0"
+                    // (the not-e exponent
+                    // guards) silently read
+                    // the default 0, while
+                    // the fractional twin
+                    // "12.5" already rejected.
+                    // Pure junk with no digit
+                    // keeps the optInt
+                    // default ("junk" = 0,
+                    // Round 56).
+                    d == null ->
+                        if (folded.any {
+                                it.isDigit()
+                            }
+                        ) {
+                            null
+                        } else {
+                            default
+                        }
                     d.isFinite() &&
                         d == d.toLong().toDouble() &&
                         d >= Int.MIN_VALUE.toDouble() &&

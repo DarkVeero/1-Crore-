@@ -496,8 +496,10 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                     entry.questionEn + " " + entry.questionAr + " " +
                     entry.title + " " + entry.titleEn + " " + entry.titleAr
             )
+            val keywordRawWords =
+                storedRawWords(entry.keywords.joinToString(" "))
             val allRawWords = qRawWords +
-                storedRawWords(entry.keywords.joinToString(" ")) +
+                keywordRawWords +
                 // Round 35 Area C (F1): trim like the DAO's
                 // LOWER(TRIM()) — a preserved " Durood " row
                 // was invisible here, so its answer words
@@ -627,8 +629,34 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
                                         } != false)
                         }
                 }
+            // Cluster C (R20): exact raw-word
+            // hits break skeleton ties. islam /
+            // aslam / salim all skeletonise to
+            // slm, so qHits tied at 1 and
+            // coverage put the short "Islam
+            // kya hai" first for an "aslam"
+            // query. The entry carrying the
+            // query's own raw word (question /
+            // title / keywords, never a
+            // Durood answer's fazilat text)
+            // is the one asked for. After
+            // qHits, before coverage: a
+            // spelling variant still meets on
+            // skeleton qHits exactly as
+            // before, exact spelling only
+            // breaks the tie.
+            val rawHits = rawTokens
+                .map {
+                    stripArabicDiacritics(it.lowercase())
+                }
+                .distinct()
+                .count {
+                    it in qRawWords ||
+                        it in keywordRawWords
+                }
             Quad(
                 entry, matched, qHits, bHits, coverage,
+                rawHits = rawHits,
                 keywordSignal = keywordSignal,
                 qSignalHits = qSignalHits,
                 exactTitlePhrase = exactTitlePhrase,
@@ -681,6 +709,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         }.sortedWith(
             compareByDescending<Quad> { it.bHits }
                 .thenByDescending { it.qHits }
+                .thenByDescending { it.rawHits }
                 .thenByDescending { it.coverage }
                 .thenByDescending { it.matched }
         ).map { it.entry to it.matched }
@@ -694,6 +723,7 @@ class QaRepository(private val context: Context, private val localDb: AppDatabas
         val qHits: Int,
         val bHits: Int,
         val coverage: Double,
+        val rawHits: Int = 0,
         val keywordSignal: Int = 0,
         val qSignalHits: Int = 0,
         val exactTitlePhrase: Boolean = false,

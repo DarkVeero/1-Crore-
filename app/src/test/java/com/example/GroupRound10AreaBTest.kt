@@ -189,9 +189,19 @@ class GroupRound10AreaBTest {
         GroupRepository.adjustMainGroupCount(
             context, "a", "a", "grp_r10b", 5L, todayDateKey = todayKey
         ).getOrThrow()
-        val reduced = GroupRepository.adjustMainGroupCount(
+        // Round 12 Area B P3-5: a partial reduction is REPORTED
+        // as a failure carrying the applied delta + updated
+        // group, never a silent full success. The clamped part
+        // (-5 of -50) is persisted.
+        val reduceResult = GroupRepository.adjustMainGroupCount(
             context, "a", "a", "grp_r10b", -50L, todayDateKey = todayKey
-        ).getOrThrow()
+        )
+        assertTrue(reduceResult.isFailure)
+        val partial = reduceResult.exceptionOrNull()
+            as GroupRepository.PartialGroupCountException
+        assertEquals(-5L, partial.appliedDelta)
+        assertEquals(-50L, partial.requestedDelta)
+        val reduced = partial.group
         val row = reduced.members.first()
         assertEquals(0L, row.todayCount)
         assertEquals(0L, row.weeklyCount)

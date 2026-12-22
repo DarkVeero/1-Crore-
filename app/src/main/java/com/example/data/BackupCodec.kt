@@ -248,13 +248,16 @@ object BackupCodec {
             val cp = Character.codePointBefore(raw, last)
             if (!isPadding(cp)) break
             // A trailing Mn run riding a
-            // real base is airaab, not
+            // LETTER base is airaab, not
             // padding — never strip it
             // (an Arabic word ending in
             // tanwin keeps its mark).
-            // Only an orphan Mn run (no
-            // letter/digit before it)
-            // crosses as padding.
+            // Cluster A fix: a mark after
+            // a DIGIT (date "2026-12-01",
+            // id "abc-1") rides no base —
+            // airaab never sits on a digit —
+            // so it crosses as padding like
+            // an orphan Mn run.
             if (Character.getType(cp) ==
                 Character.NON_SPACING_MARK.toInt()
             ) {
@@ -269,7 +272,7 @@ object BackupCodec {
                             .NON_SPACING_MARK.toInt()
                     ) {
                         ridesBase = Character
-                            .isLetterOrDigit(prevCp)
+                            .isLetter(prevCp)
                         break
                     }
                     before -= Character

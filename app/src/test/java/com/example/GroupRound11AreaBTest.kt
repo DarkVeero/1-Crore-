@@ -38,11 +38,13 @@ class GroupRound11AreaBTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
     }
 
     @After
     fun tearDown() {
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
     }
 
@@ -250,6 +252,7 @@ class GroupRound11AreaBTest {
     @Test
     fun futureLedgerDays_preservedInStorageExcludedFromDisplay() =
         runBlocking {
+            TestAuthSeed.signIn()
             val futureKey = today.plusDays(30).toString()
             GroupRepository.upsertGroupLocally(context, group())
             GroupRepository.adjustMainGroupCount(

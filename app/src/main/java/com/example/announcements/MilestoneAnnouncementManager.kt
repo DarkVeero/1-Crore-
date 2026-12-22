@@ -227,9 +227,19 @@ object MilestoneAnnouncementManager {
                     continue
                 }
                 val canonical = canonicalMilestoneId(id)
+                // Cluster A fix: add BEFORE the dirty
+                // check. The old `canonical != id ||
+                // !normalized.add(canonical)` short-
+                // circuited on exactly the legacy entries
+                // normalisation exists for, so the add
+                // never ran and a legacy completion read
+                // back as NO completions (milestone
+                // re-showed).
+                val added = canonical != null &&
+                    normalized.add(canonical)
                 if (canonical == null ||
                     canonical != id ||
-                    !normalized.add(canonical)
+                    !added
                 ) {
                     dirty = true
                 }

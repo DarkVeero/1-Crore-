@@ -8,6 +8,7 @@ import androidx.room.RawQuery
 import androidx.room.Transaction
 import androidx.sqlite.db.SimpleSQLiteQuery
 import androidx.sqlite.db.SupportSQLiteQuery
+import com.example.qa.BookRepository
 
 // Round 36 Area C (C1): every TRIM below carries an
 // explicit char set. SQLite's bare TRIM removes ONLY
@@ -235,47 +236,90 @@ fun buildAudienceDarjaQuery(
     // leading '^', so no range or negation
     // can form; folded letters/digits only,
     // so no '*' / '?' can leak in either.
-    fun sequencePattern(word: String): String? {
-        val folded = stripArabicDiacritics(
+    fun foldedWord(word: String): String =
+        stripArabicDiacritics(
             word.lowercase(java.util.Locale.ROOT)
         ).filter { it.isLetterOrDigit() }
+    // Accent twins of the shared fold's
+    // Latin table (stripArabicDiacritics),
+    // both cases — LOWER folds neither.
+    val accents = mapOf(
+        'a' to "āáàâäãåĀÁÀÂÄÃÅ",
+        'e' to "ēéèêëĒÉÈÊË",
+        'i' to "īíìîïĪÍÌÎÏı",
+        'o' to "ōóòôöõŌÓÒÔÖÕ",
+        'u' to "ūúùûüŪÚÙÛÜ",
+        's' to "ṣṢşŞ",
+        't' to "ṭṬ",
+        'd' to "ḍḌ",
+        'h' to "ḥḤ",
+        'z' to "ẓẒ",
+        'n' to "ñÑ",
+        'c' to "çÇ",
+        'g' to "ğĞ"
+    )
+    val variantLetters = "ہیےکاآأإٱئ"
+    fun letterPattern(c: Char): String = when {
+        c in variantLetters -> "*"
+        // ؤ / ٶ fold to و.
+        c == 'و' -> "[وؤٶ]"
+        c in 'a'..'z' -> "[" + c +
+            ('A' + (c - 'a')) +
+            ('\uFF41' + (c - 'a')) +
+            ('\uFF21' + (c - 'a')) +
+            accents[c].orEmpty() + "]"
+        c in '0'..'9' -> "[" + c +
+            ('\uFF10' + (c - '0')) +
+            ('\u06F0' + (c - '0')) +
+            ('\u0660' + (c - '0')) + "]"
+        else -> c.toString()
+    }
+    fun sequencePattern(word: String): String? {
+        val folded = foldedWord(word)
         if (folded.isEmpty()) return null
-        val variantLetters = "ہیےکاآأإٱئ"
-        // Accent twins of the shared fold's
-        // Latin table (stripArabicDiacritics),
-        // both cases — LOWER folds neither.
-        val accents = mapOf(
-            'a' to "āáàâäãåĀÁÀÂÄÃÅ",
-            'e' to "ēéèêëĒÉÈÊË",
-            'i' to "īíìîïĪÍÌÎÏı",
-            'o' to "ōóòôöõŌÓÒÔÖÕ",
-            'u' to "ūúùûüŪÚÙÛÜ",
-            's' to "ṣṢşŞ",
-            't' to "ṭṬ",
-            'd' to "ḍḌ",
-            'h' to "ḥḤ",
-            'z' to "ẓẒ",
-            'n' to "ñÑ",
-            'c' to "çÇ",
-            'g' to "ğĞ"
-        )
         return "*" + folded.map { c ->
-            when {
-                c in variantLetters -> "*"
-                // ؤ / ٶ fold to و.
-                c == 'و' -> "[وؤٶ]"
-                c in 'a'..'z' -> "[" + c +
-                    ('A' + (c - 'a')) +
-                    ('\uFF41' + (c - 'a')) +
-                    ('\uFF21' + (c - 'a')) +
-                    accents[c].orEmpty() + "]"
-                c in '0'..'9' -> "[" + c +
-                    ('\uFF10' + (c - '0')) +
-                    ('\u06F0' + (c - '0')) +
-                    ('\u0660' + (c - '0')) + "]"
-                else -> c.toString()
-            }
+            letterPattern(c)
         }.joinToString("*") + "*"
+    }
+    // Cluster C (R56/R58-R61): the same
+    // letter sequence ANCHORED to the
+    // whole stored audience — no leading
+    // / trailing wildcard. "taalibain"
+    // anchored-matches the boys word
+    // taalibain itself, while the girls
+    // word طالبات never anchored-matches
+    // the boys word طالب (it ends ت,
+    // the pattern ends ب), so a genuine
+    // girls row is not read as boys.
+    fun anchoredSequencePattern(
+        word: String
+    ): String? {
+        val folded = foldedWord(word)
+        if (folded.isEmpty()) return null
+        return folded.map { c ->
+            // A variant letter is a CLASS
+            // here, never the sequence
+            // pattern's bare '*': طلبہ
+            // anchored as ط*ل*ب** matched
+            // the genuine girls audience
+            // طَالِبَات whole (the trailing
+            // '*' swallowed ات), and بچے
+            // likewise matched بچیاں. The
+            // class carries every spelling
+            // the shared fold unifies to
+            // that letter.
+            when (c) {
+                'ہ' -> "[\u06C1\u0647\u0629" +
+                    "\u06C3\u06C2\u06C0]"
+                'ی' -> "[\u06CC\u064A\u0649\u0677]"
+                'ے' -> "[\u06D2\u06D3]"
+                'ک' -> "[\u06A9\u0643]"
+                'ا' -> "[\u0627\u0622\u0623\u0625" +
+                    "\u0671\u0626\u0678\u0675" +
+                    "\u0672\u0673]"
+                else -> letterPattern(c)
+            }
+        }.joinToString("*")
     }
     fun sequenceClause(words: List<String>): String {
         val clauses = mutableListOf<String>()
@@ -362,6 +406,85 @@ fun buildAudienceDarjaQuery(
             "keywordsText LIKE ?"
         }
     }
+    // Cluster C (R56/R58-R61): the
+    // subsequence fetch leaked the
+    // OPPOSITE gender's exact rows into
+    // this fetch — the girls synonym
+    // taliba is a subsequence of the
+    // boys audience taalibain /
+    // taalibaan / talibaan, طالبہ of
+    // طالبوں, بچیاں of بچوں — so a
+    // girls darja fetch carried boys
+    // rows (the exact judge after the
+    // fetch dropped them, but they
+    // spent the bounded fetch limit
+    // and the DAO contract itself was
+    // wrong). A SINGLE-TOKEN stored
+    // audience that anchored-matches
+    // an opposite-gender word and does
+    // not exactly name a requested
+    // word is not fetched. Everything
+    // else keeps the broader fetch
+    // exactly as before: separator
+    // compounds (boys/girls, general
+    // girls), mark-interleaved forms
+    // (طالب‌ات, طَالِبَات — the mark is
+    // a non-letter, so the single-token
+    // guard stands down), both-forms
+    // and blank-audience keyword rows
+    // all still reach the exact judge.
+    // The opposite table is the ONE
+    // shared synonym table, read from
+    // BookRepository so it cannot drift
+    // from parse/filter.
+    val oppositeWords = when (
+        audience.lowercase(java.util.Locale.ROOT)
+    ) {
+        "girls" -> BookRepository.BOYS_AUDIENCE_WORDS
+        "boys" -> BookRepository.GIRLS_AUDIENCE_WORDS
+        else -> emptyList()
+    }
+    val oppositePatterns = oppositeWords
+        .mapNotNull { anchoredSequencePattern(it) }
+        .distinct()
+    val requestedExact = (
+        foldedSynonyms + foldedWord(audience)
+        ).filter { it.isNotEmpty() }.distinct()
+    val oppositeExclusionClause = if (
+        oppositePatterns.isEmpty() ||
+        requestedExact.isEmpty()
+    ) {
+        "1 = 1"
+    } else {
+        // Single-token guard: no character
+        // outside the letter/digit ranges
+        // the audience words use (Latin +
+        // accents, Arabic-script blocks,
+        // fullwidth). A separator or mark
+        // anywhere stands the exclusion
+        // down (see above).
+        args.add(
+            "*[^a-zA-Z0-9" +
+                "\u00C0-\u024F\u0600-\u06FF" +
+                "\u0750-\u077F\u08A0-\u08FF" +
+                "\uFB50-\uFDFF\uFE70-\uFEFF" +
+                "\uFF10-\uFF19\uFF21-\uFF3A" +
+                "\uFF41-\uFF5A]*"
+        )
+        args.addAll(oppositePatterns)
+        args.addAll(requestedExact)
+        "NOT (audience IS NOT NULL AND " +
+            "TRIM(audience, $trimChars) " +
+            "NOT GLOB ? AND (" +
+            oppositePatterns.joinToString(" OR ") {
+                "LOWER(TRIM(audience, $trimChars))" +
+                    " GLOB ?"
+            } + ") AND " +
+            "LOWER(TRIM(audience, $trimChars)) " +
+            "NOT IN (" +
+            requestedExact.joinToString(",") { "?" } +
+            "))"
+    }
     args.add(limit)
     return SimpleSQLiteQuery(
         "SELECT * FROM local_books WHERE " +
@@ -379,7 +502,8 @@ fun buildAudienceDarjaQuery(
             // never reached this stage at all.
             "((audience IS NULL OR " +
             "TRIM(audience, $trimChars) = '') AND " +
-            "($keywordClause))) " +
+            "($keywordClause))) AND " +
+            oppositeExclusionClause + " " +
             "ORDER BY CASE WHEN createdAtMillis " +
             "BETWEEN 946684800000 AND 4102444800000 " +
             "THEN createdAtMillis ELSE 0 END DESC " +

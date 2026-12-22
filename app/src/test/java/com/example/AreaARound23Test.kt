@@ -107,7 +107,8 @@ class AreaARound23Test {
                 SubmitAttemptWrapper(
                     actionLabel = "Save",
                     attemptEnabled = !saveEnabled,
-                    testTag = "save_custom_counter_button"
+                    testTag = "save_custom_counter_button",
+                    onAttempt = { attempts++ }
                 ) {
                     // Round 24 F1: enabled pill with
                     // disabled styling, tap = attempt.

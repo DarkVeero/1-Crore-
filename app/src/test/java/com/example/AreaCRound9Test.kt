@@ -61,6 +61,15 @@ class AreaCRound9Test {
         AnnouncementScheduleStore.resetForTest(context)
         AnnouncementHistoryStore.resetForTest(context)
         WidgetAndFloatingBridge.setActiveUserId(context, "u_a")
+        // POST_NOTIFICATIONS is denied by default at
+        // SDK 33+ in Robolectric; without the grant
+        // canDeliverNotification() refuses every tray
+        // post and the live controls below can never
+        // post (Round 1/2 tests grant it the same way).
+        Shadows.shadowOf(context as android.app.Application)
+            .grantPermissions(
+                android.Manifest.permission.POST_NOTIFICATIONS
+            )
     }
 
     @After

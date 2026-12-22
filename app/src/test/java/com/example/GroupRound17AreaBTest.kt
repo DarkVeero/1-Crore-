@@ -48,6 +48,7 @@ class GroupRound17AreaBTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
         context.getSharedPreferences("pending_invite", Context.MODE_PRIVATE)
             .edit().clear().commit()
@@ -55,6 +56,7 @@ class GroupRound17AreaBTest {
 
     @After
     fun tearDown() {
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
         context.getSharedPreferences("pending_invite", Context.MODE_PRIVATE)
             .edit().clear().commit()
@@ -102,6 +104,7 @@ class GroupRound17AreaBTest {
     // AlreadyInCloud, so no blind overwrite.
     @Test
     fun backupRestore_soleCreatorOwesCreateAndInvite() {
+        TestAuthSeed.signIn()
         val restored = GroupRepository.restoreGroupsFromBackup(
             context, "a", listOf(group())
         )
@@ -129,6 +132,7 @@ class GroupRound17AreaBTest {
     // A non-creator member owes nothing.
     @Test
     fun backupRestore_multiMemberCreatorInviteBackoffOnly() {
+        TestAuthSeed.signIn()
         val multi = group(
             members = listOf(member("a"), member("b")),
             owners = listOf("a", "b")

@@ -42,6 +42,7 @@ class GroupRound13AreaBTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
         context.getSharedPreferences("pending_invite", Context.MODE_PRIVATE)
             .edit().clear().commit()
@@ -49,6 +50,7 @@ class GroupRound13AreaBTest {
 
     @After
     fun tearDown() {
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
         context.getSharedPreferences("pending_invite", Context.MODE_PRIVATE)
             .edit().clear().commit()
@@ -294,10 +296,21 @@ class GroupRound13AreaBTest {
         val g = group()
         GroupRepository.upsertGroupLocally(context, g)
         val futureKey = today.plusDays(3).toString()
-        GroupRepository.restoreGroupDailyLedgerFromBackup(
-            context, "a", mapOf(g.id to mapOf(futureKey to 50L))
-        )
+        // Seed the future ledger day with a future-dated tap.
+        // (restoreGroupDailyLedgerFromBackup now refuses
+        // signed-out at the Round 29 actor fence, and this
+        // Robolectric session has no signed-in Firebase user;
+        // the restore path itself is not under test here.)
+        runBlocking {
+            GroupRepository.adjustMainGroupCount(
+                context, "a", "a", g.id, 50L,
+                todayDateKey = futureKey
+            ).getOrThrow()
+        }
         prefs().edit()
+            // The seeding tap also marked the group dirty; that
+            // is not the pending state under test.
+            .remove("dirty_group_sync_ids")
             .putStringSet(
                 "pending_mirror_sync_ids", setOf("${g.id}|a")
             )
@@ -330,7 +343,13 @@ class GroupRound13AreaBTest {
     // P3: legacy invalid invite code blocks sharing.
     @Test
     fun share_invalidLegacyCodeBlocked() = runBlocking {
+        // Signed-in member + local copy: membership verifies
+        // first (Round 18/26), then the invalid code blocks.
+        TestAuthSeed.signIn()
         for (bad in listOf("ABC2", "ABC2345", "ABC-23", "ABC23/")) {
+            GroupRepository.upsertGroupLocally(
+                context, group(inviteCode = bad)
+            )
             val outcome = GroupRepository.launchMergedWhatsAppInvite(
                 context, group(inviteCode = bad)
             )
@@ -447,6 +466,7 @@ class GroupRound13AreaBTest {
     // an older backup restores nothing and dirties nothing.
     @Test
     fun backupRestore_dirtyMirrorBaselines() {
+        TestAuthSeed.signIn()
         val backup = group(
             members = listOf(
                 member("a", lifetime = 10L),

@@ -416,19 +416,24 @@ class AreaCRound33Test {
                 endAtMillis = now + day,
                 updatedAtMillis = version
             )
+        // Recorded stamps stay in the past: a future
+        // recordedAt clamps to the real now on write
+        // (Round 36 Area C C6), so now+60s/now+120s
+        // could never read back as written.
         AnnouncementHistoryStore.recordAnnouncement(
             context, "u1", item("New", now),
-            AnnouncementHistoryStore.STATUS_SHOWN, now
+            AnnouncementHistoryStore.STATUS_SHOWN,
+            now - 180_000L
         )
         AnnouncementHistoryStore.recordAnnouncement(
             context, "u1", item("Old", now - day),
             AnnouncementHistoryStore.STATUS_DISMISSED,
-            now + 60_000L
+            now - 60_000L
         )
         var entry = AnnouncementHistoryStore
             .getHistoryNewestFirst(context, "u1").single()
         assertEquals("New", entry.announcement.title)
-        assertEquals(now, entry.recordedAtMillis)
+        assertEquals(now - 180_000L, entry.recordedAtMillis)
         assertEquals(
             AnnouncementHistoryStore.STATUS_SHOWN, entry.status
         )
@@ -436,12 +441,12 @@ class AreaCRound33Test {
         AnnouncementHistoryStore.recordAnnouncement(
             context, "u1", item("Newer", now + day),
             AnnouncementHistoryStore.STATUS_ACTED,
-            now + 120_000L
+            now - 30_000L
         )
         entry = AnnouncementHistoryStore
             .getHistoryNewestFirst(context, "u1").single()
         assertEquals("Newer", entry.announcement.title)
-        assertEquals(now + 120_000L, entry.recordedAtMillis)
+        assertEquals(now - 30_000L, entry.recordedAtMillis)
     }
 
     // P4-4: topic rows match a pre-trim / differently

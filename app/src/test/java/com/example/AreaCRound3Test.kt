@@ -158,7 +158,7 @@ class AreaCRound3Test {
             "category":" General "}],
             "notes":[{"id":"n1","title":"Notes","type":" Notes "}],
             "books":[{"id":"b1","title":"Book","type":"BOOK"}]}"""
-        assertTrue(LocalDataSync.importStarterData(db, okJson, manifestFile(), allowZeroCounts = true)))
+        assertTrue(LocalDataSync.importStarterData(db, okJson, manifestFile(), allowZeroCounts = true))
         assertEquals(1, db.localBookDao().countByType("notes"))
         assertEquals(1, db.localBookDao().countNonNotes())
         assertTrue(LocalDataSync.isStarterReady(db))
@@ -168,12 +168,12 @@ class AreaCRound3Test {
             "category":"durood"}],
             "notes":[{"id":"n2","title":"Notes","type":"notes"}],
             "books":[{"id":"b2","title":"Book","type":"book"}]}"""
-        assertFalse(LocalDataSync.importStarterData(db, mismatch, manifestFile(14), allowZeroCounts = true)))
+        assertFalse(LocalDataSync.importStarterData(db, mismatch, manifestFile(14), allowZeroCounts = true))
         // Notes-array row typed as book rejects.
         val mismatch2 = """{"qa":[{"id":"q3","question":"Q","answer":"A"}],
             "notes":[{"id":"n3","title":"Notes","type":"book"}],
             "books":[{"id":"b3","title":"Book","type":"book"}]}"""
-        assertFalse(LocalDataSync.importStarterData(db, mismatch2, manifestFile(14), allowZeroCounts = true)))
+        assertFalse(LocalDataSync.importStarterData(db, mismatch2, manifestFile(14), allowZeroCounts = true))
         // Meta never bumped by the rejected imports.
         assertEquals(13, db.localDataMetaDao().getMeta(LocalDataSync.KEY_STARTER)?.version)
     }
@@ -183,7 +183,7 @@ class AreaCRound3Test {
         // Books but no notes, none on phone: reject, no meta bump.
         val json = """{"qa":[{"id":"q1","question":"Q","answer":"A"}],
             "books":[{"id":"b1","title":"Book","type":"book"}]}"""
-        assertFalse(LocalDataSync.importStarterData(db, json, manifestFile(), allowZeroCounts = true)))
+        assertFalse(LocalDataSync.importStarterData(db, json, manifestFile(), allowZeroCounts = true))
         assertNull(db.localDataMetaDao().getMeta(LocalDataSync.KEY_STARTER))
         assertNull(db.localDataMetaDao().getMeta(LocalDataSync.KEY_BOOKS))
         assertFalse(LocalDataSync.isStarterReady(db))

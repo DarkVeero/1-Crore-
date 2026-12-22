@@ -136,8 +136,11 @@ class GroupRound5AreaBTest {
         assertEquals(0L, parsed.serverTotalCount)
         assertEquals(0L, parsed.createdAtMillis)
         assertEquals(0L, parsed.updatedAtMillis)
-        assertEquals(5, parsed.ownerUserIds.size)
-        assertEquals(parsed.ownerUserIds.distinct(), parsed.ownerUserIds)
+        // Round 6 Area B: owners are filtered to
+        // actual members BEFORE the cap — ghost
+        // owners c..f cannot crowd out or ride
+        // along; only member owners a, b stand.
+        assertEquals(listOf("a", "b"), parsed.ownerUserIds)
     }
 
     // P1: a member with no members[] row gets a SYNTHESIZED

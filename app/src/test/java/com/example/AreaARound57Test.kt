@@ -2,7 +2,6 @@ package com.example
 
 import android.content.Context
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.ui.test.assertExists
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -52,8 +51,10 @@ class AreaARound57Test {
             assertTrue(
                 isInvisibleFormatCodePoint(mark[0].code)
             )
+            // Round 61: embedded invisible space-
+            // converts in the name predicate.
             assertEquals(
-                "Noor",
+                "No or",
                 stripInvisibleNameChars("No${mark}or")
             )
             assertEquals(

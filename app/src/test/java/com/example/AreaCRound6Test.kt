@@ -257,10 +257,20 @@ class AreaCRound6Test {
             MilestoneAnnouncementManager.getCompletedMilestoneIds(context, "u1")
         )
         // Written back — storage itself is canonical now.
+        // Cluster A reclassify (stale leg, proof): Round 42
+        // segmented the completed key — the write-back lands
+        // on completed_milestones_v2_<segment> and REMOVES
+        // the legacy key, so the old assert (canonical set
+        // under the legacy key) contradicts the current
+        // storage contract. Assert the v2 slot + legacy gone.
         assertEquals(
             setOf("milestone_100000"),
-            prefs.getStringSet("completed_milestones_u1", emptySet())
+            prefs.getStringSet(
+                MilestoneAnnouncementManager.completedKey("u1"),
+                emptySet()
+            )
         )
+        assertFalse(prefs.contains("completed_milestones_u1"))
 
         // Stored schedule copy under the legacy id reloads canonical.
         AnnouncementScheduleStore.saveAnnouncement(context, item(id = "milestone_0100000"))

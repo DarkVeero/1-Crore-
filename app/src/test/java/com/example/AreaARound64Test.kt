@@ -25,9 +25,13 @@ import org.junit.Test
 import java.time.LocalDate
 import java.time.YearMonth
 import java.util.Date
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 // Round 64 Area A regression tests (written, not
 // run here — Gradle is blocked in this cell).
+// Triage C: org.json / SettingsScreen clinit need Android shadows.
+@RunWith(RobolectricTestRunner::class)
 class AreaARound64Test {
 
     // F1: global total / user / updated /

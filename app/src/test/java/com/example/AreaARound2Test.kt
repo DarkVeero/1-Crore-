@@ -123,7 +123,13 @@ class AreaARound2Test {
             CustomCounterEntity(
                 id = "keep", userId = userId, name = "Keep", targetCount = 100L,
                 currentCount = 80L, pendingSync = true, isManualEdit = true,
-                lastSyncedCount = 70L
+                lastSyncedCount = 70L,
+                // Triage A (round-2): explicit old stamp
+                // like the day row — the entity default
+                // (now) is NEWER than the backup stamp,
+                // so the reduction guard correctly kept
+                // the local 80 over the backup 90.
+                updatedAtMillis = 1_700_000_000_000L
             )
         )
         db.customCounterDao().upsertCounter(
@@ -138,11 +144,17 @@ class AreaARound2Test {
                 targetCount = 100L, currentCount = 9L
             )
         )
+        // Round 6 reduction guard: a stamp-less backup
+        // keeps the local manual edit. Carry newer
+        // backup evidence so the restore applies.
+        val exportedAt = System.currentTimeMillis()
         val backup = """
-            {"app":"1 Crore","version":2,
-             "dailyCounts":[{"dateKey":"$today","count":600}],
+            {"app":"1 Crore","version":2,"exportedAtMillis":$exportedAt,
+             "dailyCounts":[{"dateKey":"$today","count":600,
+               "updatedAtMillis":${exportedAt - 1000}}],
              "customCounters":[
-               {"id":"keep","name":"Keep","targetCount":100,"currentCount":90},
+               {"id":"keep","name":"Keep","targetCount":100,"currentCount":90,
+                "updatedAtMillis":${exportedAt - 1000}},
                {"id":"gone","name":"Gone","targetCount":100,"currentCount":5},
                {"id":"foreign","name":"Foreign","targetCount":100,"currentCount":99}
              ]}
@@ -238,19 +250,17 @@ class AreaARound2Test {
         } catch (expected: IllegalArgumentException) {
             assertTrue(expected.message!!.contains(today))
         }
-        // Export future day beyond the +2d timezone allowance
-        // (Round 4 Area A P3): loud failure. Tomorrow itself is a
-        // legitimate day on a timezone-ahead phone and exports fine.
+        // Export future day beyond the +2d timezone
+        // allowance: Round 46 partitions invalid-
+        // identity rows out counted (kept on phone,
+        // warned) instead of failing the whole export.
         val future = LocalDate.now().plusDays(3).toString()
-        try {
-            BackupCodec.encode(
-                null,
-                listOf(DailyCountEntity(userId = "u", dateKey = future, count = 5L))
-            )
-            fail("encode of future day should throw")
-        } catch (expected: IllegalArgumentException) {
-            assertTrue(expected.message!!.contains(future))
-        }
+        val futureOutcome = BackupCodec.encodeWithOutcome(
+            null,
+            listOf(DailyCountEntity(userId = "u", dateKey = future, count = 5L))
+        )
+        assertEquals(1, futureOutcome.skippedInvalidDays)
+        assertFalse(futureOutcome.json.contains(future))
 
         // Bounded read.
         val small = BackupCodec.readBackupTextBounded(
@@ -371,6 +381,10 @@ class AreaARound2Test {
     // sign-out then sign-in shows nothing of the previous user.
     @Test
     fun widgetCacheRefusesWrongUser() {
+        // Triage C: Round 3 guard refuses caching when
+        // FirebaseAuth is initialized with no user.
+        // This test exercises the stored-identity path.
+        FirebaseApp.getApps(context).forEach { it.delete() }
         val userA = "r2a_widget_a"
         val userB = "r2a_widget_b"
         WidgetAndFloatingBridge.setActiveUserId(context, userA)

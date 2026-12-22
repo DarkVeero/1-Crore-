@@ -47,6 +47,7 @@ class GroupRound14AreaBTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
         context.getSharedPreferences("pending_invite", Context.MODE_PRIVATE)
             .edit().clear().commit()
@@ -57,6 +58,7 @@ class GroupRound14AreaBTest {
 
     @After
     fun tearDown() {
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
         context.getSharedPreferences("pending_invite", Context.MODE_PRIVATE)
             .edit().clear().commit()
@@ -375,11 +377,17 @@ class GroupRound14AreaBTest {
     // legacy code still reports invalid first.
     @Test
     fun share_blockedNotMemberAndInvalidCode() = runBlocking {
+        // Signed in as "a" but no local copy yet: not a member.
+        TestAuthSeed.signIn()
         assertEquals(
             ShareInviteOutcome.BlockedNotMember,
             GroupRepository.launchMergedWhatsAppInvite(
                 context, group(), "a"
             )
+        )
+        // Member with a local copy: the invalid code blocks.
+        GroupRepository.upsertGroupLocally(
+            context, group(inviteCode = "ABC2")
         )
         assertEquals(
             ShareInviteOutcome.BlockedInvalidCode,

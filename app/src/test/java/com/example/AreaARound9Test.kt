@@ -53,7 +53,7 @@ class AreaARound9Test {
         FirebaseAuth.getInstance().signOut()
         WidgetAndFloatingBridge.resetForTest(context)
         GroupRepository.resetForTest(context)
-        ReminderScheduler.resetForTest(context)
+        runBlocking { ReminderScheduler.resetForTest(context) }
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
@@ -119,7 +119,30 @@ class AreaARound9Test {
             attachCalls++
             ({ })
         }
+        // Triage C (round-2, previously unrun):
+        // hold the delete in-flight — offline it
+        // otherwise fail-restores inline on
+        // Main.immediate before the during-delete
+        // asserts run (listener already back).
+        // The open-refresh job is in the delete's
+        // cancel+join snapshot; blocking its hook
+        // (non-cancellable IO latch wait) parks
+        // the delete at the join until released.
+        val refreshEntered = CountDownLatch(1)
+        val releaseRefresh = CountDownLatch(1)
+        val firstRefresh =
+            java.util.concurrent.atomic.AtomicBoolean(true)
         viewModel.groupSingleRefreshHook = { groupId ->
+            if (firstRefresh.compareAndSet(true, false)) {
+                kotlinx.coroutines.withContext(
+                    kotlinx.coroutines.Dispatchers.IO
+                ) {
+                    refreshEntered.countDown()
+                    releaseRefresh.await(
+                        10L, TimeUnit.SECONDS
+                    )
+                }
+            }
             GroupRepository.getGroupById(context, groupId)
         }
         viewModel.groupBatchFlushHook = { _, _ -> }
@@ -129,6 +152,10 @@ class AreaARound9Test {
             ShadowLooper.idleMainLooper()
             viewModel.openGroupDetail(group.id)
             ShadowLooper.idleMainLooper()
+            assertTrue(
+                "open refresh must be in flight",
+                refreshEntered.await(5L, TimeUnit.SECONDS)
+            )
             assertEquals(1, attachCalls)
             assertEquals(1, viewModel.getOpenGroupListenerCountForTest())
 
@@ -179,6 +206,7 @@ class AreaARound9Test {
             assertTrue("export must refuse during delete", exportRefused)
 
             // Failed (offline) delete restores the listener.
+            releaseRefresh.countDown()
             val deadline = System.currentTimeMillis() + 5_000L
             while ((viewModel.getOpenGroupListenerCountForTest() != 1 ||
                     WidgetAndFloatingBridge.isDeletionInProgress(context, userId)) &&

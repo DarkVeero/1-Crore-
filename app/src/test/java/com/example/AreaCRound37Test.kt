@@ -158,7 +158,13 @@ class AreaCRound37Test {
             .getAnnouncementShownTimestamps(context, "u1", "ann2")
         assertTrue(read.size <= 50)
         assertEquals(read.distinct(), read)
-        assertTrue(read.all { it <= now })
+        // Future stamps clamp to the READ-time now
+        // (after the captured `now`); still far below
+        // the stored now+1day stamps.
+        assertTrue(
+            read.all { it <= System.currentTimeMillis() }
+        )
+        assertTrue(read.all { it < now + 86_400_000L })
 
         // A far-future lastSeen version stamp does not
         // suppress a show-once announcement forever.
@@ -197,19 +203,27 @@ class AreaCRound37Test {
         )
 
         // Prune: per-account cap, other account kept,
-        // corrupt evictee preserved.
+        // corrupt evictee preserved. Records live
+        // under the segmented v2 keys since Round 42
+        // — prune judges those, so the fixture writes
+        // those (legacy keys only read-migrate).
         val editor = prefs.edit()
         repeat(205) { i ->
             editor.putString(
-                "ann_state_userA_ann$i",
+                AnnouncementFrequencyStore
+                    .stateKey("userA", "ann$i"),
                 JSONObject()
                     .put("lastShownAtMillis", now - 10_000L + i)
                     .toString()
             )
         }
-        editor.putString("ann_state_userA_corrupt", "junk")
+        val corruptKey = AnnouncementFrequencyStore
+            .stateKey("userA", "corrupt")
+        editor.putString(corruptKey, "junk")
+        val keepKey = AnnouncementFrequencyStore
+            .stateKey("userB", "keep")
         editor.putString(
-            "ann_state_userB_keep",
+            keepKey,
             JSONObject()
                 .put("lastSeenVersionMillis", now - 1_000L)
                 .toString()
@@ -218,14 +232,17 @@ class AreaCRound37Test {
         AnnouncementFrequencyStore.pruneFrequencyRecords(
             context, "userA"
         )
+        val ownPrefix = "ann_state_v2_" +
+            AnnouncementFrequencyStore
+                .userKeySegment("userA") + "_"
         val ownKeys = prefs.all.keys.filter {
-            it.startsWith("ann_state_userA_") &&
+            it.startsWith(ownPrefix) &&
                 "#corrupt_raw" !in it
         }
         assertTrue(ownKeys.size <= 200)
-        assertTrue("ann_state_userB_keep" in prefs.all.keys)
+        assertTrue(keepKey in prefs.all.keys)
         assertTrue(
-            "ann_state_userA_corrupt#corrupt_raw" in prefs.all.keys
+            "$corruptKey#corrupt_raw" in prefs.all.keys
         )
     }
 
@@ -288,15 +305,22 @@ class AreaCRound37Test {
                 "a".repeat(1_501), data
             )
         )
-        assertNull(
-            AnnouncementParser.parseFromFcmData(
+        // Round 40 Area C (NEW6): an invalid primary
+        // alias does not reject the FCM parse — it
+        // falls through to the deterministic push_
+        // mint, so the over-bound id itself never
+        // lands in any store.
+        val fcmOverBound = AnnouncementParser
+            .parseFromFcmData(
                 null, null, null,
                 mapOf(
                     "announcementId" to "a".repeat(1_501),
                     "title" to "T", "body" to "B"
                 )
             )
-        )
+        assertNotNull(fcmOverBound)
+        assertTrue(fcmOverBound!!.id.startsWith("push_"))
+        assertTrue(fcmOverBound.id.length <= 1_500)
         assertEquals(
             "",
             fcmRetractAnnouncementId(
@@ -678,10 +702,17 @@ class AreaCRound37Test {
             MilestoneAnnouncementManager
                 .getCompletedMilestoneIds(context, "u2")
         )
+        // Round 42 Area C (F25): the shrunk set writes
+        // back under the segmented v2 key and the
+        // legacy slot is dropped, not rewritten.
         @Suppress("UNCHECKED_CAST")
-        val stored = prefs.all["completed_milestones_u2"]
-            as Set<String>
+        val stored = prefs.all[
+            MilestoneAnnouncementManager.completedKey("u2")
+        ] as Set<String>
         assertEquals(setOf("milestone_1000000"), stored)
+        assertFalse(
+            "completed_milestones_u2" in prefs.all.keys
+        )
     }
 
     // F11c: negative retry attempts clamp instead of

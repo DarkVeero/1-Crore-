@@ -467,7 +467,12 @@ class AreaCRound43Test {
         }
         val merged = AnnouncementHistoryStore
             .mergeWithCloudAnnouncements(
-                local, emptyList(), emptySet(), now
+                // Null cloud = offline refresh:
+                // local entries stay (an empty
+                // cloud list means the cloud
+                // says every published entry is
+                // gone, so merge drops them).
+                local, null, emptySet(), now
             )
         assertEquals("hist_599", merged.first().announcement.id)
         assertEquals(100, merged.size)

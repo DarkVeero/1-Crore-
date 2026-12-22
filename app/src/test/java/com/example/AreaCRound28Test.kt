@@ -32,6 +32,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -137,9 +138,11 @@ class AreaCRound28Test {
                 "go https://example.com/a-b_c~d%20e?q=1&r=2#frag end"
             )
         )
-        // No blanket non-ASCII ban: an Urdu path stays whole.
+        // No blanket non-ASCII ban: an Urdu path stays
+        // whole — opened in its percent-encoded form
+        // (Round 40 Area C NEW9), never truncated.
         assertEquals(
-            listOf("https://example.com/اردو"),
+            listOf("https://example.com/%D8%A7%D8%B1%D8%AF%D9%88"),
             linkUrls("go https://example.com/اردو end")
         )
     }
@@ -399,6 +402,16 @@ class AreaCRound28Test {
         )
         val store = androidx.lifecycle.ViewModelStore()
         store.put("r28_update_tap_vm", vm)
+        // uiState is WhileSubscribed — without a
+        // collector the statusMessage never emits
+        // into uiState.value (same fix as
+        // AreaARound11Test, commit b307098).
+        val uiScope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.Dispatchers.Main
+        )
+        val uiCollector = uiScope.launch {
+            vm.uiState.collect { }
+        }
         try {
             val item = AnnouncementItem(
                 id = "r28_update_ann",
@@ -420,6 +433,7 @@ class AreaCRound28Test {
                     "Could not check for updates. Please try again."
             }
         } finally {
+            uiCollector.cancel()
             store.clear()
         }
     }

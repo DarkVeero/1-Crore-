@@ -207,8 +207,10 @@ class AreaCRound29Test {
             listOf("https://example.com:8080/x"),
             linkUrls("see https://example.com:8080/x end")
         )
+        // Round 40 Area C (NEW9): the opened form is
+        // percent-encoded; the path is never truncated.
         assertEquals(
-            listOf("https://example.com/اردو"),
+            listOf("https://example.com/%D8%A7%D8%B1%D8%AF%D9%88"),
             linkUrls("go https://example.com/اردو end")
         )
     }

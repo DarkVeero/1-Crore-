@@ -15,6 +15,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.DuroodRepository
@@ -49,6 +50,7 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import java.time.LocalDate
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -126,7 +128,14 @@ class AreaARound28Test {
     @Test
     fun overlayBubbleAccessibility() {
         val bubble = OneCroreFloatingBubbleView(context)
-        bubble.layout(0, 0, 200, 200)
+        // Triage C (round-2): attach the view — an
+        // unattached View.post() queues the click
+        // runnable until attach, so idleMainLooper
+        // alone never fired the touch tap.
+        composeTestRule.setContent {
+            AndroidView(factory = { bubble })
+        }
+        composeTestRule.waitForIdle()
         assertTrue(bubble.isClickable)
 
         bubble.updateFromState(
@@ -166,6 +175,8 @@ class AreaARound28Test {
         val up = MotionEvent.obtain(0L, 50L, MotionEvent.ACTION_UP, 50f, 50f, 0)
         bubble.dispatchTouchEvent(down)
         bubble.dispatchTouchEvent(up)
+        // Triage C: View posts the click runnable.
+        ShadowLooper.idleMainLooper()
         down.recycle()
         up.recycle()
         assertEquals(2, taps)
@@ -721,6 +732,9 @@ class AreaARound28Test {
         val vm = viewModel(userId)
         val store = androidx.lifecycle.ViewModelStore()
         store.put("r28_cap_vm", vm)
+        val uiCollector = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.Dispatchers.Main.immediate
+        ).launch { vm.uiState.collect { } }
         try {
             var vibrations = 0
             vm.onAddCustomAmount(5L) { vibrations++ }
@@ -753,6 +767,7 @@ class AreaARound28Test {
             assertEquals(before.updatedAtMillis, after.updatedAtMillis)
             assertEquals(before.pendingSync, after.pendingSync)
         } finally {
+            uiCollector.cancel()
             store.clear()
         }
     }

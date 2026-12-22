@@ -17,11 +17,11 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
-import androidx.compose.ui.test.onNode
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -41,6 +41,7 @@ import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.OneCroreTheme
 import com.example.update.AppUpdateInfo
 import com.example.widget.WidgetAndFloatingBridge
+import com.google.firebase.FirebaseApp
 import java.time.LocalDate
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -88,6 +89,11 @@ class AreaARound27Test {
         ).allowMainThreadQueries().build()
         try {
             FloatingCounterManager.resetForTest(context)
+            // Triage C: an earlier class may have left
+            // FirebaseApp initialized with no signed-in
+            // user; hasRealUserId then refuses the pill.
+            // This class never initializes Firebase.
+            FirebaseApp.getApps(context).forEach { it.delete() }
             WidgetAndFloatingBridge.setActiveUserId(
                 context, "u_r27_bubble"
             )
@@ -302,10 +308,19 @@ class AreaARound27Test {
                 "Expand December 2026"
             ).fetchSemanticsNodes().size
         )
+        // Triage C: touch injection failed on this
+        // node in Robolectric; invoke the same
+        // OnClick semantics action TalkBack uses.
+        // Round-2: the header Row is not merged, so
+        // the clickable node only exists in the
+        // unmerged tree (CI finder error said so).
         composeTestRule.onNode(
             hasClickAction() and
-                hasAnyDescendant(hasText("December 2026"))
-        ).performClick()
+                hasAnyDescendant(hasText("December 2026")),
+            useUnmergedTree = true
+        ).performSemanticsAction(
+            androidx.compose.ui.semantics.SemanticsActions.OnClick
+        )
         assertEquals(1, headerClicks)
 
         val dayRow =
@@ -322,16 +337,23 @@ class AreaARound27Test {
                 .config[SemanticsActions.OnClick].label
         )
         // Pencil icon: visual only, no click action, and no
-        // duplicate contentDescription node.
-        composeTestRule.onNodeWithTag("edit_day_2026-12-14")
-            .assertHasNoClickAction()
+        // duplicate contentDescription node. The pencil sits
+        // inside the merged clickable row, so its tag only
+        // exists in the unmerged tree (CI finder error,
+        // round 3 — same shape as the header above).
+        composeTestRule.onNodeWithTag(
+            "edit_day_2026-12-14", useUnmergedTree = true
+        ).assertHasNoClickAction()
         assertEquals(
             0,
             composeTestRule.onAllNodesWithContentDescription(
                 "Edit count for Yesterday · 14 Dec 2026"
             ).fetchSemanticsNodes().size
         )
-        dayRow.performClick()
+        // Same Robolectric touch-injection limit as the
+        // header above: activate via the OnClick semantics
+        // action TalkBack uses.
+        dayRow.performSemanticsAction(SemanticsActions.OnClick)
         assertEquals(1, edits)
     }
 
@@ -390,6 +412,15 @@ class AreaARound27Test {
     // counters" text announce as buttons.
     @Test
     fun homeCounterRowAndViewAllAreButtons() {
+        // Triage C (round-2, previously unrun):
+        // HomeScreen eagerly builds QaRepository,
+        // whose Firestore instance requires an
+        // initialized FirebaseApp (the real app
+        // initializes it at startup; this class
+        // deletes leftover apps in another test).
+        if (FirebaseApp.getApps(context).isEmpty()) {
+            FirebaseApp.initializeApp(context)
+        }
         var viewAllClicks = 0
         val counters = (1..11).map { i ->
             CustomCounterEntity(

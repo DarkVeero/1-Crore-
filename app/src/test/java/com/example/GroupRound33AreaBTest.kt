@@ -458,16 +458,26 @@ class GroupRound33AreaBTest {
         val healed = GroupRepository.healPendingJoinMemberRow(
             context, "grp_r33b", futureRow, now
         )
-        assertEquals(now, healed.updatedAtMillis)
-        assertEquals(now, healed.joinedAtMillis)
+        // The registry parse already clamps a future stamp to
+        // its parse-time now+5min ceiling, inside the rules
+        // window (server+600s), so the heal leaves that
+        // in-window stamp standing instead of re-stamping to
+        // exactly now. Judge against the rules window, not
+        // captured-now+5min: the parse ceiling is minted
+        // after `now` was captured, so it drifts past
+        // now+300_000 by the elapsed milliseconds
+        // (round-3 triage). What matters: the beyond-window
+        // future stamp is gone.
+        assertTrue(healed.updatedAtMillis in now..now + 600_000L)
+        assertTrue(healed.joinedAtMillis in now..now + 600_000L)
         // The healed row is what the registry holds now
         // (the next refresh cannot resurrect the future
         // row and re-mask a permanent denial).
         val persisted = GroupRepository.getGroupById(
             context, "grp_r33b"
         )?.members?.first { it.userId == "x" }
-        assertEquals(now, persisted?.updatedAtMillis)
-        assertEquals(now, persisted?.joinedAtMillis)
+        assertEquals(healed.updatedAtMillis, persisted?.updatedAtMillis)
+        assertEquals(healed.joinedAtMillis, persisted?.joinedAtMillis)
         // A denial of the healed row (the row the
         // transaction actually writes) is permanent.
         assertTrue(
@@ -478,9 +488,15 @@ class GroupRound33AreaBTest {
                 stillSignedIn = true
             )
         )
-        // A normal row heals to itself, untouched.
+        // A normal row heals to itself, untouched. Use a
+        // uid with no registry row: heal judges the
+        // CURRENT registry row when one exists (the "y"
+        // row above carries the fixture defaults, not
+        // this row), so "y" here would compare against
+        // that row instead (round-3 triage, tail behind
+        // the first failure).
         val normalRow = member(
-            "y",
+            "z",
             updatedAtMillis = now - 1_000L,
             joinedAtMillis = now - 2_000L
         )

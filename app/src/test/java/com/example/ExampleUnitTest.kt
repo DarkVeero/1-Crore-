@@ -22,10 +22,35 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.AfterClass
+import org.junit.BeforeClass
 import org.junit.Test
 import java.time.LocalDate
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 
 class ExampleUnitTest {
+
+    companion object {
+        // GoogleAuthHelper's file-level signOutScope is built on
+        // Dispatchers.Main.immediate at class-init; a plain JVM unit
+        // test has no Android Main looper, so install Unconfined as
+        // Main before any test touches that file (the two Google
+        // sign-in classifier tests died in <clinit> without it).
+        @BeforeClass
+        @JvmStatic
+        fun installMainDispatcher() {
+            kotlinx.coroutines.Dispatchers.setMain(
+                kotlinx.coroutines.Dispatchers.Unconfined
+            )
+        }
+
+        @AfterClass
+        @JvmStatic
+        fun resetMainDispatcher() {
+            kotlinx.coroutines.Dispatchers.resetMain()
+        }
+    }
 
     // Owner bug 15 Dec 2026 (JNDDR6): old-build member mirrored 106
     // personal today into member_history while members[] group counts
@@ -508,8 +533,16 @@ class ExampleUnitTest {
             "315 users",
             com.example.data.GlobalStatsCache.formatUsersLine(315L)
         )
+        // Cluster A round 2 reclassification (stale, not
+        // a regression): "Updates every hour" predates
+        // the owner-ordered 30-minute cache (30 Nov,
+        // a9d004b) and the Fix 160/215 server-age prefix.
+        // The deliberate current line is asserted exact
+        // in fixRun14Task1_homeHeader_unitFormatting and
+        // two Home render tests; at exactly 2h the line
+        // is the stale warning instead.
         assertEquals(
-            "Updates every hour",
+            "Updated 1m ago · Updates every 30 minutes",
             com.example.data.GlobalStatsCache.formatSubtitleLine(
                 isOnline = true,
                 fetchedAtMillis = now,
@@ -521,8 +554,8 @@ class ExampleUnitTest {
             fetchedAtMillis = now,
             nowMillis = now + 2 * 3_600_000L
         )
-        assertTrue(offlineSubtitle.contains("Updates every hour"))
         assertTrue(offlineSubtitle.contains("Updated 2h ago"))
+        assertTrue(offlineSubtitle.contains("may be out of date"))
     }
 
     @Test
@@ -906,7 +939,17 @@ class ExampleUnitTest {
         // name). Missing files, HTML error pages, and a bare PK header with no
         // manifest are all rejected; only a real APK passes.
         val tempDir = java.nio.file.Files.createTempDirectory("apk_validation_test").toFile()
-        val context: android.content.Context = androidx.test.core.app.ApplicationProvider.getApplicationContext()
+        // Plain JVM unit test: no instrumentation / Robolectric
+        // context exists. isValidApkFile only touches the context
+        // AFTER a file passes the ZIP+manifest check, which none
+        // of these rejection fixtures do, so an uninitialised
+        // ContextWrapper stands in for the never-read parameter.
+        val unsafeField = sun.misc.Unsafe::class.java
+            .getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafe = unsafeField.get(null) as sun.misc.Unsafe
+        val context = unsafe.allocateInstance(
+            android.content.ContextWrapper::class.java
+        ) as android.content.Context
         try {
             val missingFile = java.io.File(tempDir, "missing.apk")
             assertEquals(false, com.example.update.AppUpdateManager.isValidApkFile(context, missingFile))
@@ -970,13 +1013,15 @@ class ExampleUnitTest {
         assertEquals(1558L, stringDoc?.totalCount)
         assertEquals(6L, stringDoc?.userCount)
 
-        // Fresh cache within 1 hour skips server refresh, whereas after 1 hour it refreshes
+        // Fresh cache within the 30-minute TTL (user order
+        // 30 Nov 2026) skips server refresh; at 30 minutes it
+        // refreshes.
         assertEquals(
             false,
-            com.example.data.GlobalStatsCache.shouldFetchFromServer(liveNumeric, t0 + 59L * 60L * 1000L, isOnline = true)
+            com.example.data.GlobalStatsCache.shouldFetchFromServer(liveNumeric, t0 + 29L * 60L * 1000L, isOnline = true)
         )
         assertTrue(
-            com.example.data.GlobalStatsCache.shouldFetchFromServer(liveNumeric, t0 + 60L * 60L * 1000L, isOnline = true)
+            com.example.data.GlobalStatsCache.shouldFetchFromServer(liveNumeric, t0 + 30L * 60L * 1000L, isOnline = true)
         )
     }
 
@@ -1320,11 +1365,11 @@ class ExampleUnitTest {
     @Test
     fun run7Task1_milestoneParserAndThresholds_parsesSentMilestonesBuildsTwoTypesAndCrossesOnly1LakhAnd10Lakh() {
         assertEquals(
-            listOf(100_000L, 1_000_000L),
+            listOf(100_000L, 1_000_000L, 10_000_000L),
             com.example.announcements.MilestoneAnnouncementManager.THRESHOLDS
         )
 
-        // Only 1 Lakh (100,000) and 10 Lakh (1,000,000) thresholds trigger
+        // 1 Lakh, 10 Lakh and 1 Crore thresholds trigger
         assertTrue(com.example.announcements.MilestoneAnnouncementManager.crossedMilestones(99_999L).isEmpty())
         assertEquals(
             listOf(100_000L),
@@ -1337,6 +1382,10 @@ class ExampleUnitTest {
         assertEquals(
             listOf(100_000L, 1_000_000L),
             com.example.announcements.MilestoneAnnouncementManager.crossedMilestones(1_000_000L)
+        )
+        assertEquals(
+            listOf(100_000L, 1_000_000L, 10_000_000L),
+            com.example.announcements.MilestoneAnnouncementManager.crossedMilestones(10_000_000L)
         )
 
         // Parses sentMilestones in numeric, string, or map forms from stats/global
@@ -1393,9 +1442,16 @@ class ExampleUnitTest {
         val firestoreMap = urgentDoc!!.toFirestoreMap()
         assertEquals(true, firestoreMap["isUrgent"])
 
+        // A Firestore read never contains the write map's
+        // FieldValue.delete() sentinels (the field is simply
+        // absent server-side); strip them to simulate the doc
+        // as read back, or the parser rightly reads the
+        // sentinel-bearing alias fields as deleted/inactive.
         val roundTripFirestore = com.example.announcements.AnnouncementParser.parseAnnouncementDocument(
             id = "run8_urgent_doc",
-            data = firestoreMap
+            data = firestoreMap.filterValues {
+                it !is com.google.firebase.firestore.FieldValue
+            }
         )
         assertTrue(roundTripFirestore?.isUrgent == true)
 
@@ -1458,6 +1514,11 @@ class ExampleUnitTest {
     @Test
     fun run9Task1_groupCalculationsAndIsolation_sumsMainTotalsRanksMembersBuildsInviteAndCelebrations() {
         val today = LocalDate.of(2026, 11, 17)
+        // weeklyTopThree judges against the CURRENT ISO week, so
+        // the fixture rows must carry this week's key (a stale /
+        // blank weeklyDateKey reads as 0 weekly by design).
+        val currentWeekKey =
+            com.example.groups.GroupLogic.currentIsoWeekKey()
         val todayKey = today.toString()
         val yesterdayKey = today.minusDays(1).toString()
 
@@ -1468,7 +1529,8 @@ class ExampleUnitTest {
                 todayCount = 1_200L,
                 todayDateKey = todayKey,
                 lifetimeTotalCount = 35_000L,
-                weeklyCount = 9_500L
+                weeklyCount = 9_500L,
+                weeklyDateKey = currentWeekKey
             ),
             com.example.groups.GroupMemberProgress(
                 userId = "u_a",
@@ -1476,7 +1538,8 @@ class ExampleUnitTest {
                 todayCount = 4_500L,
                 todayDateKey = todayKey,
                 lifetimeTotalCount = 70_000L,
-                weeklyCount = 15_000L
+                weeklyCount = 15_000L,
+                weeklyDateKey = currentWeekKey
             ),
             com.example.groups.GroupMemberProgress(
                 userId = "u_c",
@@ -1484,7 +1547,8 @@ class ExampleUnitTest {
                 todayCount = 900L,
                 todayDateKey = yesterdayKey, // stale date -> 0 today
                 lifetimeTotalCount = 15_000L,
-                weeklyCount = 3_000L
+                weeklyCount = 3_000L,
+                weeklyDateKey = currentWeekKey
             ),
             com.example.groups.GroupMemberProgress(
                 userId = "u_d",
@@ -1492,7 +1556,8 @@ class ExampleUnitTest {
                 todayCount = 500L,
                 todayDateKey = todayKey,
                 lifetimeTotalCount = 5_000L,
-                weeklyCount = 1_000L
+                weeklyCount = 1_000L,
+                weeklyDateKey = currentWeekKey
             )
         )
 
@@ -1734,15 +1799,32 @@ class ExampleUnitTest {
             com.example.groups.GroupRepository.groupFirestoreMapForTest(group)
         )
         assertNotNull(parsed)
-        // Identity: the parsed group is the group that was written.
-        assertEquals(group, parsed)
+        // Identity: the parsed group is the group that was written,
+        // apart from each member's verbatim rawFirestoreRow (Round 20
+        // Area B P2: the cloud row rides along so an unchanged row
+        // re-emits byte-identical and never enters the changed-row
+        // diff). Strip that local-only carrier, then identity holds.
+        assertTrue(
+            parsed!!.members.all { it.rawFirestoreRow != null }
+        )
+        assertEquals(
+            group,
+            parsed.copy(
+                members = parsed.members.map {
+                    it.copy(rawFirestoreRow = null)
+                }
+            )
+        )
         // The rules-relevant shape: same members, same order, same
         // memberIds — a reorder alone would deny the transaction.
         assertEquals(
             group.members.map { it.userId },
             parsed?.members?.map { it.userId }
         )
-        assertEquals(group.members, parsed?.members)
+        assertEquals(
+            group.members,
+            parsed?.members?.map { it.copy(rawFirestoreRow = null) }
+        )
         assertEquals(group.effectiveOwnerUserIds(), parsed?.effectiveOwnerUserIds())
         assertEquals(group.serverTotalCount, parsed?.serverTotalCount)
         // And the second serialisation is stable — no drift on re-write.
@@ -1829,7 +1911,10 @@ class ExampleUnitTest {
         assertEquals("0", zeroSpec.totalFormatted)
         assertEquals("0.00%", zeroSpec.percentFormatted)
         assertEquals(0f, zeroSpec.progressFraction, 0.0001f)
-        assertEquals(UpdateConfig.UPDATE_VERSION_URL, zeroSpec.downloadUrl)
+        // Fix 248: the spec never invents the version.json URL;
+        // a null download URL stays empty (the share caller
+        // supplies the Drive APK link).
+        assertEquals("", zeroSpec.downloadUrl)
 
         val fiftyKSpec = com.example.update.AppUpdateManager.buildProgressShareCardSpec(
             todayCount = 1_200L,
@@ -1854,10 +1939,10 @@ class ExampleUnitTest {
         assertEquals("125,000", spec125k.totalFormatted)
         assertEquals("1.25%", spec125k.percentFormatted)
         assertEquals(0.0125f, spec125k.progressFraction, 0.0001f)
-        assertEquals(UpdateConfig.UPDATE_VERSION_URL, spec125k.downloadUrl)
+        assertEquals("", spec125k.downloadUrl)
         assertTrue(spec125k.shareCaptionText.contains("Today: 2,600"))
         assertTrue(spec125k.shareCaptionText.contains("Total: 125,000 / 10,000,000 (1.25%)"))
-        assertTrue(spec125k.shareCaptionText.contains(UpdateConfig.UPDATE_VERSION_URL))
+        assertFalse(spec125k.shareCaptionText.contains(UpdateConfig.UPDATE_VERSION_URL))
 
         val oneMillionSpec = com.example.update.AppUpdateManager.buildProgressShareCardSpec(
             todayCount = 5_000L,
@@ -1894,9 +1979,18 @@ class ExampleUnitTest {
         assertFalse(groupInviteDefault.contains("http://"))
         assertTrue(groupInviteDefault.contains("https://gen-lang-client-0318050933.firebaseapp.com/join/HALQA1"))
         assertFalse(groupInviteDefault.contains("onecrore.app"))
+        // No raw URL / override / cached APK URL: empty, never
+        // the version.json URL (Fix 248). The Drive share link
+        // the caller passes resolves to itself.
         assertEquals(
-            UpdateConfig.UPDATE_VERSION_URL,
+            "",
             com.example.update.AppUpdateManager.resolveEffectiveShareDownloadUrl(null)
+        )
+        assertEquals(
+            UpdateConfig.SHARE_APP_DOWNLOAD_URL,
+            com.example.update.AppUpdateManager.resolveEffectiveShareDownloadUrl(
+                UpdateConfig.SHARE_APP_DOWNLOAD_URL
+            )
         )
 
         // 3. Verify Simple progress text share remains completely unchanged
@@ -1914,44 +2008,40 @@ class ExampleUnitTest {
 
     @Test
     fun v11LogoSplash_introSequenceOrderTotalUnder2sAndStaticFallbacksMatchSpec() {
-        // 1. Sequence order: tile -> dot -> '1' -> body+tasbeeh -> footer credit -> ring spin -> black wave wipe -> home settle -> complete
+        // 1. Sequence order (current spec): frame-0 tile (dot/'1'/
+        // body/credit already present) -> ring spin -> black wave
+        // wipe -> complete. The staggered dot/one/body/footer
+        // stages are retired (0ms each).
         assertEquals(
             listOf(
                 com.example.ui.screens.SplashIntroStage.TILE_READY,
-                com.example.ui.screens.SplashIntroStage.DOT_DROP,
-                com.example.ui.screens.SplashIntroStage.ONE_REVEAL,
-                com.example.ui.screens.SplashIntroStage.BODY_TASBEEH_REVEAL,
-                com.example.ui.screens.SplashIntroStage.FOOTER_CREDIT,
                 com.example.ui.screens.SplashIntroStage.RING_SPIN,
                 com.example.ui.screens.SplashIntroStage.WAVE_WIPE,
-                com.example.ui.screens.SplashIntroStage.HOME_SETTLE,
                 com.example.ui.screens.SplashIntroStage.COMPLETE
             ),
             com.example.ui.screens.SplashIntroSpec.ORDERED_STAGES
         )
 
-        // 2. Exact timing breakdown fits strictly within <= 1500ms hard cap
-        assertEquals(150, com.example.ui.screens.SplashIntroSpec.DOT_DROP_DURATION_MS)
-        assertEquals(150, com.example.ui.screens.SplashIntroSpec.ONE_REVEAL_DURATION_MS)
-        assertEquals(200, com.example.ui.screens.SplashIntroSpec.BODY_TASBEEH_DURATION_MS)
-        assertEquals(150, com.example.ui.screens.SplashIntroSpec.FOOTER_CREDIT_DURATION_MS)
-        assertEquals(200, com.example.ui.screens.SplashIntroSpec.RING_SPIN_DURATION_MS)
+        // 2. Exact timing: 40ms hold + 560ms ring + 300ms wave =
+        // 900ms total, strictly <= 1000ms.
+        assertEquals(0, com.example.ui.screens.SplashIntroSpec.DOT_DROP_DURATION_MS)
+        assertEquals(0, com.example.ui.screens.SplashIntroSpec.ONE_REVEAL_DURATION_MS)
+        assertEquals(0, com.example.ui.screens.SplashIntroSpec.BODY_TASBEEH_DURATION_MS)
+        assertEquals(0, com.example.ui.screens.SplashIntroSpec.FOOTER_CREDIT_DURATION_MS)
+        assertEquals(40, com.example.ui.screens.SplashIntroSpec.START_HOLD_MS)
+        assertEquals(560, com.example.ui.screens.SplashIntroSpec.RING_SPIN_DURATION_MS)
         assertEquals(300, com.example.ui.screens.SplashIntroSpec.WAVE_WIPE_DURATION_MS)
-        assertEquals(350, com.example.ui.screens.SplashIntroSpec.HOME_SETTLE_DURATION_MS)
-        assertEquals(1500, com.example.ui.screens.SplashIntroSpec.TOTAL_INTRO_DURATION_MS)
-        assertTrue(com.example.ui.screens.SplashIntroSpec.TOTAL_INTRO_DURATION_MS <= 1500)
+        assertEquals(0, com.example.ui.screens.SplashIntroSpec.HOME_SETTLE_DURATION_MS)
+        assertEquals(900, com.example.ui.screens.SplashIntroSpec.TOTAL_INTRO_DURATION_MS)
+        assertTrue(com.example.ui.screens.SplashIntroSpec.TOTAL_INTRO_DURATION_MS <= 1000)
         assertEquals("Rza Mudasir Attari", com.example.ui.screens.SplashIntroSpec.CREDIT_NAME)
 
         // Stage mapping matches each millisecond window cleanly
         assertEquals(com.example.ui.screens.SplashIntroStage.TILE_READY, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(0f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.DOT_DROP, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(75f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.ONE_REVEAL, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(200f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.BODY_TASBEEH_REVEAL, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(400f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.FOOTER_CREDIT, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(575f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.RING_SPIN, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(750f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.WAVE_WIPE, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(1000f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.HOME_SETTLE, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(1300f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.COMPLETE, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(1500f))
+        assertEquals(com.example.ui.screens.SplashIntroStage.TILE_READY, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(40f))
+        assertEquals(com.example.ui.screens.SplashIntroStage.RING_SPIN, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(320f))
+        assertEquals(com.example.ui.screens.SplashIntroStage.WAVE_WIPE, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(750f))
+        assertEquals(com.example.ui.screens.SplashIntroStage.COMPLETE, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(900f))
 
         // 3. Reduce Motion & Low-RAM static fallback rules
         assertFalse(com.example.ui.screens.SplashIntroSpec.shouldUseStaticSplashLogo(reduceMotion = false, isLowRam = false))
@@ -2143,8 +2233,18 @@ class ExampleUnitTest {
         assertEquals("7.50%", addedGroup.progressPercentFormatted)
         assertEquals(listOf("u2", "u1"), addedGroup.rankedMembers("2026-11-18").map { it.userId })
 
+        // Round 3 Area B P2-11: the stored serverTotalCount is
+        // never trusted — the total recomputes from members, so
+        // a corrupt -50 server total cannot zero the group.
         val reducedGroup = addedGroup.copy(serverTotalCount = -50L)
-        assertEquals(0L, reducedGroup.effectiveGroupTotal)
+        assertEquals(7_500L, reducedGroup.effectiveGroupTotal)
+        // Negative member lifetimes clamp at zero per member.
+        val negativeGroup = addedGroup.copy(
+            members = addedGroup.members.map {
+                it.copy(lifetimeTotalCount = -100L)
+            }
+        )
+        assertEquals(0L, negativeGroup.effectiveGroupTotal)
     }
 
     @Test
@@ -2223,11 +2323,13 @@ class ExampleUnitTest {
             threshold = com.example.announcements.MilestoneAnnouncementManager.MILESTONE_TEN_LAKH,
             nowMillis = 1_797_300_000_000L
         )
-        assertTrue(tenLakhAnn.body.startsWith("مَا شَاءَ اللَّهُ!"))
+        assertTrue(tenLakhAnn.body.startsWith("مَاشَاءَ اللّٰهُ!"))
         assertFalse(tenLakhAnn.body.contains("MashaAllah", ignoreCase = true))
 
+        // Round 4 Area C: only real thresholds build — a custom
+        // 500k threshold is refused, the 1 Crore one builds.
         val customMilestoneAnn = com.example.announcements.MilestoneAnnouncementManager.buildMilestoneAnnouncement(
-            threshold = 500_000L,
+            threshold = com.example.announcements.MilestoneAnnouncementManager.MILESTONE_ONE_CRORE,
             nowMillis = 1_797_300_000_000L
         )
         assertTrue(customMilestoneAnn.body.startsWith("الْحَمْدُ لِلَّهِ!"))
@@ -2354,7 +2456,7 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun fixRun8Task2_rootTabNavigationPolicy_neverSavesOrRestoresNestedSubRoutes() {
+    fun fixRun8Task2_rootTabNavigationPolicy_savesAndRestoresTabState() {
         val routes = com.example.ui.AppTab.entries.map { it.route }
         assertEquals(listOf("home", "counter", "history", "stats", "settings"), routes)
 
@@ -2367,8 +2469,12 @@ class ExampleUnitTest {
         com.example.ui.AppTab.entries.forEach { tab ->
             val spec = com.example.ui.resolveRootTabNavigationSpec(tab.route)
             assertEquals(tab.route, spec.route)
-            assertFalse(spec.saveStateOnLeave)
-            assertFalse(spec.restoreStateOnEnter)
+            // Fix 116 (Round 6 U-6-P2-1): tab state is saved on
+            // leave and restored on enter (scroll/dialogs/forms
+            // survive a tab switch); nested sub-routes are still
+            // not root tabs.
+            assertTrue(spec.saveStateOnLeave)
+            assertTrue(spec.restoreStateOnEnter)
             assertTrue(spec.launchSingleTop)
         }
     }
@@ -2395,7 +2501,9 @@ class ExampleUnitTest {
         )
         assertFalse(noCredGeneric.isCancelled)
         assertTrue(noCredGeneric.shouldAttemptFallback)
-        assertTrue(noCredGeneric.message.contains("SHA-1"))
+        // A clean no-credential failure is not a config issue:
+        // the user-facing message carries no SHA-1/config blame.
+        assertFalse(noCredGeneric.message.contains("SHA-1"))
 
         val providerConfig = com.example.ui.auth.classifyGoogleSignInException(
             androidx.credentials.exceptions.GetCredentialProviderConfigurationException("Missing provider")
@@ -2572,18 +2680,21 @@ class ExampleUnitTest {
 
     @Test
     fun fixRun12Task1_coldStart_timelineIsSnappyFrameZeroPresentRingSpinsImmediatelyAndWaveRises() {
-        // 1. Whole cold-start splash runs ~0.55s and strictly <= 1.0s max
+        // Current spec (SplashScreen.kt): frame-0 tile held 40ms,
+        // ring spins 560ms (40..600), wave wipes 300ms (600..900),
+        // 900ms total, strictly <= 1.0s.
         assertEquals(0, com.example.ui.screens.SplashIntroSpec.DOT_DROP_DURATION_MS)
         assertEquals(0, com.example.ui.screens.SplashIntroSpec.ONE_REVEAL_DURATION_MS)
         assertEquals(0, com.example.ui.screens.SplashIntroSpec.BODY_TASBEEH_DURATION_MS)
         assertEquals(0, com.example.ui.screens.SplashIntroSpec.FOOTER_CREDIT_DURATION_MS)
-        assertEquals(250, com.example.ui.screens.SplashIntroSpec.RING_SPIN_DURATION_MS)
+        assertEquals(40, com.example.ui.screens.SplashIntroSpec.START_HOLD_MS)
+        assertEquals(560, com.example.ui.screens.SplashIntroSpec.RING_SPIN_DURATION_MS)
         assertEquals(300, com.example.ui.screens.SplashIntroSpec.WAVE_WIPE_DURATION_MS)
         assertEquals(0, com.example.ui.screens.SplashIntroSpec.HOME_SETTLE_DURATION_MS)
-        assertEquals(550, com.example.ui.screens.SplashIntroSpec.TOTAL_INTRO_DURATION_MS)
+        assertEquals(900, com.example.ui.screens.SplashIntroSpec.TOTAL_INTRO_DURATION_MS)
         assertTrue(com.example.ui.screens.SplashIntroSpec.TOTAL_INTRO_DURATION_MS in 400..1000)
 
-        // 2. Stage sequence: frame-0 ready -> immediate ring spin -> rising black wave -> complete
+        // Stage sequence: frame-0 ready -> ring spin -> rising black wave -> complete
         assertEquals(
             listOf(
                 com.example.ui.screens.SplashIntroStage.TILE_READY,
@@ -2594,13 +2705,14 @@ class ExampleUnitTest {
             com.example.ui.screens.SplashIntroSpec.ORDERED_STAGES
         )
         assertEquals(com.example.ui.screens.SplashIntroStage.TILE_READY, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(0f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.RING_SPIN, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(1f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.RING_SPIN, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(125f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.WAVE_WIPE, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(250f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.WAVE_WIPE, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(400f))
-        assertEquals(com.example.ui.screens.SplashIntroStage.COMPLETE, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(550f))
+        assertEquals(com.example.ui.screens.SplashIntroStage.TILE_READY, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(40f))
+        assertEquals(com.example.ui.screens.SplashIntroStage.RING_SPIN, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(41f))
+        assertEquals(com.example.ui.screens.SplashIntroStage.RING_SPIN, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(320f))
+        assertEquals(com.example.ui.screens.SplashIntroStage.WAVE_WIPE, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(600f))
+        assertEquals(com.example.ui.screens.SplashIntroStage.WAVE_WIPE, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(750f))
+        assertEquals(com.example.ui.screens.SplashIntroStage.COMPLETE, com.example.ui.screens.SplashIntroSpec.stageForElapsedMs(900f))
 
-        // 3. Frame 0 already renders dot, '1', body+tasbeeh, and credit at full 1f (no staggered blank wait)
+        // Frame 0 already renders dot, '1', body+tasbeeh, and credit at full 1f (no staggered blank wait)
         val frame0 = com.example.ui.screens.SplashIntroSpec.frameValuesForElapsedMs(0f)
         assertEquals(1f, frame0.dotT, 0.0001f)
         assertEquals(1f, frame0.oneT, 0.0001f)
@@ -2609,22 +2721,19 @@ class ExampleUnitTest {
         assertEquals(0f, frame0.ringT, 0.0001f)
         assertEquals(0f, frame0.waveProgress, 0.0001f)
 
-        // 4. Ring spins immediately from t > 0 while wave remains 0 until 250ms, then rises 250..550ms
-        val frameEarlyRing = com.example.ui.screens.SplashIntroSpec.frameValuesForElapsedMs(50f)
+        // Ring spins from 40ms while wave remains 0 until 600ms, then rises 600..900ms
+        val frameEarlyRing = com.example.ui.screens.SplashIntroSpec.frameValuesForElapsedMs(320f)
         assertTrue(frameEarlyRing.ringT > 0f && frameEarlyRing.ringT < 1f)
         assertEquals(0f, frameEarlyRing.waveProgress, 0.0001f)
 
-        val frameMidWave = com.example.ui.screens.SplashIntroSpec.frameValuesForElapsedMs(400f)
+        val frameMidWave = com.example.ui.screens.SplashIntroSpec.frameValuesForElapsedMs(750f)
         assertEquals(1f, frameMidWave.ringT, 0.0001f)
         assertTrue(frameMidWave.waveProgress > 0f && frameMidWave.waveProgress < 1f)
 
-        val frameDone = com.example.ui.screens.SplashIntroSpec.frameValuesForElapsedMs(550f)
+        val frameDone = com.example.ui.screens.SplashIntroSpec.frameValuesForElapsedMs(900f)
         assertEquals(1f, frameDone.ringT, 0.0001f)
         assertEquals(1f, frameDone.waveProgress, 0.0001f)
     }
-
-    // Round 1 Area A: a tap after another phone's manual correction
-    // (before syncing it) must not resurrect the corrected-away count.
     @Test
     fun manualCorrection_tapAfterCorrectionDoesNotResurrectDailyOrCustom() {
         val t = 1_794_800_000_000L

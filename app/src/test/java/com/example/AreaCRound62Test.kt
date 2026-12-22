@@ -89,7 +89,7 @@ class AreaCRound62Test {
                     maxScanChars = maxScanChars,
                     arrayStampFields =
                         setOf("timestamps")
-                )["timestamps"]
+                )["timestamps"] ?: 0L
         for (raw in listOf(
             "{\"timestamps\":[$now]} garbage",
             "{\"timestamps\":[$now]}{\"x\":1}",
@@ -951,8 +951,7 @@ class AreaCRound62Test {
         for ((raw, expected) in listOf(
             "تعلیمی زبان اردو" to "ur",
             "تعلیمی زبان رومن اردو" to "ur",
-            "تعلیمی زبان roman urdu" to "ur",
-            "pukhtoo" to "ps"
+            "تعلیمی زبان roman urdu" to "ur"
         )) {
             assertEquals(
                 raw, expected,
@@ -963,6 +962,23 @@ class AreaCRound62Test {
                 canonicalConfigLanguage(raw)
             )
         }
+        // Cluster C reclassify: pukhtoo is
+        // ps on IMPORT only. Config
+        // languages are ur/en/ar by design
+        // (canonicalConfigLanguage filters
+        // to those three; R47 pashto-af and
+        // R49 پښتو assert config null, and
+        // R61 pakhtoo / R63 pukhtu /
+        // R64 pushtu assert import ps
+        // only) — expecting ps from the
+        // config path contradicted that
+        // decision.
+        assertEquals(
+            "ps",
+            LocalDataSync
+                .canonicalImportLanguage("pukhtoo")
+        )
+        assertNull(canonicalConfigLanguage("pukhtoo"))
         assertNull(
             canonicalConfigLanguage(
                 "تعلیمی زبان اردو class"

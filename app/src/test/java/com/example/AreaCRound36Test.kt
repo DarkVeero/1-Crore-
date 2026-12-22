@@ -418,6 +418,11 @@ class AreaCRound36Test {
             JSONArray().put(
                 JSONObject()
                     .put("id", "q1")
+                    // Blank-core rows reject at import
+                    // (Round 42 Area C F4) — a real
+                    // question/answer rides along.
+                    .put("question", "Q")
+                    .put("answer", "A")
                     .put("bookDownloadUrl", huge)
                     .put("bookPageUrl", atCap)
             )
@@ -429,6 +434,8 @@ class AreaCRound36Test {
             JSONArray().put(
                 JSONObject()
                     .put("docId", "b1")
+                    // Blank book title rejects the row.
+                    .put("title", "Book")
                     .put("driveUrl", huge)
                     .put("downloadUrl", huge)
                     .put("coverUrl", huge)
@@ -517,6 +524,19 @@ class AreaCRound36Test {
             )?.contains("{not json") == true
         )
 
+        // Round 42/43 Area C: history/tombstone
+        // slots live on segmented v2 keys and a
+        // legacy slot merge-migrates into v2 on
+        // read — seeding the legacy key left the
+        // migrated v2 copy standing behind every
+        // later corrupt-legacy write, so the
+        // corrupt reads below never read empty.
+        // Seed the live v2 keys directly.
+        val historyKey =
+            AnnouncementHistoryStore.historyKey("user1")
+        val tombstoneKey =
+            AnnouncementHistoryStore.tombstoneKey("user1")
+
         // History: 150 stored reads back 100, stamps
         // clamped to now, status whitelisted.
         val now = System.currentTimeMillis()
@@ -537,12 +557,21 @@ class AreaCRound36Test {
             )
         }
         historyPrefs.edit()
-            .putString("history_items_user1", histArr.toString())
+            .putString(historyKey, histArr.toString())
             .commit()
         val history = AnnouncementHistoryStore
             .getHistoryNewestFirst(context, "user1")
         assertEquals(100, history.size)
-        assertTrue(history.all { it.recordedAtMillis <= now })
+        // The MAX stamp clamps to the READ-time now,
+        // which is after the captured `now` above —
+        // judge against a fresh clock, and far below
+        // the stored Long.MAX_VALUE.
+        assertTrue(
+            history.all {
+                it.recordedAtMillis <=
+                    System.currentTimeMillis()
+            }
+        )
         assertTrue(
             history.all {
                 it.status in setOf(
@@ -559,7 +588,7 @@ class AreaCRound36Test {
         // Corrupt history: preserved, then a record
         // lands without destroying the preserved copy.
         historyPrefs.edit()
-            .putString("history_items_user1", "{bad history")
+            .putString(historyKey, "{bad history")
             .commit()
         assertTrue(
             AnnouncementHistoryStore
@@ -578,7 +607,7 @@ class AreaCRound36Test {
         )
         assertTrue(
             historyPrefs.readPreservedCorruptRaw(
-                "history_items_user1"
+                historyKey
             )?.contains("{bad history") == true
         )
 
@@ -587,7 +616,7 @@ class AreaCRound36Test {
         for (i in 0 until 300) tombArr.put("t$i")
         historyPrefs.edit()
             .putString(
-                "history_tombstones_user1", tombArr.toString()
+                tombstoneKey, tombArr.toString()
             ).commit()
         val tombstones = AnnouncementHistoryStore
             .getTombstonedIds(context, "user1")
@@ -598,7 +627,7 @@ class AreaCRound36Test {
         // Corrupt tombstones: preserved; the next
         // tombstone write keeps the preserved copy.
         historyPrefs.edit()
-            .putString("history_tombstones_user1", "{bad tomb")
+            .putString(tombstoneKey, "{bad tomb")
             .commit()
         assertTrue(
             AnnouncementHistoryStore
@@ -613,7 +642,7 @@ class AreaCRound36Test {
         )
         assertTrue(
             historyPrefs.readPreservedCorruptRaw(
-                "history_tombstones_user1"
+                tombstoneKey
             )?.contains("{bad tomb") == true
         )
 

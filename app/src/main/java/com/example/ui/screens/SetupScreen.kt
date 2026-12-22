@@ -28,8 +28,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.semantics.testTag as semanticsTestTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -144,14 +150,26 @@ internal fun submitAttemptContentDescription(
  * wrapper's clickable and the enabled inner pill —
  * two focusable/clickable nodes for one control
  * (keyboard/D-pad landed twice; merged TalkBack
- * semantics hid it). The wrapper is now semantics
- * ONLY (merged content description + testTag, no
- * clickable, no focusable): the inner enabled pill
- * is the sole clickable/focusable node and its
- * Role.Button + OnClick merge up into the labeled
- * node. Callers route the pill's tap to the attempt
- * while invalid, so no onAttempt callback is needed
- * here at all.
+ * semantics hid it).
+ *
+ * Cluster A fix (22 Dec 2026): the Round 25 shape
+ * (semantics-only mergeDescendants wrapper) never
+ * worked — the inner pill is a Material Button, a
+ * merging-semantics boundary, so its Role/OnClick
+ * do NOT merge up into the wrapper. TalkBack heard
+ * "<action>, show what's missing" as a non-actionable
+ * label, then a separate "<action>" button. The
+ * wrapper now clearAndSetSemantics into ONE node
+ * carrying label + text + Role.Button + OnClick
+ * delegating to [onAttempt] (the same attempt the
+ * pill's touch tap routes to). Round 2: clearing
+ * alone left the inner Button's OnClick in the
+ * UNMERGED tree (a merging boundary survives
+ * clearing there), so the attempt-state pill
+ * (BlackPillButton visualDisabled) is now a
+ * semantics-free tap surface — exactly one
+ * clickable node exists in either tree. Touch
+ * still lands on the pill.
  */
 @Composable
 internal fun SubmitAttemptWrapper(
@@ -159,26 +177,25 @@ internal fun SubmitAttemptWrapper(
     attemptEnabled: Boolean,
     modifier: Modifier = Modifier,
     testTag: String? = null,
+    onAttempt: (() -> Unit)? = null,
     content: @Composable () -> Unit
 ) {
     Box(
         modifier = modifier.then(
             if (attemptEnabled) {
-                // Semantics only — NO clickable/focusable
-                // here (Round 25 F5); the inner pill is
-                // the one actionable node.
-                Modifier
-                    .semantics(mergeDescendants = true) {
-                        contentDescription =
-                            submitAttemptContentDescription(actionLabel)
+                Modifier.clearAndSetSemantics {
+                    contentDescription =
+                        submitAttemptContentDescription(actionLabel)
+                    text = AnnotatedString(actionLabel)
+                    role = Role.Button
+                    onClick {
+                        onAttempt?.invoke()
+                        true
                     }
-                    .then(
-                        if (testTag != null) {
-                            Modifier.testTag(testTag)
-                        } else {
-                            Modifier
-                        }
-                    )
+                    if (testTag != null) {
+                        this.semanticsTestTag = testTag
+                    }
+                }
             } else {
                 Modifier
             }
@@ -616,7 +633,8 @@ fun SetupScreen(
                 actionLabel = "Start Journey",
                 attemptEnabled = !startEnabled,
                 modifier = Modifier.fillMaxWidth(),
-                testTag = "setup_start_button"
+                testTag = "setup_start_button",
+                onAttempt = { submitAttempted = true }
             ) {
                 // Round 24 Area A F1: enabled pill with
                 // disabled styling while invalid — its

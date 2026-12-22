@@ -245,7 +245,8 @@ class AreaCRound47Test {
                 )
             )
         // All zeros is 0; 40 significant digits
-        // stays bounded out.
+        // saturates (Round 53 F7), bounded to
+        // now by the cheap judge.
         assertEquals(
             0L,
             AnnouncementHistoryStore
@@ -258,7 +259,7 @@ class AreaCRound47Test {
                 )
             )
         assertEquals(
-            0L,
+            now,
             AnnouncementHistoryStore
                 .cheapHistorySlotRecency(
                     slot(

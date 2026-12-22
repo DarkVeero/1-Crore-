@@ -1781,6 +1781,32 @@ class MainViewModel(
     // base + delta and the delta adds nothing.
     private val optimisticBaseTotalFlow = MutableStateFlow<Long?>(null)
     private val optimisticBaseTodayFlow = MutableStateFlow<Long?>(null)
+    // Cluster A round 4: the floor a counted tap's
+    // optimistic value may not drop below until Room's
+    // persisted total/today catches up to it. The tap
+    // job used to roll the delta back in its finally
+    // as soon as the DAO increment returned — before
+    // Room's invalidation emission carrying the new
+    // total reached this combine — so the shown value
+    // flickered base+1 -> base -> base+1 (CI
+    // 51114272707: the run4 test's wait exited on the
+    // optimistic 2,501, waitForIdle pumped the
+    // rollback, and the assert read the transient
+    // 2,500; pass/fail durations 12.609s/12.865s prove
+    // the re-tap loop never burned its 10s). The floor
+    // is set to base+delta on every tap, held while
+    // the persisted value is still below it, dropped
+    // by one for a tap that definitely did not count
+    // (fence refusal / cap zero-move / DAO throw),
+    // and cleared by the combine once the persisted
+    // value reaches it — or falls below the tap base
+    // (a real reduction: history edit / restore /
+    // sync pull / database-error fallback), which
+    // invalidates the floor instead of pinning a
+    // stale optimistic value over the real total.
+    private val optimisticFloorTotalFlow = MutableStateFlow<Long?>(null)
+    private val optimisticFloorTodayFlow =
+        MutableStateFlow<Pair<LocalDate, Long>?>(null)
     // Latest persisted values the combine has seen; read on the Main thread
     // when a tap snapshots its base (combine + tap both run on Main).
     private var latestPersistedTotal = 0L
@@ -1816,7 +1842,9 @@ class MainViewModel(
         pendingSummaryFlow,
         optimisticTapDeltaFlow,
         optimisticBaseTotalFlow,
-        optimisticBaseTodayFlow
+        optimisticBaseTodayFlow,
+        optimisticFloorTotalFlow,
+        optimisticFloorTodayFlow
     ) { args ->
         val profile = args[0] as UserProfileEntity?
         val days = args[1] as List<DailyCountEntity>
@@ -1826,6 +1854,10 @@ class MainViewModel(
         val optimisticDelta = args[5] as Long
         val optimisticBaseTotal = args[6] as Long?
         val optimisticBaseToday = args[7] as Long?
+        val optimisticFloorTotal = args[8] as Long?
+        @Suppress("UNCHECKED_CAST")
+        val optimisticFloorToday =
+            args[9] as Pair<LocalDate, Long>?
         latestPersistedTotal = total
         latestPersistedToday = todayPair.second
         latestPersistedTodayDate = todayPair.first
@@ -1837,25 +1869,59 @@ class MainViewModel(
         // writer cap) and rendered raw on Home/
         // Counter/Stats. Raw rows / latestPersisted
         // above stay untouched for sync logic.
+        // Cluster A round 4: hold the optimistic floor
+        // until the persisted value reaches it (see
+        // optimisticFloorTotalFlow). A persisted value
+        // below the tap base is a real reduction and
+        // invalidates the floor; settling clears the
+        // flow so the next emission is the plain
+        // persisted value (idempotent across the
+        // combine's collectors, converges in one step).
+        val validFloorTotal = optimisticFloorTotal?.takeIf {
+            optimisticBaseTotal == null || total >= optimisticBaseTotal
+        }
+        if (optimisticFloorTotal != null &&
+            (total >= optimisticFloorTotal || validFloorTotal == null)
+        ) {
+            optimisticFloorTotalFlow.value = null
+        }
+        val validFloorToday = optimisticFloorToday?.takeIf {
+            it.first == todayPair.first &&
+                (optimisticBaseToday == null ||
+                    todayPair.second >= optimisticBaseToday)
+        }
+        if (optimisticFloorToday != null &&
+            (validFloorToday == null ||
+                todayPair.second >= optimisticFloorToday.second)
+        ) {
+            optimisticFloorTodayFlow.value = null
+        }
         val shownTotal = boundedDisplayTotal(
-            if (optimisticDelta > 0 && optimisticBaseTotal != null) {
-                maxOf(total, saturatingAddLong(optimisticBaseTotal, optimisticDelta))
-            } else {
-                total
-            }
+            maxOf(
+                total,
+                validFloorTotal ?: total,
+                if (optimisticDelta > 0 && optimisticBaseTotal != null) {
+                    saturatingAddLong(optimisticBaseTotal, optimisticDelta)
+                } else {
+                    total
+                }
+            )
         )
         val shownToday = boundedDisplayCount(
-            if (optimisticDelta > 0 && optimisticBaseToday != null) {
             // Round 28 Area A F10: the optimistic flash
             // must not show past the 100M cap (a tap at
             // 99,999,999 + a queued second tap showed
             // 100,000,001 for a frame). Total is not
             // clamped — it sums many days.
-                maxOf(todayPair.second, saturatingAddLong(optimisticBaseToday, optimisticDelta))
-                    .coerceAtMost(DuroodRepository.MAX_COUNT)
-            } else {
-                todayPair.second
-            }
+            maxOf(
+                todayPair.second,
+                validFloorToday?.second ?: todayPair.second,
+                if (optimisticDelta > 0 && optimisticBaseToday != null) {
+                    saturatingAddLong(optimisticBaseToday, optimisticDelta)
+                } else {
+                    todayPair.second
+                }
+            ).coerceAtMost(DuroodRepository.MAX_COUNT)
         )
         CountMetrics(
             profile = profile,
@@ -2248,9 +2314,15 @@ class MainViewModel(
                     userId = currentUserId,
                     mainDuroodTotalCount = metrics.total
                 )
-                if (unseenBadge != null) {
-                    pendingMilestoneBadgeFlow.value = unseenBadge
-                }
+                // Cluster A fix: assign even when null. The
+                // old set-only-on-non-null left a pending
+                // celebration stuck after a History edit
+                // dropped the total below the badge (earned
+                // 0, pending tier still showing). The pending
+                // badge is a pure function of total +
+                // celebrated tier, so every metrics emission
+                // recomputes it whole.
+                pendingMilestoneBadgeFlow.value = unseenBadge
                  
             }
         }
@@ -2767,19 +2839,55 @@ class MainViewModel(
             optimisticBaseTodayFlow.value = persistedTodayForTapDate
         }
         optimisticTapDeltaFlow.value += 1L
+        // Cluster A round 4: pin the optimistic floor at
+        // base+delta so the shown value cannot drop back
+        // to the persisted base in the window between
+        // this tap's DAO commit and Room's emission of
+        // the new total (see optimisticFloorTotalFlow).
+        optimisticFloorTotalFlow.value = saturatingAddLong(
+            optimisticBaseTotalFlow.value ?: latestPersistedTotal,
+            optimisticTapDeltaFlow.value
+        )
+        optimisticFloorTodayFlow.value = tapDate to saturatingAddLong(
+            optimisticBaseTodayFlow.value ?: persistedTodayForTapDate,
+            optimisticTapDeltaFlow.value
+        )
         // Round 6 Area A P2: if the queued tap is refused
         // (delete started) or cancelled before running, the
         // optimistic delta is rolled back — it used to leak a
         // phantom +1 on screen forever.
-        fun rollbackOptimisticTap() {
+        // Cluster A round 4: [counted] distinguishes a
+        // tap that landed in the DAO (delta settles, the
+        // floor holds until Room's emission catches up)
+        // from one that definitely did not count (fence
+        // refusal, cap zero-move, DAO throw — the floor
+        // drops by this tap's +1 with the delta).
+        fun settleOptimisticTap(counted: Boolean) {
             optimisticTapDeltaFlow.value =
                 (optimisticTapDeltaFlow.value - 1L).coerceAtLeast(0L)
-            if (optimisticTapDeltaFlow.value == 0L) {
+            if (!counted) {
+                optimisticFloorTotalFlow.value =
+                    optimisticFloorTotalFlow.value
+                        ?.minus(1L)
+                        ?.takeIf { it > latestPersistedTotal }
+                optimisticFloorTodayFlow.value =
+                    optimisticFloorTodayFlow.value
+                        ?.let { (date, value) ->
+                            (date to value - 1L).takeIf {
+                                value - 1L > latestPersistedToday
+                            }
+                        }
+            }
+            if (optimisticTapDeltaFlow.value == 0L &&
+                optimisticFloorTotalFlow.value == null
+            ) {
                 optimisticBaseTotalFlow.value = null
                 optimisticBaseTodayFlow.value = null
             }
         }
-        launchSafe(onRejected = ::rollbackOptimisticTap) {
+        launchSafe(
+            onRejected = { settleOptimisticTap(counted = false) }
+        ) {
             val activeDateKey = refreshCurrentDate().toString()
             val tapUserId = currentUserId
             // Round 18 Area A P3-2: epoch captured before
@@ -2796,9 +2904,17 @@ class MainViewModel(
                 )
                 added = result.added
                 wrotePending = result.wrotePending
-            } finally {
-                rollbackOptimisticTap()
+            } catch (e: CancellationException) {
+                // Landing unknown (the increment may have
+                // committed): keep the floor, the combine
+                // settles it when Room's total arrives.
+                settleOptimisticTap(counted = true)
+                throw e
+            } catch (e: Exception) {
+                settleOptimisticTap(counted = false)
+                throw e
             }
+            settleOptimisticTap(counted = added > 0L)
             // F10: zero-move at the cap (persisted base
             // was stale) — honest message, and none of
             // the counted-tap side effects below.

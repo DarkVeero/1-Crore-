@@ -49,11 +49,13 @@ class GroupRound16AreaBTest {
     @Before
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
     }
 
     @After
     fun tearDown() {
+        TestAuthSeed.clear()
         GroupRepository.resetForTest(context)
     }
 
@@ -360,6 +362,7 @@ class GroupRound16AreaBTest {
     // the field stamp alone.
     @Test
     fun backup_fieldStampNewerWins() {
+        TestAuthSeed.signIn()
         val local = group(name = "Old name", updatedAtMillis = 1_000L)
             .copy(weeklyTargetCount = 111L)
             .withFieldStamps(100L, GroupFieldStamps.NAME)
@@ -394,6 +397,7 @@ class GroupRound16AreaBTest {
     // backup group still restores into the last slot.
     @Test
     fun backup_slotNotConsumedByMergedOutGroup() {
+        TestAuthSeed.signIn()
         // Four groups already occupy slots for "a".
         for (i in 1..4) {
             GroupRepository.upsertGroupLocally(

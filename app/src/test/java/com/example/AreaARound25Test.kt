@@ -16,12 +16,13 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onAllNodes
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.dp
 import com.example.data.local.UserProfileEntity
 import com.example.groups.GroupItem
@@ -210,8 +211,10 @@ class AreaARound25Test {
             }
         }
 
-        composeTestRule.onNodeWithTag("group_card_g12")
-            .performScrollTo()
+        // Triage C: g12 is not composed yet in the
+        // LazyColumn; scroll the list to it.
+        composeTestRule.onNodeWithTag("groups_list")
+            .performScrollToNode(hasTestTag("group_card_g12"))
             .assertIsDisplayed()
         composeTestRule.onNodeWithTag("groups_status_banner")
             .assertIsDisplayed()
@@ -272,7 +275,8 @@ class AreaARound25Test {
                 SubmitAttemptWrapper(
                     actionLabel = "Start Journey",
                     attemptEnabled = true,
-                    testTag = "setup_start_button"
+                    testTag = "setup_start_button",
+                    onAttempt = { attempts++ }
                 ) {
                     BlackPillButton(
                         text = "Start Journey",

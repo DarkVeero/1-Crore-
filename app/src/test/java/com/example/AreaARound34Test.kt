@@ -3,7 +3,6 @@ package com.example
 import android.content.Context
 import android.os.Environment
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.ui.test.assertDoesNotExist
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -241,7 +240,20 @@ class AreaARound34Test {
                     uiState = MainUiState(
                         isLoading = false,
                         todayCount =
-                            DuroodRepository.MAX_COUNT
+                            DuroodRepository.MAX_COUNT,
+                        // Round 45: cap notice only for a
+                        // proven legit cap row in allDays.
+                        allDays = listOf(
+                            com.example.data.local.DailyCountEntity(
+                                userId = "u1",
+                                dateKey = java.time.LocalDate
+                                    .now().toString(),
+                                count = DuroodRepository.MAX_COUNT,
+                                dailyTarget = 2600,
+                                lastSyncedCount =
+                                    DuroodRepository.MAX_COUNT
+                            )
+                        )
                     ),
                     onTapPlusOne = {},
                     onAddCustomAmount = { _, _ -> false },
