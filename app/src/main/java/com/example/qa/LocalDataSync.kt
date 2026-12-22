@@ -2670,7 +2670,31 @@ object LocalDataSync {
                 }
                 val d = folded.toDoubleOrNull()
                 when {
-                    d == null -> default
+                    // Round 62-64 Area C
+                    // (F5/F11) root fix: a
+                    // digit-bearing string
+                    // that does not parse
+                    // whole is a MALFORMED
+                    // number, not an absent
+                    // one — "12ⓠ0" / "12ə0"
+                    // (the not-e exponent
+                    // guards) silently read
+                    // the default 0, while
+                    // the fractional twin
+                    // "12.5" already rejected.
+                    // Pure junk with no digit
+                    // keeps the optInt
+                    // default ("junk" = 0,
+                    // Round 56).
+                    d == null ->
+                        if (folded.any {
+                                it.isDigit()
+                            }
+                        ) {
+                            null
+                        } else {
+                            default
+                        }
                     d.isFinite() &&
                         d == d.toLong().toDouble() &&
                         d >= Int.MIN_VALUE.toDouble() &&

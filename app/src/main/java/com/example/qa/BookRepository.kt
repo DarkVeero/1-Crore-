@@ -9,6 +9,8 @@ import com.example.data.local.BOOK_VOLUME_WORD_PATTERN
 import com.example.data.local.BOOK_VOLUME_REVERSED_WORD_PATTERN
 import com.example.data.local.BOOK_VOLUME_REVERSED_SINGULAR_PATTERN
 import com.example.data.local.BOOK_VOLUME_WORD_NUMBER_GAP
+import com.example.data.local.BOOK_VOLUME_EXPONENT_TAIL_GUARD
+import com.example.data.local.BOOK_VOLUME_CAPTURE_LOOKBEHIND
 import com.example.data.local.BOOK_VOLUME_COMBINED_SEPARATOR_PATTERN
 import com.example.data.local.SHARED_BRACKET_PAIRS
 import com.example.data.local.SHARED_LABEL_SEPARATOR_CHARS
@@ -4355,8 +4357,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     "se\\s+laikar|se\\s+laike|" +
                     "se\\s+laikr|laikar|laike|" +
                     "laikr|" +
-                    "ta|to|se|till|until|through|thru|" +
-                    "tak|up\\s+to|upto)"
+                    // Longest first: "tak"
+                    // before its prefix "ta"
+                    // (the unsafe-key root).
+                    "tak|ta|to|se|till|until|" +
+                    "through|thru|up\\s+to|upto)"
             val ordinalSep =
                 "(?:\\s*(?:[$ordinalSepChars]\\s*)+" +
                     "(?:$ordinalSepWords" +
@@ -4433,7 +4438,12 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                 "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
                     BOOK_VOLUME_WORD_NUMBER_GAP +
                     "(?:\\(\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\s*\\)" +
-                    "|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)"
+                    "|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                    // Round 62-64 root fix:
+                    // a not-e exponent tail
+                    // (jild 2ⓠ0) never strips
+                    // its truncated prefix.
+                    BOOK_VOLUME_EXPONENT_TAIL_GUARD
             ),
             ""
         )
@@ -4447,7 +4457,8 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             base = base.replace(
                 Regex(
                     "(?i)(?:\\(\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?\\s*\\)" +
-                        "|(?<![\\d.])\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                        "|" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                        BOOK_VOLUME_EXPONENT_TAIL_GUARD +
                         "[\\s\\-_:]*" +
                         "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
                         "(?![a-z\\u0600-\\u06FF])"
@@ -4667,10 +4678,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // Round 53 Area C (F9): captures carry
         // the sign — jild ⁻2 / ⁻2 jild is no
         // volume like jild -2, never 2.
+        // Round 62-64 root fix: the exponent-
+        // tail guard on every capture — a
+        // not-e mark (jild 2ⓠ0) is no volume,
+        // never the truncated 2, like the
+        // field/manifest judges.
         val match = Regex(
             "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
                 "$BOOK_VOLUME_WORD_NUMBER_GAP\\(?\\s*" +
-                "(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)"
+                "(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                BOOK_VOLUME_EXPONENT_TAIL_GUARD
         ).find(normalized)
             // Round 54 Area C (F8): a spaced
             // minus signs the reversed form
@@ -4679,14 +4696,16 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // volume. The capture carries
             // the sign, spaced or glued.
             ?: Regex(
-                "(?i)\\(\\s*(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\s*\\)" +
+                "(?i)\\(\\s*(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                    BOOK_VOLUME_EXPONENT_TAIL_GUARD +
+                    "\\s*\\)" +
                     "[\\s\\-_:]*" +
                     "($BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
                     "(?![a-zےیوں])"
             ).find(normalized)
-            ?: Regex("(?i)(?<![\\d.])(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)[\\s\\-_:]+(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
-            ?: Regex("(?i)(?<![\\d.])(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
-            ?: Regex("(?i)(?<![\\d.])(-\\s*\\d+|\\d+)(?:st|nd|rd|th)[\\s\\-_]*(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" + BOOK_VOLUME_EXPONENT_TAIL_GUARD + "[\\s\\-_:]+(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" + BOOK_VOLUME_EXPONENT_TAIL_GUARD + "(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
+            ?: Regex("(?i)" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "(-\\s*\\d+|\\d+)(?:st|nd|rd|th)[\\s\\-_]*(jild|المجلد|مجلد|جلد|volume|hissa|حصہ|part|الجزء|جزء|الجز|جز)(?![a-zےیوں])").find(normalized)
             // Round 16 Area C (P3-3): bare trailing volume —
             // "Bahar-e-Shariat 2" names jild 2 without the word
             // jild. Only a trailing number after a real name,
@@ -4929,7 +4948,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // "pehli 2.5 jild" truncated to first 2; a
         // fractional count is unparseable (null = all
         // volumes, the no-number meaning), never first 2.
-        val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+(?:\\.\\d+)?)").find(normalized)
+        val match = Regex("(?i)(pehli|first|پہلی)\\s*(\\d+(?:\\.\\d+)?)" + BOOK_VOLUME_EXPONENT_TAIL_GUARD).find(normalized)
             // Round 33 Area C (P3-3): the reversed count
             // reads hissa/part forms too ("3 hissay" /
             // "3 parts" / ۳ حصے), like jild.
@@ -4949,7 +4968,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             // Round 39 Area C (F7): the set noun in the
             // reversed count too — "3 set" / "3 sets" /
             // "۳ سیٹ" read no count while "3 jild" did.
-            ?: Regex("(?i)(\\d+(?:\\.\\d+)?)\\s*(المجلد|الجزء|مجلد|جزء|الجز|جز|jildon|jildoun|jild|jilden|جلدوں|جلدیں|جلد|volume|volumes|hisson|hissoun|hissa|hissay|hissain|hisse|حصہ|حصے|حصوں|part|parts|volumes|volume|vols|vol|sets|set|سیٹ)(?![a-z\\u0600-\\u06FF])").find(normalized)
+            ?: Regex("(?i)" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "(\\d+(?:\\.\\d+)?)" + BOOK_VOLUME_EXPONENT_TAIL_GUARD + "\\s*(المجلد|الجزء|مجلد|جزء|الجز|جز|jildon|jildoun|jild|jilden|جلدوں|جلدیں|جلد|volume|volumes|hisson|hissoun|hissa|hissay|hissain|hisse|حصہ|حصے|حصوں|part|parts|volumes|volume|vols|vol|sets|set|سیٹ)(?![a-z\\u0600-\\u06FF])").find(normalized)
         if (match == null) {
             // Round 32 Area C (P4-1): the suffix block is
             // not Latin-only — پہلی جلدیں / پہلی جلدوں
@@ -5106,22 +5125,29 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         // single title read unnumbered while its
         // combined twin parsed). Singular + tail
         // guard on the reversed side, as in the query.
+        // Round 62-64 root fix: exponent-tail
+        // guard on every capture, as in the
+        // query (title jild 2ⓠ0 is no volume 2).
         val match = Regex(
             "(?i)($BOOK_VOLUME_WORD_PATTERN)" +
                 "$BOOK_VOLUME_WORD_NUMBER_GAP\\(?\\s*" +
-                "(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)"
+                "(-?\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                BOOK_VOLUME_EXPONENT_TAIL_GUARD
         ).find(normalized)
             // Round 54 Area C (F8): spaced
             // minus signs the reversed title
             // form like the query form.
             ?: Regex(
-                "(?i)\\(\\s*(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)\\s*\\)" +
+                "(?i)\\(\\s*(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                    BOOK_VOLUME_EXPONENT_TAIL_GUARD +
+                    "\\s*\\)" +
                     "[\\s\\-_:]*" +
                     "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
                     "(?![a-z\\u0600-\\u06FF])"
             ).find(normalized)
             ?: Regex(
-                "(?i)(?<![\\d.])(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                "(?i)" + BOOK_VOLUME_CAPTURE_LOOKBEHIND + "(-\\s*\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|\\d+(?:\\.\\d+)?(?:[eE][+-]?\\d+)?)" +
+                    BOOK_VOLUME_EXPONENT_TAIL_GUARD +
                     "[\\s\\-_:]+" +
                     "(?:$BOOK_VOLUME_REVERSED_SINGULAR_PATTERN)" +
                     "(?![a-z\\u0600-\\u06FF])"
