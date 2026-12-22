@@ -2478,6 +2478,21 @@ object GroupLogic {
             """(?![a-z0-9])""" +
             """(?![^a-z0-9\s]+[a-z0-9])"""
 
+    // A label token whose unit separators may not
+    // carry "=" (or its %3d encoding): after a
+    // query / fragment / matrix introducer
+    // ("join?t=about") the param name and value
+    // are judged as a param by the URL table, and
+    // must not be re-read as one separated token
+    // spanning the "=" (t + about = six units).
+    private val INVITE_LABEL_TOKEN_NO_EQUALS =
+        INVITE_CODE_UNIT +
+            """(?:(?:%(?!3d)[0-9a-f]{2}""" +
+            """|[^a-z0-9=])*""" +
+            INVITE_CODE_UNIT + """){5}""" +
+            """(?![a-z0-9])""" +
+            """(?![^a-z0-9\s]+[a-z0-9])"""
+
     // Round 50 Area B F1: a bare "Invite/Join"
     // (or bare "Code") + token strips only
     // when the token is exactly code-shaped
@@ -4264,8 +4279,19 @@ object GroupLogic {
             // lowercase token and a glued
             // longer word (nowhere /
             // hereabouts) stay.
+            // A slash + lowercase tail straight
+            // after the phrase is the bare route
+            // form ("join_now/fake12" stays, like
+            // "join/fake12") — without the guard
+            // the phrase label read "/" as its
+            // separator and the lowercase route
+            // tail as the token. An uppercase
+            // tail is a code shape and still
+            // strips ("Join now/FAKE12").
             """|join[^\p{L}\p{N}]+""" +
             """(?:now|here)""" +
+            """(?![/\\](?-i:[a-z][a-z0-9]{5})""" +
+            """(?![a-z0-9]))""" +
             """(?:[^\p{L}\p{N}]+link)?""" +
             """|click[^\p{L}\p{N}]+here""" +
             """(?:[^\p{L}\p{N}]+link)?""" +
@@ -4485,8 +4511,12 @@ object GroupLogic {
             """[^\p{L}\p{N}]*""" +
             """(?:pass[^\p{L}\p{N}]*code""" +
             """|pass[^\p{L}\p{N}]*key""" +
-            """|password""" +
-            """|pass[^\p{L}\p{N}]*phrase""" +
+            // Plurals ride the matrix too: bare
+            // "passwords:" stripped but "Invite
+            // passwords: FAKE12" left Invite
+            // standing as the share name.
+            """|passwords?""" +
+            """|pass[^\p{L}\p{N}]*phrases?""" +
             """|credentials?|secrets?""" +
             """|vouchers?|tickets?|coupons?""" +
             """|numbers?|memberships?""" +
@@ -4541,7 +4571,13 @@ object GroupLogic {
             """|add[^\p{L}\p{N}]+me""" +
             """|let[^\p{L}\p{N}]+me""" +
             """[^\p{L}\p{N}]+in""" +
+            // Slash guard as on join now/here
+            // above: "join-us/fake12" is the bare
+            // route form and stays; an uppercase
+            // tail still strips.
             """|join[^\p{L}\p{N}]+us""" +
+            """(?![/\\](?-i:[a-z][a-z0-9]{5})""" +
+            """(?![a-z0-9]))""" +
             """(?:[^\p{L}\p{N}]+link)?""" +
             """|aa[^\p{L}\p{N}]+jao|ajao""" +
             """|shamil[^\p{L}\p{N}]+ho""" +
@@ -4803,7 +4839,16 @@ object GroupLogic {
             """|handle|app|download|open""" +
             """|tap|click|press|enter|start""" +
             """|go|come|invite|join""" +
-            """|i\.d\.?(?![\p{L}\p{N}]))""" +
+            // The I.D. dots belong to the label,
+            // never to the label/token separator:
+            // the old optional trailing dot left
+            // "I.D. Circle" reading ". " as the
+            // punctuation separator and Circle as
+            // the token, defeating the space-only
+            // guard "ID Circle" keeps. Same two
+            // forms as the matrix noun above.
+            """|i\.d\.(?![\p{L}\p{N}])""" +
+            """|i\.d(?![\p{L}\p{N}.]))""" +
             """(?![/\\])""" +
             """|(?:group[^\p{L}\p{N}]+)?password""" +
             """|pass[^\p{L}\p{N}]*phrase""" +
@@ -5390,8 +5435,31 @@ object GroupLogic {
             """(?![a-z0-9])""" +
             """|bhej[^\p{L}\p{N}]+de""" +
             """(?![a-z0-9])""" +
-            """|le(?![a-z0-9])""" +
+            // Mil jayega rides BEFORE the bare
+            // mil head below: the bare head
+            // matched first and read "jayega"
+            // itself (six letters) as the code
+            // token, leaving the real fake
+            // standing ("Kod mil jayega: FAKE12"
+            // shared as "FAKE12").
             """|mil(?![a-z0-9])""" +
+            """[^\p{L}\p{N}]+""" +
+            """(?:jayega|jaye""" +
+            """[^\p{L}\p{N}]+ga)""" +
+            """(?![a-z0-9])""" +
+            """|le(?![a-z0-9])""" +
+            // The bare mil head also refuses a
+            // following jayega (the hazir / ho
+            // gaya treatment): on "Kod mil
+            // jayega Halqa" the bridge above
+            // rightly fails its token, and the
+            // bare head must not then eat
+            // jayega as the token instead.
+            """|mil(?![a-z0-9])""" +
+            """(?![^\p{L}\p{N}]+""" +
+            """(?:jayega|jaye""" +
+            """[^\p{L}\p{N}]+ga)""" +
+            """(?![a-z0-9]))""" +
             """|this[^\p{L}\p{N}]+is""" +
             """(?![a-z0-9])""" +
             """|this[^\p{L}\p{N}]+one""" +
@@ -5647,11 +5715,6 @@ object GroupLogic {
             """[^\p{L}\p{N}]+(?:ye|yeh)""" +
             """(?![a-z0-9])[^\p{L}\p{N}]+""" +
             """hai(?![a-z0-9])""" +
-            """|mil(?![a-z0-9])""" +
-            """[^\p{L}\p{N}]+""" +
-            """(?:jayega|jaye""" +
-            """[^\p{L}\p{N}]+ga)""" +
-            """(?![a-z0-9])""" +
             """|(?:lagana|likhna|daalna)""" +
             """(?![a-z0-9])[^\p{L}\p{N}]+""" +
             """hai(?![a-z0-9])""" +
@@ -5707,11 +5770,35 @@ object GroupLogic {
             """(?![a-z0-9]))?""" +
             """|(?:likho|daalo|dalo|lagao)""" +
             """(?![a-z0-9])""" +
-            """|(?:is|hai|ialah|no)""" +
+            // After a matrix prefix (Invite /
+            // Group / Join / Access ...) number
+            // and no are the label NOUN, not a
+            // bridge: "Invite number Circle" /
+            // "Invite no fake12" keep the label
+            // guard (space-only titlecase /
+            // lowercase stays) instead of the
+            // bridge reading Circle / fake12 as
+            // its token. Code heads keep the
+            // bridge ("Kod number FAKE12",
+            // "Kod no FAKE12" still strip, as do
+            // the label forms "Invite number
+            // FAKE12" / "Invite number: fake12"
+            // through the matrix branches).
+            """|(?:is|hai|ialah|""" +
+            """(?<!(?:invite|group|join|access""" +
+            """|entry|secret|share|member|auth""" +
+            """|referral|joining|invitation""" +
+            """|membership|dawat)""" +
+            """[^\p{L}\p{N}]{1,4})no)""" +
             """(?![a-z0-9])""" +
             """|دی|اہی""" +
-            """|(?:نمبر|नंबर|ਨੰਬਰ|নম্বর""" +
-            """|number(?![a-z0-9]))""" +
+            """|(?:نمبر|नंबर|ਨੰਬਰ|নম্বর|""" +
+            """(?<!(?:invite|group|join|access""" +
+            """|entry|secret|share|member|auth""" +
+            """|referral|joining|invitation""" +
+            """|membership|dawat)""" +
+            """[^\p{L}\p{N}]{1,4})""" +
+            """number(?![a-z0-9]))""" +
             """(?:[^\p{L}\p{N}]*""" +
             """(?:ہے|है|ਹੈ|হয়""" +
             """|(?:is|hai)(?![a-z0-9])))?)""" +
@@ -5725,10 +5812,21 @@ object GroupLogic {
             INVITE_FOLDED_CODE_LABEL +
             """(?![\p{L}\p{N}])(?!""" +
             INVITE_E_QUALIFIER_REFUSAL + """)""" +
-            """(?:\s*[^\s\p{L}\p{N}=]""" +
+            // A query / fragment / matrix
+            // introducer separator ("join?t=about",
+            // "join#t=about", "join;t=about") takes
+            // the no-equals token, so a param
+            // name + non-code value is never
+            // re-read as one separated token
+            // spanning the "="; the URL param
+            // table alone judges param=value.
+            """(?:\s*[?#&;][^\p{L}\p{N}]*""" +
+            INVITE_LABEL_TOKEN_NO_EQUALS +
+            """|\s*[^\s\p{L}\p{N}=?#&;]""" +
             """[^\p{L}\p{N}]*""" +
-            """|\s+=[^\p{L}\p{N}]*)""" +
             INVITE_LABEL_CODE_TOKEN +
+            """|\s+=[^\p{L}\p{N}]*""" +
+            INVITE_LABEL_CODE_TOKEN + """)""" +
             """|(?<![\p{L}\p{N}])""" +
             INVITE_FOLDED_CODE_LABEL +
             """(?![\p{L}\p{N}])\s+""" +

@@ -130,8 +130,14 @@ object InviteLink {
         // case-insensitive in the app and on the landing
         // page alike (/JOIN/CODE, /Join/CODE) — the scheme
         // form already accepted it, the https form did not.
+        // The path-code form needs a non-empty code
+        // segment: /join/ alone is the query form's
+        // trailing slash (/join/?code= below), not a
+        // path code — returning validCode("") here
+        // made that query arm dead code.
         if (segments.size == 2 &&
-            segments[0].equals("join", ignoreCase = true)
+            segments[0].equals("join", ignoreCase = true) &&
+            segments[1].isNotEmpty()
         ) {
             return validCode(segments[1])
         }

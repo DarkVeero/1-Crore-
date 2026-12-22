@@ -162,9 +162,13 @@ fun rankClosedWeekTopThreeByMember(
         }
         .filter { it.count > 0 }
         .sortedWith(
+            // Name-key ties break by uid, exactly as
+            // rankedMembers / weeklyTopThree rank them
+            // — a raw case-sensitive name step here
+            // ordered "Ibrahim" before "ibrahim" while
+            // the in-app list ordered by uid.
             compareByDescending<Ranked> { it.count }
                 .thenBy { it.nameKey }
-                .thenBy { it.name }
                 .thenBy { it.uid }
         )
         .take(3)
