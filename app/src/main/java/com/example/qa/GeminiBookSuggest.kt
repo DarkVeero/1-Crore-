@@ -853,7 +853,33 @@ object GeminiBookSuggest {
                     (lastSignificant == null ||
                         lastSignificant in
                         "{[(,:=;>") -> quote = c
-                c <= ' ' -> Unit
+                c <= ' ' -> {
+                    // Round 54 Area C (F5)
+                    // parity: this scan treats
+                    // every char <= ' ' as
+                    // whitespace, but Android
+                    // org.json skips only
+                    // space/tab/LF/CR — a VT
+                    // before a quote
+                    // ([\u000B"item_1]"]) was
+                    // whitespace here yet a
+                    // bare-literal start for
+                    // JSONArray, which read
+                    // the element as "item_1
+                    // (leading quote kept).
+                    // Normalise such controls
+                    // to a plain space outside
+                    // quoted strings so the
+                    // span scan and org.json
+                    // agree; string content
+                    // (a BEL inside quotes)
+                    // is never touched.
+                    if (c != ' ' && c != '\t' &&
+                        c != '\n' && c != '\r'
+                    ) {
+                        out.setCharAt(i, ' ')
+                    }
+                }
                 else -> lastSignificant = c
             }
             i++
