@@ -318,7 +318,32 @@ class AreaARound8Test {
             attachCalls++
             ({ detachCalls++ })
         }
+        // Cluster A round 3 (flake, CI 51108554032): the
+        // delete coroutine runs on Main.immediate, so when
+        // every job it cancels had already settled, the
+        // whole offline-failure restore ran INLINE inside
+        // deleteAccount() and the listener was re-attached
+        // (count 1) before the "detached" assert below —
+        // pass/fail depended on whether a VM init job was
+        // still active to suspend the delete at its join.
+        // Hold the open-group refresh job (one of the jobs
+        // the delete cancels and joins) on a gate the
+        // cancellation cannot cut through: the delete then
+        // deterministically stays in flight at that join
+        // until the test releases the gate, well inside
+        // its 10s mutation-wait bound. The restore's own
+        // refresh re-enters the hook after the gate is
+        // completed and passes straight through.
+        val refreshGate =
+            kotlinx.coroutines.CompletableDeferred<Unit>()
+        var refreshEntered = false
         viewModel.groupSingleRefreshHook = { groupId ->
+            if (!refreshGate.isCompleted) {
+                refreshEntered = true
+                kotlinx.coroutines.withContext(
+                    kotlinx.coroutines.NonCancellable
+                ) { refreshGate.await() }
+            }
             GroupRepository.getGroupById(context, groupId)
         }
         viewModel.groupBatchFlushHook = { _, _ -> }
@@ -327,7 +352,21 @@ class AreaARound8Test {
         try {
             ShadowLooper.idleMainLooper()
             viewModel.openGroupDetail(group.id)
-            ShadowLooper.idleMainLooper()
+            // Bounded wait until the refresh job is parked
+            // on the gate (see above) — only then is the
+            // delete's in-flight window deterministic.
+            val refreshDeadline =
+                System.currentTimeMillis() + 3_000L
+            while (!refreshEntered &&
+                System.currentTimeMillis() < refreshDeadline
+            ) {
+                ShadowLooper.idleMainLooper()
+                Thread.sleep(20L)
+            }
+            assertTrue(
+                "open-group refresh must reach the gate",
+                refreshEntered
+            )
             assertEquals(1, attachCalls)
             assertEquals(1, viewModel.getOpenGroupListenerCountForTest())
 
@@ -353,6 +392,10 @@ class AreaARound8Test {
             )
             assertFalse(completion!!.first)
 
+            // Release the refresh job: the delete's join
+            // settles, the offline check fails it, and the
+            // restore re-attaches the listener.
+            refreshGate.complete(Unit)
             val deadline = System.currentTimeMillis() + 5_000L
             while ((viewModel.getOpenGroupListenerCountForTest() != 1 ||
                     WidgetAndFloatingBridge.isDeletionInProgress(context, userId)) &&
@@ -372,6 +415,9 @@ class AreaARound8Test {
                 WidgetAndFloatingBridge.isDeletionInProgress(context, userId)
             )
         } finally {
+            // Never leak the parked refresh job past a
+            // failed assert above.
+            refreshGate.complete(Unit)
             vmStore.clear()
             ShadowLooper.idleMainLooper()
         }

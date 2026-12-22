@@ -8056,17 +8056,33 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("home_my_groups_card").performScrollTo().performClick()
             composeTestRule.waitForIdle()
-            // Cluster A round 2: the History legs above now
-            // land on the root (pre-fix this test died at
-            // the Stats -> History waitUntil), exposing
-            // this leg for the first time. The create
-            // button is the second LazyColumn item under
-            // the header + join card (+ any status
-            // banner), below the fold in the scaffold's
-            // Robolectric viewport — scroll it into view
-            // like the other below-fold asserts in this
-            // test (settings_change_plan, counter tap).
-            composeTestRule.onNodeWithTag("groups_create_button").performScrollTo().assertIsDisplayed()
+            // Cluster A round 3: the create button is the
+            // second item of the hub LazyColumn (under the
+            // sticky header + join card, + any status
+            // banner refreshGroupsHubOnce posts). In the
+            // scaffold's Robolectric viewport it sits below
+            // the fold — and a LazyColumn item below the
+            // fold is NOT COMPOSED, so its node does not
+            // exist at all: round 2's performScrollTo()
+            // died with "could not find any node"
+            // (CI 51108554032; the run before, the item
+            // happened to compose offscreen and only
+            // assertIsDisplayed failed). performScrollTo
+            // only works on an existing node (the
+            // verticalScroll legs below); a lazy item must
+            // be scrolled to THROUGH its list, like
+            // groupsHubBannerStaysVisibleAfterScroll and
+            // the messages-history list leg. The bounded
+            // wait for groups_list first also proves the
+            // card tap really landed on the hub (nav
+            // transition lag cannot fake it).
+            composeTestRule.waitUntil(timeoutMillis = 3_000L) {
+                composeTestRule.onAllNodesWithTag("groups_list")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("groups_list")
+                .performScrollToNode(hasTestTag("groups_create_button"))
+            composeTestRule.onNodeWithTag("groups_create_button").assertIsDisplayed()
 
             composeTestRule.onNodeWithTag("nav_settings").performClick()
             composeTestRule.waitForIdle()
