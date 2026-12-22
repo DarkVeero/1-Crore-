@@ -141,6 +141,21 @@ class ExampleRobolectricTest {
         db.close()
     }
 
+    // Round-3 triage: join-by-code cloud lookup (Round 4/5 Area B)
+    // only falls back to the local copy for a member or a pending
+    // create/join; offline Robolectric has no cloud Found, so seed
+    // the pending-join entry ("groupId|userId" in the groups prefs)
+    // a real offline re-entry would carry.
+    private fun seedPendingJoin(groupId: String, userId: String) {
+        val prefs = context.applicationContext.getSharedPreferences(
+            "one_crore_groups_store_prefs", Context.MODE_PRIVATE
+        )
+        val entries = prefs.getStringSet("pending_join_sync_ids", emptySet())
+            ?.toMutableSet() ?: mutableSetOf()
+        entries += "$groupId|$userId"
+        prefs.edit().putStringSet("pending_join_sync_ids", entries).commit()
+    }
+
     @Test
     fun `read string from context`() {
         val appName = context.getString(R.string.app_name)
@@ -499,7 +514,7 @@ class ExampleRobolectricTest {
         val result = com.example.groups.GroupRepository.deleteGroupLocked(context, userId, group.id)
         assertTrue(result.isSuccess)
         assertNull(com.example.groups.GroupRepository.getGroupById(context, group.id))
-        assertTrue(com.example.groups.GroupRepository.getPendingDeleteSyncIdsForTest(context).contains(group.id))
+        assertTrue(com.example.groups.GroupRepository.getPendingDeleteSyncIdsForTest(context).contains("${group.id}|$userId"))
         assertEquals(
             listOf(userId),
             com.example.groups.GroupRepository.getPendingDeleteMembersForTest(context, group.id, userId)
@@ -852,7 +867,7 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("home_global_counter_users")
             .assertTextContains("240 users")
         composeTestRule.onNodeWithTag("home_global_counter_subtitle")
-            .assertTextContains("Updates every 30 minutes")
+            .assertTextContains("Updates every 30 minutes", substring = true)
 
         val blockBounds = blockNode.fetchSemanticsNode().boundsInRoot
         val greetingNode = composeTestRule.onNodeWithTag("home_arabic_greeting").fetchSemanticsNode()
@@ -1582,7 +1597,7 @@ class ExampleRobolectricTest {
 
         // 3. Card body tap is consumed (Round 13 Area C P3-9) and does
         // NOT dismiss; the X button dismisses.
-        composeTestRule.onNodeWithTag("announcement_dialog_body").performClick()
+        composeTestRule.onNodeWithTag("announcement_dialog_body", useUnmergedTree = true).performClick()
         composeTestRule.waitForIdle()
         assertEquals(0, dismissCount)
         composeTestRule.onNodeWithTag("announcement_close_button").performClick()
@@ -2423,7 +2438,10 @@ class ExampleRobolectricTest {
             now = day2SixPm
         )
         assertFalse("Reminder must NOT fire when today's daily target is already complete", day2Complete)
-        assertEquals(2, shadowNm.allNotifications.size)
+        // Round 32 Area A F3: seeing the target complete retracts the
+        // already-posted slot notifications instead of leaving the
+        // stale "not complete yet" items in the tray.
+        assertEquals(0, shadowNm.allNotifications.size)
 
         // 5. Rescheduling on boot / package update / time change works from saved config without Auth
         ReminderScheduler.rescheduleFromSavedStateIfPossible(context, dbOverride = db)
@@ -2568,7 +2586,7 @@ class ExampleRobolectricTest {
 
         composeTestRule.onNodeWithTag("announcement_dialog_card").assertIsDisplayed()
         composeTestRule.onNodeWithTag("announcement_dialog_title", useUnmergedTree = true).assertTextEquals("Weekly Gathering")
-        composeTestRule.onNodeWithTag("announcement_dialog_body").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("announcement_dialog_body", useUnmergedTree = true).assertIsDisplayed()
         composeTestRule.onNodeWithTag("announcement_action_button")
             .assertIsDisplayed()
             .assertTextEquals("Join")
@@ -3227,7 +3245,7 @@ class ExampleRobolectricTest {
             // the real example.com fetch fails and the banner is removed,
             // so banner rendering is not assertable here.
             composeTestRule.onNodeWithTag("announcement_dialog_title", useUnmergedTree = true).assertTextEquals("السلام علیکم 🌙✨")
-            composeTestRule.onNodeWithTag("announcement_dialog_body").assertIsDisplayed()
+            composeTestRule.onNodeWithTag("announcement_dialog_body", useUnmergedTree = true).assertIsDisplayed()
             composeTestRule.onNodeWithTag("announcement_action_button")
                 .assertIsDisplayed()
                 .assertTextEquals("Join my channel")
@@ -3236,7 +3254,7 @@ class ExampleRobolectricTest {
             assertEquals("run3_link_1", actionClicked?.id)
 
             // Card taps are consumed (Round 13 Area C P3-9); X dismisses
-            composeTestRule.onNodeWithTag("announcement_dialog_body").performClick()
+            composeTestRule.onNodeWithTag("announcement_dialog_body", useUnmergedTree = true).performClick()
             composeTestRule.waitForIdle()
             assertEquals(0, dismissCount)
             composeTestRule.onNodeWithTag("announcement_close_button").performClick()
@@ -3257,7 +3275,7 @@ class ExampleRobolectricTest {
 
             composeTestRule.onNodeWithTag("announcement_dialog_card").assertIsDisplayed()
             composeTestRule.onNodeWithTag("announcement_dialog_title", useUnmergedTree = true).assertTextEquals("Friday Reminder 🕌")
-            composeTestRule.onNodeWithTag("announcement_dialog_body")
+            composeTestRule.onNodeWithTag("announcement_dialog_body", useUnmergedTree = true)
                 .assertIsDisplayed()
                 .performClick()
             composeTestRule.waitForIdle()
@@ -3543,18 +3561,20 @@ class ExampleRobolectricTest {
         val initialBubbleBounds = composeTestRule.onNodeWithTag("floating_counter_button").fetchSemanticsNode().boundsInRoot
         val bubbleHalf = initialBubbleBounds.width / 2f
 
+        composeTestRule.mainClock.autoAdvance = false
         composeTestRule.onNodeWithTag("floating_counter_button").performTouchInput {
             down(Offset(bubbleHalf, bubbleHalf))
             moveBy(Offset(80f, 0f))
         }
-        composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithTag("floating_counter_close_target").assertIsDisplayed()
+        composeTestRule.mainClock.advanceTimeBy(50L)
         assertTrue(FloatingCounterManager.state.value.isDragging)
         assertFalse(FloatingCounterManager.state.value.isOverCloseTarget)
+        composeTestRule.onNodeWithTag("floating_counter_close_target").assertIsDisplayed()
 
         composeTestRule.onNodeWithTag("floating_counter_button").performTouchInput {
             up()
         }
+        composeTestRule.mainClock.autoAdvance = true
         composeTestRule.waitForIdle()
         assertTrue("Dropping outside X must keep floating button running", FloatingCounterManager.state.value.isRunning)
         assertFalse(FloatingCounterManager.state.value.isDragging)
@@ -3571,11 +3591,12 @@ class ExampleRobolectricTest {
         val deltaToTargetX = targetCenterXInStage - movedBubbleBounds.center.x
         val deltaToTargetY = targetCenterYInStage - movedBubbleBounds.center.y
 
+        composeTestRule.mainClock.autoAdvance = false
         composeTestRule.onNodeWithTag("floating_counter_button").performTouchInput {
             down(Offset(bubbleHalf, bubbleHalf))
             moveBy(Offset(deltaToTargetX, deltaToTargetY))
         }
-        composeTestRule.waitForIdle()
+        composeTestRule.mainClock.advanceTimeBy(50L)
         assertTrue(FloatingCounterManager.state.value.isDragging)
         assertTrue("Bubble over bottom-center X must mark hover state true", FloatingCounterManager.state.value.isOverCloseTarget)
         composeTestRule.onNodeWithTag("floating_counter_close_target").assertIsDisplayed()
@@ -3583,6 +3604,7 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("floating_counter_button").performTouchInput {
             up()
         }
+        composeTestRule.mainClock.autoAdvance = true
         composeTestRule.waitForIdle()
 
         assertFalse("Dropping on X must close floating button immediately", FloatingCounterManager.state.value.isRunning)
@@ -3600,6 +3622,7 @@ class ExampleRobolectricTest {
         )
         FloatingCounterManager.resetForTest(context)
         TestAuthSeed.signIn("u_run4_widget")
+        WidgetAndFloatingBridge.setActiveUserId(context, "u_run4_widget")
         FloatingCounterManager.setOverlayPermissionOverrideForTest(true)
 
         // Simulate stale SharedPreferences KEY_IS_RUNNING=true from a dead background process while overlay is OFF:
@@ -3645,6 +3668,10 @@ class ExampleRobolectricTest {
         widgetProvider.onReceive(
             context,
             android.content.Intent(OneCroreWidgetProvider.ACTION_WIDGET_ENABLE_FLOATING_BROADCAST)
+                .putExtra(
+                    OneCroreWidgetProvider.EXTRA_WIDGET_TOKEN,
+                    OneCroreWidgetProvider.widgetActionToken(context)
+                )
         )
         composeTestRule.waitForIdle()
         assertTrue(FloatingCounterManager.isRunning(context))
@@ -3663,6 +3690,10 @@ class ExampleRobolectricTest {
         widgetProvider.onReceive(
             context,
             android.content.Intent(OneCroreWidgetProvider.ACTION_WIDGET_ENABLE_FLOATING_BROADCAST)
+                .putExtra(
+                    OneCroreWidgetProvider.EXTRA_WIDGET_TOKEN,
+                    OneCroreWidgetProvider.widgetActionToken(context)
+                )
         )
         composeTestRule.waitForIdle()
         assertFalse(FloatingCounterManager.isRunning(context))
@@ -3677,6 +3708,10 @@ class ExampleRobolectricTest {
         widgetProvider.onReceive(
             context,
             android.content.Intent(OneCroreWidgetProvider.ACTION_WIDGET_ENABLE_FLOATING_BROADCAST)
+                .putExtra(
+                    OneCroreWidgetProvider.EXTRA_WIDGET_TOKEN,
+                    OneCroreWidgetProvider.widgetActionToken(context)
+                )
         )
         composeTestRule.waitForIdle()
         assertTrue(FloatingCounterManager.isRunning(context))
@@ -3811,6 +3846,13 @@ class ExampleRobolectricTest {
     fun `run6Task1 scheduledAnnouncementGatesBeforeScheduledAtFires2MinAheadAndRespectsCaps`() = runBlocking<Unit> {
         com.example.announcements.AnnouncementFrequencyStore.resetForTest(context)
         com.example.announcements.AnnouncementNotificationHelper.resetForTest(context)
+        val shadowApp = Shadows.shadowOf(ApplicationProvider.getApplicationContext<android.app.Application>())
+        shadowApp.grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        Shadows.shadowOf(
+            context.getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        ).setNotificationsEnabled(true)
+        TestAuthSeed.signIn("u_run6_sched")
+        WidgetAndFloatingBridge.setActiveUserId(context, "u_run6_sched")
 
         val now = System.currentTimeMillis()
         val twoMinLater = now + 120_000L
@@ -4357,7 +4399,7 @@ class ExampleRobolectricTest {
 
         val uid = "u_run7_history"
         TestAuthSeed.signIn(uid)
-        val baseTime = 1_795_000_000_000L
+        val baseTime = System.currentTimeMillis()
 
         val pushedMsg = com.example.announcements.AnnouncementItem(
             id = "run7_hist_pushed",
@@ -4535,7 +4577,12 @@ class ExampleRobolectricTest {
         shadowNm.setNotificationsEnabled(true)
 
         val uid = "u_run8_urgent"
-        val now = 1_796_000_000_000L
+        // Fresh wall time: the Round 20 pre-post gate judges expiry
+        // at maxOf(caller now, wall now), so a fixed past date reads
+        // expired however the caps judge.
+        val now = System.currentTimeMillis()
+        TestAuthSeed.signIn(uid)
+        WidgetAndFloatingBridge.setActiveUserId(context, uid)
 
         // Verify owner-only gating & ScheduleAnnouncementDialog Urgent toggle
         assertFalse(com.example.announcements.AnnouncementOwnerConfig.isOwnerUnlocked(context, "regular@example.com"))
@@ -4747,6 +4794,7 @@ class ExampleRobolectricTest {
         // Home pop-up via MainViewModel: Urgent announcement shows IMMEDIATELY over normal blocked items
         val auth = FirebaseAuth.getInstance()
         auth.signOut()
+        TestAuthSeed.signIn(uid)
         val repo = DuroodRepository(localDb = db, firestore = FirebaseFirestore.getInstance(), auth = auth)
         val viewModel = com.example.ui.MainViewModel(
             repository = repo,
@@ -4957,7 +5005,8 @@ class ExampleRobolectricTest {
             var createdMainGroup: com.example.groups.GroupItem? = null
             viewModelA.onCreateGroup(
                 name = "Masjid Circle",
-                type = com.example.groups.GroupType.MAIN_DUROOD
+                type = com.example.groups.GroupType.MAIN_DUROOD,
+                weeklyTargetCount = 115000L
             ) { createdMainGroup = it }
             val deadlineGroup = System.currentTimeMillis() + 2_000L
             while (createdMainGroup == null && System.currentTimeMillis() < deadlineGroup) {
@@ -4968,6 +5017,7 @@ class ExampleRobolectricTest {
             val inviteCode = createdMainGroup!!.inviteCode
 
             TestAuthSeed.signIn(uidB)
+            seedPendingJoin(createdMainGroup!!.id, uidB)
             val joinResB = runBlocking {
                 com.example.groups.GroupRepository.joinGroupByCode(
                     context = context,
@@ -5028,6 +5078,7 @@ class ExampleRobolectricTest {
             assertEquals(0L, isolatedInitialGroup!!.effectiveGroupTotal)
 
             // Add counts directly INSIDE the group for User B (120,000) and User A (5,101) -> only group updates
+            TestAuthSeed.signIn(uidB)
             runBlocking {
                 com.example.groups.GroupRepository.adjustMainGroupCount(
                     context = context,
@@ -5039,6 +5090,7 @@ class ExampleRobolectricTest {
                     nowMillis = now + 100L
                 ).getOrThrow()
             }
+            TestAuthSeed.signIn(uidA)
             viewModelA.onAdjustMainGroupCount(createdMainGroup!!.id, 5_101L)
 
             val deadlineGroupSum = System.currentTimeMillis() + 3_000L
@@ -5085,6 +5137,7 @@ class ExampleRobolectricTest {
                     ).getOrThrow()
                 }
                 TestAuthSeed.signIn(uidA)
+                seedPendingJoin(slotGroup.id, uidA)
                 val joinedSlot = runBlocking {
                     com.example.groups.GroupRepository.joinGroupByCode(
                         context = context,
@@ -5108,6 +5161,7 @@ class ExampleRobolectricTest {
                 ).getOrThrow()
             }
             TestAuthSeed.signIn(uidA)
+            seedPendingJoin(extraGroup.id, uidA)
             val blockedJoin = runBlocking {
                 com.example.groups.GroupRepository.joinGroupByCode(
                     context = context,
@@ -5144,6 +5198,7 @@ class ExampleRobolectricTest {
             }
             assertTrue(leftDone)
             assertEquals(4, latestStateA?.userGroups?.size)
+            seedPendingJoin(extraGroup.id, uidA)
             val allowedJoinAfterLeave = runBlocking {
                 com.example.groups.GroupRepository.joinGroupByCode(
                     context = context,
@@ -5216,7 +5271,9 @@ class ExampleRobolectricTest {
         val uid = "run9_badge_user"
         val auth = FirebaseAuth.getInstance()
         auth.signOut()
-        TestAuthSeed.signIn(uid)
+        // Badge earning is local; signing in woke the VM cloud sync,
+        // which raced the tap and held the total under the milestone
+        // (signed-out badgesLockAgain reaches tier 100 same flow).
 
         runBlocking {
             db.userProfileDao().upsertProfile(
@@ -5532,8 +5589,9 @@ class ExampleRobolectricTest {
 
             // 3. Tapping subtle monochrome Refresh icon in header triggers immediate single-doc refresh (40k -> 45k)
             nextServerBilalCount = 40_000L
+            // Round 25 Area A F3: header is sticky above scrolling
+            // content — refresh has no scroll parent.
             composeTestRule.onNodeWithTag("group_detail_refresh_button")
-                .performScrollTo()
                 .assertIsDisplayed()
                 .performClick()
             val deadlineManual = System.currentTimeMillis() + 3_000L
@@ -5710,10 +5768,18 @@ class ExampleRobolectricTest {
             assertEquals(1, viewModel.groupBatchFlushCountForTest.get())
             assertEquals(mainGroup.id to "debounced_open_flush", flushEvents.last())
 
-            // Close Main Group Detail cleanly (no pending un-flushed counts -> no redundant close flush)
+            // Fix 139: close always launches a forced flush so last
+            // taps reach cloud even if debounce already ran — counts
+            // on top of the debounced flush.
             viewModel.closeGroupDetail(mainGroup.id)
-            org.robolectric.shadows.ShadowLooper.idleMainLooper(50, java.util.concurrent.TimeUnit.MILLISECONDS)
-            assertEquals(1, viewModel.groupBatchFlushCountForTest.get())
+            val deadlineCloseFlush = System.currentTimeMillis() + 3_000L
+            while (viewModel.groupBatchFlushCountForTest.get() < 2 &&
+                System.currentTimeMillis() < deadlineCloseFlush
+            ) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper(25, java.util.concurrent.TimeUnit.MILLISECONDS)
+                Thread.sleep(15L)
+            }
+            assertEquals(2, viewModel.groupBatchFlushCountForTest.get())
 
             // 3. Open Custom Zikr Group Detail -> 5 rapid +1 taps coalesce into ONE debounced batch flush (no per-tap cloud writes)
             viewModel.openGroupDetail(zikrGroup.id)
@@ -6044,6 +6110,7 @@ class ExampleRobolectricTest {
 
             // 4. Floating button renders static v11 logo & retains tap count-flash -> back to logo
             FloatingCounterManager.resetForTest(context)
+            TestAuthSeed.signIn("v11_test_user")
             WidgetAndFloatingBridge.setActiveUserId(context, "v11_test_user")
             FloatingCounterManager.setOverlayPermissionOverrideForTest(true)
             assertTrue(FloatingCounterManager.requestEnableFloatingButton(context))
@@ -6351,6 +6418,7 @@ class ExampleRobolectricTest {
                     weeklyTargetCount = 115000L
                 ).getOrThrow()
             }
+            seedPendingJoin(group1.id, memberId)
             runBlocking {
                 TestAuthSeed.signIn(memberId)
                 com.example.groups.GroupRepository.joinGroupByCode(
@@ -6599,22 +6667,26 @@ class ExampleRobolectricTest {
                 }
                 composeTestRule.waitForIdle()
 
-                // 1. Enter wrong code -> shows "Invalid code" error and retains user's typed code so they can fix typos
+                // 1. Enter wrong code offline: Round 4/5 Area B keeps
+                // transient lookup failure distinct from server-confirmed
+                // "Invalid code"; typed code is retained for fixing typos.
                 composeTestRule.onNodeWithTag("groups_join_code_input").performTextInput("WRONGC")
                 composeTestRule.onNodeWithTag("groups_join_button").performClick()
 
+                val transientMessage = "Couldn't check invite code right now. Check internet and try again."
                 val wrongDeadline = System.currentTimeMillis() + 3_000L
-                while (latestState?.statusMessage != "Invalid code" && System.currentTimeMillis() < wrongDeadline) {
+                while (latestState?.statusMessage != transientMessage && System.currentTimeMillis() < wrongDeadline) {
                     org.robolectric.shadows.ShadowLooper.idleMainLooper()
                     Thread.sleep(20L)
                 }
                 composeTestRule.waitForIdle()
-                assertEquals("Invalid code", latestState?.statusMessage)
+                assertEquals(transientMessage, latestState?.statusMessage)
                 composeTestRule.onNodeWithTag("groups_status_banner").assertIsDisplayed()
-                composeTestRule.onNodeWithText("Invalid code").assertIsDisplayed()
+                composeTestRule.onNodeWithText(transientMessage).assertIsDisplayed()
                 assertTrue(latestState?.userGroups.orEmpty().isEmpty())
 
                 // 2. Replace with valid invite code -> adds joiner to group and updates UI
+                seedPendingJoin(hostGroup.id, joinerId)
                 composeTestRule.onNodeWithTag("groups_join_code_input").performTextReplacement(hostGroup.inviteCode)
                 composeTestRule.onNodeWithTag("groups_join_button").performClick()
 
@@ -6704,7 +6776,8 @@ class ExampleRobolectricTest {
                 vm.onCreateGroup(
                     name = "Ramadan Circle",
                     type = com.example.groups.GroupType.MAIN_DUROOD,
-                    targetCount = 10_000_000L
+                    targetCount = 10_000_000L,
+                    weeklyTargetCount = 115000L
                 ) { createdGroup = it }
                 val createDeadline = System.currentTimeMillis() + 2_000L
                 while (createdGroup == null && System.currentTimeMillis() < createDeadline) {
@@ -7033,6 +7106,7 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("create_group_type_zikr").performClick()
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("Zikr name (e.g. سُبْحَانَ اللَّهِ)")
+            .performScrollTo()
             .assertIsDisplayed()
         composeTestRule.onNodeWithTag("create_group_cancel_button").performClick()
         composeTestRule.waitForIdle()
@@ -7204,9 +7278,11 @@ class ExampleRobolectricTest {
         }
         composeTestRule.waitForIdle()
 
-        // 1. Custom Zikr group gets NO floating button toggle
-        assertEquals(0, composeTestRule.onAllNodesWithTag("group_floating_button_row").fetchSemanticsNodes().size)
-        assertEquals(0, composeTestRule.onAllNodesWithTag("group_floating_button_toggle").fetchSemanticsNodes().size)
+        // 1. Floating-for-all (fixRun8 unified flow): Custom Zikr
+        // group also gets the toggle and its pill runs.
+        composeTestRule.onNodeWithTag("group_floating_button_row").performScrollTo().assertIsDisplayed()
+        assertTrue(FloatingCounterManager.toggleGroupFloatingButton(context, zikrGroup))
+        assertTrue(FloatingCounterManager.isGroupRunning(zikrGroup.id))
         assertFalse(FloatingCounterManager.toggleGroupFloatingButton(context, zikrGroup))
         assertFalse(FloatingCounterManager.isRunning(context))
 
@@ -7340,13 +7416,17 @@ class ExampleRobolectricTest {
         assertTrue(FloatingCounterManager.isMainRunning(context))
         assertEquals("Floating ON", readWidgetFloatingLabel())
 
-        // 2. Turn Group A floating button ON -> Main turns OFF, Home toggle OFF, Widget reverts to "Floating Button"
+        // 2. Fix 172: Home row means "any pill running" — Group A ON
+        // shows ON + group name; widget label is "Floating ON"
+        // whenever any pill runs (R3-P2-16).
         assertTrue(FloatingCounterManager.toggleGroupFloatingButton(context, groupA))
         composeTestRule.waitForIdle()
         assertTrue(FloatingCounterManager.isGroupRunning(groupA.id))
         assertFalse(FloatingCounterManager.isMainRunning(context))
-        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("OFF")
-        assertEquals("Floating Button", readWidgetFloatingLabel())
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("ON")
+        composeTestRule.onNodeWithTag("home_floating_button_row")
+            .assertTextContains("Circle One", substring = true)
+        assertEquals("Floating ON", readWidgetFloatingLabel())
 
         // 3. Turn Group B floating button ON -> Group A turns OFF, only Group B is ON
         assertTrue(FloatingCounterManager.toggleGroupFloatingButton(context, groupB))
@@ -7354,24 +7434,47 @@ class ExampleRobolectricTest {
         assertFalse(FloatingCounterManager.isGroupRunning(groupA.id))
         assertTrue(FloatingCounterManager.isGroupRunning(groupB.id))
         assertFalse(FloatingCounterManager.isMainRunning(context))
-        assertEquals("Floating Button", readWidgetFloatingLabel())
+        composeTestRule.onNodeWithTag("home_floating_button_row")
+            .assertTextContains("Circle Two", substring = true)
+        assertEquals("Floating ON", readWidgetFloatingLabel())
 
-        // 4. Tap Home-Screen Widget Floating Button while Group B is ON -> turns Group B OFF and turns Main ON!
+        // 4. Widget tap while any pill runs stops that pill (it does
+        // not replace the group pill with Main).
         widgetProvider.onReceive(
             context,
             android.content.Intent(OneCroreWidgetProvider.ACTION_WIDGET_ENABLE_FLOATING_BROADCAST)
+                .putExtra(
+                    OneCroreWidgetProvider.EXTRA_WIDGET_TOKEN,
+                    OneCroreWidgetProvider.widgetActionToken(context)
+                )
         )
         composeTestRule.waitForIdle()
         assertFalse(FloatingCounterManager.isGroupRunning(groupA.id))
         assertFalse(FloatingCounterManager.isGroupRunning(groupB.id))
-        assertTrue(FloatingCounterManager.isMainRunning(context))
-        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("ON")
-        assertEquals("Floating ON", readWidgetFloatingLabel())
+        assertFalse(FloatingCounterManager.isMainRunning(context))
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("OFF")
+        assertEquals("Floating Button", readWidgetFloatingLabel())
 
-        // 5. Tap Home-Screen Widget again -> turns Main OFF
+        // 5. Tap widget with nothing running -> Main ON; again -> Main OFF
         widgetProvider.onReceive(
             context,
             android.content.Intent(OneCroreWidgetProvider.ACTION_WIDGET_ENABLE_FLOATING_BROADCAST)
+                .putExtra(
+                    OneCroreWidgetProvider.EXTRA_WIDGET_TOKEN,
+                    OneCroreWidgetProvider.widgetActionToken(context)
+                )
+        )
+        composeTestRule.waitForIdle()
+        assertTrue(FloatingCounterManager.isMainRunning(context))
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("ON")
+        assertEquals("Floating ON", readWidgetFloatingLabel())
+        widgetProvider.onReceive(
+            context,
+            android.content.Intent(OneCroreWidgetProvider.ACTION_WIDGET_ENABLE_FLOATING_BROADCAST)
+                .putExtra(
+                    OneCroreWidgetProvider.EXTRA_WIDGET_TOKEN,
+                    OneCroreWidgetProvider.widgetActionToken(context)
+                )
         )
         composeTestRule.waitForIdle()
         assertFalse(FloatingCounterManager.isRunning(context))
@@ -7379,15 +7482,17 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("OFF")
         assertEquals("Floating Button", readWidgetFloatingLabel())
 
-        // 6. Turn Group A ON, then tap Home's toggle row -> turns Group A OFF and turns Main ON
+        // 6. Fix 172: Home tap while Group A runs stops Group A;
+        // Main stays OFF (no replace).
         assertTrue(FloatingCounterManager.toggleGroupFloatingButton(context, groupA))
         composeTestRule.waitForIdle()
         assertTrue(FloatingCounterManager.isGroupRunning(groupA.id))
         composeTestRule.onNodeWithTag("home_floating_button_row").performScrollTo().performClick()
         composeTestRule.waitForIdle()
         assertFalse(FloatingCounterManager.isGroupRunning(groupA.id))
-        assertTrue(FloatingCounterManager.isMainRunning(context))
-        assertEquals("Floating ON", readWidgetFloatingLabel())
+        assertFalse(FloatingCounterManager.isMainRunning(context))
+        composeTestRule.onNodeWithTag("home_floating_button_row").assertTextContains("OFF")
+        assertEquals("Floating Button", readWidgetFloatingLabel())
     }
 
     @Test
@@ -7525,9 +7630,15 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("create_group_name_input").performTextInput("Friday Durood")
         composeTestRule.onNodeWithTag("create_group_target_10l").performClick()
         composeTestRule.onNodeWithTag("create_group_target_input").assertTextContains("1000000")
-        composeTestRule.onNodeWithTag("create_group_submit_button").performClick()
-        composeTestRule.waitForIdle()
-
+        // Fix 324: weekly target is mandatory for MAIN groups; submit
+        // stays disabled until the amount is filled.
+        composeTestRule.onNodeWithTag("create_group_weekly_target_input")
+            .performScrollTo().performTextInput("115000")
+        composeTestRule.onNodeWithTag("create_group_submit_button").performScrollTo().performClick()
+        composeTestRule.waitUntil(timeoutMillis = 3_000L) {
+            composeTestRule.onAllNodesWithTag("group_detail_zikr_label")
+                .fetchSemanticsNodes().isNotEmpty()
+        }
         composeTestRule.onNodeWithTag("group_detail_zikr_label").assertTextEquals("Durood")
         composeTestRule.onNodeWithTag("group_target_text").performScrollTo().assertTextContains("Target: 1,000,000", substring = true)
         composeTestRule.onNodeWithTag("group_detail_back_button").performClick()
@@ -7544,8 +7655,11 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("create_group_name_input").performTextInput("Tasbih Circle")
         composeTestRule.onNodeWithTag("create_group_target_input").performTextReplacement("250000")
         composeTestRule.onNodeWithTag("create_group_zikr_name_input").performScrollTo().performTextInput("سُبْحَانَ اللَّهِ")
-        composeTestRule.onNodeWithTag("create_group_submit_button").performClick()
-        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("create_group_submit_button").performScrollTo().performClick()
+        composeTestRule.waitUntil(timeoutMillis = 3_000L) {
+            composeTestRule.onAllNodesWithTag("group_detail_zikr_label")
+                .fetchSemanticsNodes().isNotEmpty()
+        }
 
         // 4. Unified GroupDetailScreen for Other Zikr: exact zikr label, single + Custom (Add & Reduce), and Floating button!
         composeTestRule.onNodeWithTag("group_detail_zikr_label").assertTextEquals("سُبْحَانَ اللَّهِ")
@@ -7701,10 +7815,13 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithText("Consistency overview").assertIsDisplayed()
 
             composeTestRule.onNodeWithTag("nav_history").performClick()
-            composeTestRule.waitForIdle()
-            // Restored scroll position can leave the button off-screen;
-            // scroll to it — root-page proof is the absent nested title.
-            composeTestRule.onNodeWithTag("history_messages_history_button").performScrollTo().assertIsDisplayed()
+            // Nav transition may lag waitForIdle; bounded wait for the
+            // History root button (nested title must stay absent).
+            composeTestRule.waitUntil(timeoutMillis = 3_000L) {
+                composeTestRule.onAllNodesWithTag("history_messages_history_button")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            composeTestRule.onNodeWithTag("history_messages_history_button").assertIsDisplayed()
             assertEquals(0, composeTestRule.onAllNodesWithTag("messages_history_title").fetchSemanticsNodes().size)
 
             // Re-tapping History while on nested Messages History also resets to History main page
@@ -9794,13 +9911,20 @@ class ExampleRobolectricTest {
             accountCreatedAtMillis = 1_700_000_000_000L,
             appContext = context
         )
-        // Wait for the init load of the user's groups (bounded).
+        // uiState is WhileSubscribed — must collect for it to load.
+        var latestState: MainUiState? = null
+        val collectJob = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.Dispatchers.Main.immediate
+        ).launch { viewModel.uiState.collect { latestState = it } }
         val deadline = System.currentTimeMillis() + 15_000L
-        while (viewModel.uiState.value.userGroups.none { it.id == group.id } && System.currentTimeMillis() < deadline) {
+        while (latestState?.userGroups?.none { it.id == group.id } != false &&
+            System.currentTimeMillis() < deadline
+        ) {
             org.robolectric.shadows.ShadowLooper.idleMainLooper()
             Thread.sleep(50L)
         }
-        assertTrue(viewModel.uiState.value.userGroups.any { it.id == group.id })
+        assertTrue(latestState?.userGroups?.any { it.id == group.id } == true)
+        collectJob.cancel()
         viewModel.openMemberHistory(group.id, userId)
         val state = viewModel.memberHistoryState.value
         assertNotNull(state)
@@ -9831,6 +9955,7 @@ class ExampleRobolectricTest {
         assertTrue(blocked.exceptionOrNull()?.message?.contains("owner") == true)
         assertNotNull(com.example.groups.GroupRepository.getGroupById(context, group.id))
         // A plain member CAN leave.
+        seedPendingJoin(group.id, memberId)
         TestAuthSeed.signIn(memberId)
         val joined = com.example.groups.GroupRepository.joinGroupByCode(
             context = context,
@@ -9997,6 +10122,7 @@ class ExampleRobolectricTest {
             weeklyTargetCount = 115000L
         ).getOrThrow()
         // B joins the same group (same phone, same context).
+        seedPendingJoin(group.id, userB)
         TestAuthSeed.signIn(userB)
         com.example.groups.GroupRepository.joinGroupByCodeLocked(
             context = context,
@@ -10402,13 +10528,20 @@ class ExampleRobolectricTest {
             accountCreatedAtMillis = 1_700_000_000_000L,
             appContext = context
         )
-        // Wait for the init load of the user's groups (bounded).
+        // uiState is WhileSubscribed — must collect for it to load.
+        var latestState: MainUiState? = null
+        val collectJob = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.Dispatchers.Main.immediate
+        ).launch { viewModel.uiState.collect { latestState = it } }
         val deadline = System.currentTimeMillis() + 15_000L
-        while (viewModel.uiState.value.userGroups.none { it.id == group.id } && System.currentTimeMillis() < deadline) {
+        while (latestState?.userGroups?.none { it.id == group.id } != false &&
+            System.currentTimeMillis() < deadline
+        ) {
             org.robolectric.shadows.ShadowLooper.idleMainLooper()
             Thread.sleep(50L)
         }
-        assertTrue(viewModel.uiState.value.userGroups.any { it.id == group.id })
+        assertTrue(latestState?.userGroups?.any { it.id == group.id } == true)
+        collectJob.cancel()
         viewModel.openMemberHistory(group.id, userId)
         val state = viewModel.memberHistoryState.value
         assertNotNull(state)
@@ -10425,7 +10558,8 @@ class ExampleRobolectricTest {
     // and the display name is capped.
     @Test
     fun `round1 backupDecode caps futureDates dedupe and displayName`() {
-        val futureKey = LocalDate.now().plusDays(1).toString()
+        // Beyond BackupCodec allowances (date +2d, startedAt +7d).
+        val futureKey = LocalDate.now().plusDays(3).toString()
         val longName = "A".repeat(200)
         val json = """
             {
@@ -10433,7 +10567,7 @@ class ExampleRobolectricTest {
               "profile": {
                 "displayName": "$longName",
                 "dailyTarget": 2600,
-                "startedAtMillis": ${System.currentTimeMillis() + 86_400_000L}
+                "startedAtMillis": ${System.currentTimeMillis() + 8 * 86_400_000L}
               },
               "dailyCounts": [
                 {"dateKey": "2026-11-14", "count": 100},

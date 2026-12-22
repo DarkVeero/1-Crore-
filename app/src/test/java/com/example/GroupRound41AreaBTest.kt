@@ -256,7 +256,19 @@ class GroupRound41AreaBTest {
                 "b".repeat(18) + "\u2026",
             clean
         )
-        assertFalse(clean.any { it.isHighSurrogate() })
+        // No LONE surrogate: the kept emoji is a paired
+        // high+low, so a bare isHighSurrogate scan fails
+        // on the legit pair itself (round-3 triage).
+        assertFalse(
+            clean.indices.any { i ->
+                (clean[i].isHighSurrogate() &&
+                    (i + 1 >= clean.length ||
+                        !clean[i + 1].isLowSurrogate())) ||
+                    (clean[i].isLowSurrogate() &&
+                        (i == 0 ||
+                            !clean[i - 1].isHighSurrogate()))
+            }
+        )
     }
 
     // F2) Share message + subject: mega group name

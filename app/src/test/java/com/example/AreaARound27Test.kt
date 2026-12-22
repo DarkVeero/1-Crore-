@@ -337,16 +337,23 @@ class AreaARound27Test {
                 .config[SemanticsActions.OnClick].label
         )
         // Pencil icon: visual only, no click action, and no
-        // duplicate contentDescription node.
-        composeTestRule.onNodeWithTag("edit_day_2026-12-14")
-            .assertHasNoClickAction()
+        // duplicate contentDescription node. The pencil sits
+        // inside the merged clickable row, so its tag only
+        // exists in the unmerged tree (CI finder error,
+        // round 3 — same shape as the header above).
+        composeTestRule.onNodeWithTag(
+            "edit_day_2026-12-14", useUnmergedTree = true
+        ).assertHasNoClickAction()
         assertEquals(
             0,
             composeTestRule.onAllNodesWithContentDescription(
                 "Edit count for Yesterday · 14 Dec 2026"
             ).fetchSemanticsNodes().size
         )
-        dayRow.performClick()
+        // Same Robolectric touch-injection limit as the
+        // header above: activate via the OnClick semantics
+        // action TalkBack uses.
+        dayRow.performSemanticsAction(SemanticsActions.OnClick)
         assertEquals(1, edits)
     }
 
