@@ -96,37 +96,79 @@ jobs:
           path: "1 Crore.apk"
           if-no-files-found: error
 
-      # Tests APK upload ke BAAD chalte hain aur continue-on-error
-      # NAHI hai: failure run ko laal karega (sach dikhega) lekin
-      # release APK pehle hi ban/upload ho chuka hoga.
-      # Sirf debug variant: release variant wohi test source
-      # dobara chalata hai.
-      # Robolectric Android SDK 36 sandbox ko Java 21 chahiye
-      # (run 51014844802: Java 17 par har classMethod fail).
-      # APK Java 17 se ban chuka hai; sirf tests ke liye 21.
+  # Unit tests alag matrix job mein: 8 shards, har shard apna
+  # runner (single-fork poori suite 93+ min, parallel forks
+  # ek runner par aur slow nikle run 51050259928). Shard =
+  # test class files alphabetical, index % 8. failFast band,
+  # full exception logging, continue-on-error NAHI.
+  # Robolectric SDK 36 ko Java 21 chahiye.
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Set up JDK 21 for unit tests
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
-      - name: Unit tests
-        # Init script sirf CI ke liye: failFast band taake poori
-        # suite gini ja sake (pehli failure par rukna nahi),
-        # 2-minute task timeout barha kar 240 minute, aur
-        # maxParallelForks=4 (run 51022217626 single-fork 90-min
-        # timeout par ~259 tests reh gaye thay). Full exception
-        # logging taake har fail ki wajah log mein mile.
-        # App/build files bilkul nahi chhuay.
-        timeout-minutes: 300
+      - name: Set up Android SDK (preinstalled on runner)
+        run: |
+          SDK=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$SDK" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$SDK" >> $GITHUB_ENV
+          if [ -d "$SDK/cmdline-tools/latest" ]; then CT="$SDK/cmdline-tools/latest"; else CT=$(ls -d $SDK/cmdline-tools/*/ | sort -V | tail -n1); fi
+          yes | "$CT/bin/sdkmanager" --licenses || true
+          "$CT/bin/sdkmanager" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Restore google-services.json from secret
+        run: |
+          echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > app/google-services.json
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON }}
+
+      - name: Restore keystores from secrets
+        run: |
+          echo "${KS1}${KS2}${KS3}${KS4}${KS5}${KS6}${KS7}${KS8}" | base64 -d > debug.keystore
+          echo "$RELEASE_KEYSTORE_B64" | base64 -d > my-upload-key.jks
+        env:
+          KS1: ${{ secrets.KS1 }}
+          KS2: ${{ secrets.KS2 }}
+          KS3: ${{ secrets.KS3 }}
+          KS4: ${{ secrets.KS4 }}
+          KS5: ${{ secrets.KS5 }}
+          KS6: ${{ secrets.KS6 }}
+          KS7: ${{ secrets.KS7 }}
+          KS8: ${{ secrets.KS8 }}
+          RELEASE_KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+
+      - name: Write .env with Gemini key
+        run: |
+          if [ -n "$GEMINI_API_KEY" ]; then
+            printf 'GEMINI_API_KEY=%s\n' "$GEMINI_API_KEY" > .env
+          fi
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Unit tests shard ${{ matrix.shard }}
         run: |
           cat > /tmp/ci-test-init.gradle <<'INIT'
           allprojects {
               afterEvaluate {
                   tasks.withType(Test).configureEach {
                       failFast = false
-                      maxParallelForks = 4
-                      timeout = java.time.Duration.ofMinutes(240)
+                      timeout = java.time.Duration.ofMinutes(100)
                       testLogging {
                           events "failed", "skipped"
                           exceptionFormat = "full"
@@ -137,16 +179,18 @@ jobs:
               }
           }
           INIT
-          gradle :app:testDebugUnitTest --no-daemon --console=plain -I /tmp/ci-test-init.gradle
+          FILTERS=$(ls app/src/test/java/com/example/*Test.kt | xargs -n1 basename | sed 's/\.kt$//' | sort | awk -v s=${{ matrix.shard }} 'NR % 8 == s {printf "--tests com.example.%s ", $0}')
+          echo "Shard ${{ matrix.shard }} filters: $FILTERS"
+          gradle :app:testDebugUnitTest --no-daemon --console=plain -I /tmp/ci-test-init.gradle $FILTERS
         env:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
 
-      - name: Upload unit test reports
+      - name: Upload unit test reports shard ${{ matrix.shard }}
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: unit-test-reports
+          name: unit-test-reports-shard-${{ matrix.shard }}
           path: |
             app/build/reports/tests/testDebugUnitTest
             app/build/test-results/testDebugUnitTest
