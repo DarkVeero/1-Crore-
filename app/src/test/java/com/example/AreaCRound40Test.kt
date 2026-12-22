@@ -447,10 +447,16 @@ class AreaCRound40Test {
             setOf("valid_1"),
             AnnouncementScheduleStore.getPendingDeletes(context)
         )
+        // Cluster B reclassify (proof): Android
+        // org.json JSONStringer escapes '/' as
+        // "\/", so the quarantined raw carries
+        // a\/b, never a/b — the quarantine
+        // itself worked; the assert form was
+        // wrong for the Android serializer.
         assertTrue(
             schedulePrefs().readPreservedCorruptRaw(
                 "pending_delete_announcement_ids"
-            )?.contains("a/b") == true
+            )?.contains("a\\/b") == true
         )
         // The next write persists only valid ids.
         AnnouncementScheduleStore.addPendingDelete(
@@ -459,7 +465,7 @@ class AreaCRound40Test {
         val storedRaw = schedulePrefs().getString(
             "pending_delete_announcement_ids", ""
         ).orEmpty()
-        assertFalse("a/b" in storedRaw)
+        assertFalse("a\\/b" in storedRaw)
         assertEquals(
             setOf("valid_1", "valid_3"),
             AnnouncementScheduleStore.getPendingDeletes(context)

@@ -1928,7 +1928,21 @@ internal object OrderedIdListStore {
                         // Round 62 Area C (F1):
                         // a second root after
                         // the first closed.
-                        noteOutsideRoot()
+                        // Cluster B fix: the FIRST
+                        // root bracket is not leading
+                        // garbage — noteOutsideRoot()
+                        // here ran before sawRoot was
+                        // set, so every legit raw
+                        // poisoned itself and every
+                        // mega frequency record
+                        // ranked 0/stale. Only a
+                        // bracket after the root
+                        // closed is trailing garbage.
+                        if (frames.isEmpty() &&
+                            rootClosed
+                        ) {
+                            trailingGarbage = true
+                        }
                         sawRoot = true
                         if (frames.isNotEmpty() &&
                             !valueStartOk()
@@ -2074,8 +2088,15 @@ internal object OrderedIdListStore {
                 }
             }
         }
-        return lastByParent.mapValues { (_, byParent) ->
-            byParent.values.maxOrNull() ?: 0L
+        // Cluster B fix: every requested field
+        // reads 0 when never recorded (leading
+        // garbage shifted the field out of
+        // fieldDepth, so no record landed and
+        // callers saw null, not the poisoned 0
+        // the malformed-parent rule promises).
+        return fields.associateWith { field ->
+            lastByParent[field]?.values
+                ?.maxOrNull() ?: 0L
         }
     }
 
@@ -3416,8 +3437,19 @@ internal fun boundedTrimmedSpanOrNull(
 internal fun firstStorableAnnouncementId(
     vararg values: Any?
 ): String? =
+    // Cluster B fix: judge the id VERBATIM,
+    // never trimmed — isStorableAnnouncementId
+    // rejects a padded " abc " (Round 39 F3:
+    // invalid-form ids rejected at every
+    // entry, parser included), but trimming
+    // here rescued it to "abc" on the FCM
+    // retract / parse / launch paths alone,
+    // so a retract acted on an id form every
+    // other entry refuses. A blank alias is
+    // not storable and still falls through
+    // to the next alias.
     values.firstNotNullOfOrNull {
-        (it as? String)?.trim()?.takeIf { v ->
+        (it as? String)?.takeIf { v ->
             OrderedIdListStore.isStorableAnnouncementId(v)
         }
     }
@@ -5818,7 +5850,17 @@ object AnnouncementParser {
                     val value = raw.toLong()
                     // Epoch seconds / millis / micros /
                     // nanos by magnitude (F23).
+                    // Cluster B fix: the open-ended
+                    // Long.MAX_VALUE sentinel must
+                    // survive magnitude scaling —
+                    // value / 1_000_000 destroyed it
+                    // before clampTimestampMillis
+                    // could preserve it, so an
+                    // absent/explicit-MAX end read
+                    // the 2100 cap, never MAX.
                     when {
+                        value == Long.MAX_VALUE &&
+                            preserveOpenEnded -> value
                         value in 1_000_000_000L..9_999_999_999L ->
                             value * 1000L
                         value in 100_000_000_000_000L..
@@ -5952,6 +5994,8 @@ object AnnouncementParser {
                     } ?: return defaultMillis
                     return clampTimestampMillis(
                         when {
+                            cheap == Long.MAX_VALUE &&
+                                preserveOpenEnded -> cheap
                             cheap in
                                 1_000_000_000L..
                                 9_999_999_999L ->
@@ -6001,6 +6045,8 @@ object AnnouncementParser {
                 numeric?.let { value ->
                     return clampTimestampMillis(
                         when {
+                            value == Long.MAX_VALUE &&
+                                preserveOpenEnded -> value
                             value in 1_000_000_000L..
                                 9_999_999_999L ->
                                 value * 1000L
