@@ -3248,20 +3248,22 @@ class ExampleRobolectricTest {
 
             composeTestRule.onNodeWithTag("announcement_dialog_card").assertIsDisplayed()
             // Banner uses the dialog's own safeAnnouncementImageLoader
-            // (no-redirect singleton), bypassing the Coil test loader;
-            // the real example.com fetch fails and the banner is removed.
-            // Round-4 triage C: while the 168dp banner placeholder
-            // stands, the body is squeezed out of the card on the
-            // 320x470 Robolectric window — wait for the error
-            // removal before asserting the body.
+            // (no-redirect singleton), bypassing the Coil test loader,
+            // so its load/error outcome rides the real network.
             // Round-5 triage C: the card merges descendants, so
             // the banner tag lives only in the unmerged tree
             // (CI: "unmerged tree contains 1 node").
+            // Round-6 triage C: waiting for the network-error
+            // removal timed out at 10s in CI (no/fast-fail egress
+            // not guaranteed) and the 168dp placeholder squeezes
+            // the body out of the 320x470 card. Assert the banner
+            // leg as-is, then re-render the same announcement
+            // without the banner for the body/button legs.
             composeTestRule.onNodeWithTag("announcement_dialog_image", useUnmergedTree = true).assertExists()
-            composeTestRule.waitUntil(timeoutMillis = 10_000L) {
-                composeTestRule.onAllNodesWithTag("announcement_dialog_image", useUnmergedTree = true)
-                    .fetchSemanticsNodes().isEmpty()
-            }
+            composeTestRule.onNodeWithTag("announcement_dialog_title", useUnmergedTree = true).assertTextEquals("السلام علیکم 🌙✨")
+            currentAnnouncement = linkAnnouncement.copy(imageUrl = null)
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("announcement_dialog_image", useUnmergedTree = true).assertDoesNotExist()
             composeTestRule.onNodeWithTag("announcement_dialog_title", useUnmergedTree = true).assertTextEquals("السلام علیکم 🌙✨")
             composeTestRule.onNodeWithTag("announcement_dialog_body", useUnmergedTree = true).assertIsDisplayed()
             composeTestRule.onNodeWithTag("announcement_action_button")
@@ -6692,10 +6694,26 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("group_delete_confirm_button").performClick()
             composeTestRule.waitForIdle()
 
-            assertNull(com.example.groups.GroupRepository.getGroupById(context, group1.id))
+            // Round-6 triage A: Round 6 Area B P2 made local
+            // delete per-user and reversible — the cloud delete
+            // cannot land here (offline Firestore), so the
+            // registry copy survives for the remaining member
+            // (creator/owner slot transferred, actor removed)
+            // and a pending-delete retry is owed. The group is
+            // gone for the deleting creator immediately; it is
+            // deleted for everyone only when that retry lands.
             assertFalse(
-                com.example.groups.GroupRepository.getGroupsForUser(context, memberId)
+                com.example.groups.GroupRepository.getGroupsForUser(context, creatorId)
                     .any { it.id == group1.id }
+            )
+            assertTrue(
+                com.example.groups.GroupRepository.getPendingDeleteSyncIdsForTest(context)
+                    .contains("${group1.id}|$creatorId")
+            )
+            assertEquals(
+                listOf(memberId),
+                com.example.groups.GroupRepository.getGroupById(context, group1.id)
+                    ?.members?.map { it.userId }
             )
             assertEquals(4_200L, runBlocking { db.dailyCountDao().getTotalCountOnce(creatorId) })
             composeTestRule.onNodeWithText("4 of 5 group slots used").assertIsDisplayed()
@@ -7736,7 +7754,27 @@ class ExampleRobolectricTest {
                                     groups = com.example.groups.GroupRepository.getGroupsForUser(context, userId)
                                 }
                             },
-                            onIncrementCustomZikr = { _, _ -> }
+                            // Round-6 triage A: the detail screen
+                            // routes CUSTOM_ZIKR + Custom to
+                            // onIncrementCustomZikr (GroupsScreens
+                            // confirm), not onAdjustMainGroupCount
+                            // — the stub swallowed Add 25 (total
+                            // stayed 0). Wire it like the VM does
+                            // (onIncrementCustomZikrGroup).
+                            onIncrementCustomZikr = { gid, delta ->
+                                testScope.launch {
+                                    com.example.groups.GroupRepository.incrementCustomZikrGroup(
+                                        context = context,
+                                        userId = userId,
+                                        displayName = "Malik",
+                                        groupId = gid,
+                                        delta = delta,
+                                        todayDateKey = todayKey,
+                                        pushToCloud = false
+                                    )
+                                    groups = com.example.groups.GroupRepository.getGroupsForUser(context, userId)
+                                }
+                            }
                         )
                     }
 
@@ -7825,6 +7863,12 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("group_main_mode_reduce").assertIsDisplayed()
         composeTestRule.onNodeWithTag("group_main_custom_input").performTextInput("25")
         composeTestRule.onNodeWithTag("group_main_custom_confirm").performClick()
+        // incrementCustomZikrGroup runs on IO; waitForIdle
+        // does not wait for it.
+        composeTestRule.waitUntil(timeoutMillis = 15_000L) {
+            groups.firstOrNull { it.id == selectedGroupId }
+                ?.effectiveGroupTotal == 25L
+        }
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("group_total_value").assertTextEquals("25")
 
@@ -7834,6 +7878,10 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("group_main_mode_reduce").performClick()
         composeTestRule.onNodeWithTag("group_main_custom_input").performTextInput("5")
         composeTestRule.onNodeWithTag("group_main_custom_confirm").performClick()
+        composeTestRule.waitUntil(timeoutMillis = 15_000L) {
+            groups.firstOrNull { it.id == selectedGroupId }
+                ?.effectiveGroupTotal == 20L
+        }
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("group_total_value").assertTextEquals("20")
 
