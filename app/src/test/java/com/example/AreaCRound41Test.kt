@@ -379,10 +379,16 @@ class AreaCRound41Test {
             .getTombstonedIds(context, "u1")
         assertEquals(200, read.size)
         assertTrue("real_0:$now" in read)
+        // Cluster B reclassify (proof): Android
+        // org.json JSONStringer escapes '/' as
+        // "\/", so the quarantined raw carries
+        // a\/b, never a/b — the quarantine
+        // itself worked; the assert form was
+        // wrong for the Android serializer.
         assertTrue(
             historyPrefs().readPreservedCorruptRaw(
                 "history_tombstones_u1"
-            )?.contains("a/b") == true
+            )?.contains("a\\/b") == true
         )
         OrderedIdListStore.addBounded(
             historyPrefs(), "history_tombstones_u1",
@@ -392,7 +398,7 @@ class AreaCRound41Test {
         val storedRaw = historyPrefs().getString(
             "history_tombstones_u1", ""
         ).orEmpty()
-        assertFalse("a/b" in storedRaw)
+        assertFalse("a\\/b" in storedRaw)
         assertFalse("99999999999999" in storedRaw)
         assertEquals(
             200,
