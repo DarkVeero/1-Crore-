@@ -184,14 +184,25 @@ class AreaARound11Test {
             setSignOutInFlightForTest(true)
             vm.deleteAccount { }
             assertFalse(vm.backupTransferState.deleteConfirmInFlight.value)
+            // Round 25 Area A F2: dropped-delete message is
+            // status-only now (dual notice+status showed it
+            // twice). uiState combine is async — poll it.
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (vm.uiState.value.statusMessage == null &&
+                System.currentTimeMillis() < deadline
+            ) {
+                ShadowLooper.idleMainLooper()
+                Thread.sleep(25L)
+            }
             assertTrue(
-                vm.backupTransferState.notice.value!!
+                vm.uiState.value.statusMessage!!
                     .contains("did not start")
             )
             assertTrue(
-                vm.backupTransferState.notice.value!!
+                vm.uiState.value.statusMessage!!
                     .contains("Nothing was deleted")
             )
+            assertNull(vm.backupTransferState.notice.value)
             assertFalse(
                 WidgetAndFloatingBridge.isDeletionInProgress(context, userId)
             )

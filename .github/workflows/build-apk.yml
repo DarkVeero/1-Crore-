@@ -111,7 +111,21 @@ jobs:
           java-version: "21"
 
       - name: Unit tests
-        run: gradle :app:testDebugUnitTest --no-daemon --console=plain
+        # Init script sirf CI ke liye: failFast band taake poori
+        # suite gini ja sake (pehli failure par rukna nahi), aur
+        # 2-minute task timeout barha kar 90 minute (1949 tests
+        # pehli dafa asal mein chal rahe hain). App/build files
+        # bilkul nahi chhuay.
+        run: |
+          cat > /tmp/ci-test-init.gradle <<'INIT'
+          allprojects {
+              tasks.withType(Test).configureEach {
+                  failFast = false
+                  timeout = java.time.Duration.ofMinutes(90)
+              }
+          }
+          INIT
+          gradle :app:testDebugUnitTest --no-daemon --console=plain -I /tmp/ci-test-init.gradle
         env:
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
