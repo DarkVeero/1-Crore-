@@ -2248,9 +2248,15 @@ class MainViewModel(
                     userId = currentUserId,
                     mainDuroodTotalCount = metrics.total
                 )
-                if (unseenBadge != null) {
-                    pendingMilestoneBadgeFlow.value = unseenBadge
-                }
+                // Cluster A fix: assign even when null. The
+                // old set-only-on-non-null left a pending
+                // celebration stuck after a History edit
+                // dropped the total below the badge (earned
+                // 0, pending tier still showing). The pending
+                // badge is a pure function of total +
+                // celebrated tier, so every metrics emission
+                // recomputes it whole.
+                pendingMilestoneBadgeFlow.value = unseenBadge
                  
             }
         }

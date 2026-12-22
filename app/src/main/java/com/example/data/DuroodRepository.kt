@@ -4441,9 +4441,27 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
             return false
         }
-        if (getBlockedManualEditCloudCount(uid, key) != null) {
+        val blockedCloudCount = getBlockedManualEditCloudCount(uid, key)
+        if (blockedCloudCount != null) {
             if (record) {
-                recordManualEditConflict(uid, key, counter.currentCount, cloudCount, counter.name)
+                // Cluster A fix: a check that finds the cloud
+                // back AT the baseline is not a new cloud move —
+                // re-recording it overwrote the blocked cloud
+                // count (550) with the baseline (500), so the
+                // re-edit re-based to 500 and over-pushed +50.
+                // Keep the recorded blocked count then; a cloud
+                // that moved again (still off-baseline) refreshes
+                // it, as before.
+                val effectiveCloudCount =
+                    if (cloudCount == counter.lastSyncedCount) {
+                        blockedCloudCount
+                    } else {
+                        cloudCount
+                    }
+                recordManualEditConflict(
+                    uid, key, counter.currentCount,
+                    effectiveCloudCount, counter.name
+                )
             }
             return true
         }
@@ -4489,13 +4507,29 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             }
             return false
         }
-        if (getBlockedManualEditCloudCount(uid, day.dateKey) != null) {
+        val blockedDayCloudCount =
+            getBlockedManualEditCloudCount(uid, day.dateKey)
+        if (blockedDayCloudCount != null) {
             // Round 2 Area A P2-4: a prefs block may have been recorded
             // by a background instance whose in-memory list never
             // reached the UI. Record it here too (record... dedupes
             // and skips counts already surfaced), and refresh the
             // blocked cloud count so a re-edit re-bases to the latest.
-            if (record) recordManualEditConflict(uid, day.dateKey, day.count, cloudCount)
+            // Cluster A fix (counter twin): cloud back AT the
+            // baseline is not a new move — keep the recorded
+            // blocked count instead of overwriting it with the
+            // baseline (re-base would over-push the difference).
+            if (record) {
+                val effectiveCloudCount =
+                    if (cloudCount == day.lastSyncedCount) {
+                        blockedDayCloudCount
+                    } else {
+                        cloudCount
+                    }
+                recordManualEditConflict(
+                    uid, day.dateKey, day.count, effectiveCloudCount
+                )
+            }
             return true
         }
         // Migration: no baseline, nothing to compare against — allow it.

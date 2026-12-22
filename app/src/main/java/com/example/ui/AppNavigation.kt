@@ -961,10 +961,32 @@ internal fun MainTabScaffold(
         NESTED_TAB_SUB_ROUTES.forEach { nestedRoute ->
             navController.clearBackStack(nestedRoute)
         }
+        // Cluster A fix (bottom tab must open its ROOT page):
+        // clearBackStack only drops SAVED state, and the saved
+        // stack for a tab is keyed by the TAB route, not the
+        // nested one — so History -> Messages -> Stats saved
+        // [history, messages] under "history" (popUpTo
+        // saveState) and the next History tap restored
+        // Messages. Pop any live nested entries back to
+        // their root tab WITHOUT saving first, so the
+        // saveState below only ever saves a root entry
+        // (scroll/form state kept, Fix 116) and restoreState
+        // can only land on the root page. Re-tapping the
+        // current tab from a nested screen likewise lands
+        // on its root.
+        val rootRoutes = AppTab.entries.map { it.route }.toSet()
+        while (true) {
+            val topRoute =
+                navController.currentDestination?.route ?: break
+            if (topRoute in rootRoutes) break
+            if (!navController.popBackStack()) break
+        }
 
         if (route == AppTab.HOME.route) {
             val popped = navController.popBackStack(AppTab.HOME.route, inclusive = false)
-            if (!popped && currentRoute != AppTab.HOME.route) {
+            if (!popped &&
+                navController.currentDestination?.route != AppTab.HOME.route
+            ) {
                 navController.navigate(spec.route) {
                     popUpTo(navController.graph.findStartDestination().id) {
                         inclusive = true
@@ -977,7 +999,12 @@ internal fun MainTabScaffold(
             return
         }
 
-        if (currentRoute == spec.route) return
+        // Judge by the live destination, not the composed
+        // currentRoute: the nested pop above may have just
+        // landed on the target root (re-tap from nested).
+        if (navController.currentDestination?.route == spec.route) {
+            return
+        }
 
         navController.navigate(spec.route) {
             popUpTo(navController.graph.findStartDestination().id) {

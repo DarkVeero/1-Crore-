@@ -930,9 +930,14 @@ object GlobalStatsCache {
             "total-durood", "duroodCount",
             "durood_count", "durood-count"
         ).firstNotNullOfOrNull { key ->
+            // Cluster A fix: zero is not a valid total —
+            // a zeroed aggregate doc parsed whole and Home
+            // showed "0 Durood / 0 users" (spec: never
+            // show zero). Zero falls through to a positive
+            // alias twin, else the doc reads as missing.
             parseNonNegativeLong(
                 data[key], MAX_GLOBAL_TOTAL_COUNT
-            )
+            )?.takeIf { it > 0L }
         } ?: return null
         val userCount = listOf(
             "userCount", "user_count",
@@ -950,9 +955,11 @@ object GlobalStatsCache {
             "total-user-count", "memberCount",
             "member_count", "member-count"
         ).firstNotNullOfOrNull { key ->
+            // Zero users beside a real total is the same
+            // zeroed/corrupt doc — never show zero.
             parseNonNegativeLong(
                 data[key], MAX_GLOBAL_USER_COUNT
-            )
+            )?.takeIf { it > 0L }
         } ?: return null
         val sentMilestones = parseMilestoneAliases(data)
         // Fix 160 (Round 10 L3-P2-4): the aggregate writes updatedAtMillis

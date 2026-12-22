@@ -5272,15 +5272,11 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
     // 2). Fewer name words = more exact. Type words (notes/paper/
     // sharh), darja words, audience words, volume words and digits
     // never count as name words.
-    private fun nameWordCount(entry: BookEntry): Int {
-        // Round 42 Area C (F9): generic bookName
-        // ("Books"/"Book"/"Kitab"/کتاب, 28 shipped
-        // rows) is absent — fall back to the title;
-        // a name with no content words never wins
-        // the tie-break with zero. Only izafat
-        // single letters (e/و) drop; other single
-        // letters are real title words.
-        fun countOf(name: String): Int =
+    // Content-word count of a name/title for the
+    // exact-book tie-breaks below. Only izafat
+    // single letters (e/و) drop; other single
+    // letters are real title words.
+    private fun contentWordCount(name: String): Int =
             stripArabicDiacritics(name.lowercase(Locale.ROOT))
                 .split(Regex("[^\\p{L}\\p{N}]+"))
                 .filter { it.isNotEmpty() &&
@@ -5300,8 +5296,15 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
                     ) &&
                     it.none { ch -> ch.isDigit() }
                 }
-                .distinct()
-                .size
+            .distinct()
+            .size
+
+    private fun nameWordCount(entry: BookEntry): Int {
+        // Round 42 Area C (F9): generic bookName
+        // ("Books"/"Book"/"Kitab"/کتاب, 28 shipped
+        // rows) is absent — fall back to the title;
+        // a name with no content words never wins
+        // the tie-break with zero.
         val generic = setOf(
             "books", "book", "kitab", "kitaab", "کتاب"
         )
@@ -5309,10 +5312,26 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
         val fromBookName = if (
             stripArabicDiacritics(bookName.lowercase(Locale.ROOT))
                 in generic
-        ) 0 else countOf(bookName)
+        ) 0 else contentWordCount(bookName)
         val count = if (fromBookName > 0) {
             fromBookName
-        } else countOf(entry.title)
+        } else contentWordCount(entry.title)
+        return if (count > 0) count else 999
+    }
+
+    // Cluster A fix (fix322 volumes buried): the
+    // bookName tie-break alone tied 2=2 between the
+    // Bahar-e-Shariat volumes (bookName بہار شریعت)
+    // and chapter excerpts whose short chapter
+    // bookName (تجہیز و تکفین) also counts 2, so
+    // fetch order filled take(10) with excerpts.
+    // The TITLE breaks that tie the same way: a
+    // volume title is the book name + volume word
+    // (2 content words), an excerpt title carries
+    // its chapter wording (more). Fewer title
+    // content words = more exact, after nameWordCount.
+    private fun titleWordCount(entry: BookEntry): Int {
+        val count = contentWordCount(entry.title)
         return if (count > 0) count else 999
     }
 
@@ -5386,6 +5405,7 @@ class BookRepository(private val context: Context, private val localDb: AppDatab
             }
                 .thenByDescending { (_, matched) -> matched }
                 .thenBy { (entry, _) -> nameWordCount(entry) }
+                .thenBy { (entry, _) -> titleWordCount(entry) }
                 .thenBy { (entry, _) -> typeRank(entry.type, requested) }
         )
     }
