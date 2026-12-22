@@ -119,9 +119,11 @@ jobs:
         run: |
           cat > /tmp/ci-test-init.gradle <<'INIT'
           allprojects {
-              tasks.withType(Test).configureEach {
-                  failFast = false
-                  timeout = java.time.Duration.ofMinutes(90)
+              afterEvaluate {
+                  tasks.withType(Test).configureEach {
+                      failFast = false
+                      timeout = java.time.Duration.ofMinutes(90)
+                  }
               }
           }
           INIT

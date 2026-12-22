@@ -22,6 +22,8 @@ import com.example.widget.WidgetAndFloatingBridge
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -168,6 +170,11 @@ class AreaARound11Test {
         )
         val store = androidx.lifecycle.ViewModelStore()
         store.put("r11a_vm", vm)
+        // uiState is WhileSubscribed — bina collector ke
+        // statusMessage kabhi emit nahi hota.
+        val uiCollector = launch(Dispatchers.Main) {
+            vm.uiState.collect { }
+        }
         try {
             ShadowLooper.idleMainLooper()
             assertTrue(vm.backupTransferState.claimDeleteConfirm())
@@ -207,6 +214,7 @@ class AreaARound11Test {
                 WidgetAndFloatingBridge.isDeletionInProgress(context, userId)
             )
         } finally {
+            uiCollector.cancel()
             setSignOutInFlightForTest(false)
             store.clear()
             ShadowLooper.idleMainLooper()
