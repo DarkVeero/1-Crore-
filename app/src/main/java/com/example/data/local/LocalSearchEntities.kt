@@ -433,7 +433,17 @@ internal const val SHARED_LABEL_SEPARATOR_CHARS =
         // Round 57 Area C (F7): quotes,
         // backtick, ÷, × and … separate
         // like the colon family.
-        "\"'`\u00F7\u00D7\u2026" +
+        // Round 63 Area C (F13) root fix:
+        // the fullwidth grave ｀ (U+FF40)
+        // is the backtick's twin — the
+        // digit list pattern already read
+        // it (jild 3｀4 = {3,4}) and the
+        // ordinal parse split on it
+        // (awwal｀soum = {1,3}), but this
+        // table lacked it, so the dedup
+        // ordinal strip stranded "soum"
+        // in the base and the twin missed.
+        "\"'`\uFF40\u00F7\u00D7\u2026" +
         // Round 58 Area C (F12): ⁚ (205A),
         // ⁝ (205D), ¦ (00A6), ‖ (2016),
         // ⁄ (2044) and ⸮ (2E2E) separate
@@ -1201,6 +1211,37 @@ internal const val BOOK_VOLUME_WORD_NUMBER_GAP =
 internal const val BOOK_VOLUME_REVERSED_SINGULAR_PATTERN =
     "jild|المجلد|مجلد|جلد|volume|vol\\.?|hissa|حصہ|part|" +
         "الجزء|جزء|الجز|جز"
+
+// Round 62-64 Area C (F5/F11) root fix: an
+// exponent-position mark that is NOT e
+// (ⓠ U+24E0 / ə U+1D4A, owner guards) makes
+// the whole numeric token malformed —
+// "جلد 2ⓠ0" truncated to volume 2 by the
+// prefix capture, while the manifest judge
+// rejected its twin. A single-volume capture
+// must not be followed by a letter/mark/
+// symbol plus a digit (the exponent tail
+// shape); a plain suffix with no digit
+// ("jild 2a", "2nd", "2jild") still reads
+// as before, and a real exponent is already
+// inside the capture ("2e1" = 20). Every
+// single-volume judge (field/query/title/
+// dedup strip) carries this one guard; the
+// field judge applies it as a tail check so
+// normalizeBookVolume still sees the prefix
+// as numeric-looking and drops the label.
+internal const val BOOK_VOLUME_EXPONENT_TAIL_GUARD =
+    "(?![\\p{L}\\p{M}\\p{S}][+-]?\\d)"
+
+// The reversed/count captures' twin: the
+// capture must not START at the tail digit
+// of a malformed exponent token either —
+// "2ⓠ5 jild" matched its trailing 5 as
+// the volume once the 2 was guarded. Not
+// preceded by a digit/dot (mid-number, as
+// before) nor by digit+mark (the tail).
+internal const val BOOK_VOLUME_CAPTURE_LOOKBEHIND =
+    "(?<![\\d.]|\\d[\\p{L}\\p{M}\\p{S}])"
 
 private val BOOK_VOLUME_PREFIX =
     Regex(
@@ -2261,8 +2302,17 @@ internal const val BOOK_VOLUME_WORD_RANGE_SEPARATOR_PATTERN =
         "se\\s+laikar|se\\s+laike|" +
         "se\\s+laikr|laikar|laike|" +
         "laikr|" +
-        "to|ta|se|till|until|through|thru|" +
-        "tak|up\\s+to|upto)"
+        // Round 52 Area C (F1) root fix:
+        // longest first — "tak" before its
+        // prefix "ta". Alternation order
+        // let "ta" claim the head of "tak"
+        // wherever no digit/boundary after
+        // the separator forced a backtrack
+        // (the unsafe-key replace keyed
+        // "3 tak 5 wa 7" as "3-k5/7", never
+        // meeting its "3-5/7" twin).
+        "to|tak|ta|se|till|until|through|thru|" +
+        "up\\s+to|upto)"
 
 // The full range pattern: punctuation family
 // (above) plus the word family — one table
@@ -2580,7 +2630,21 @@ internal fun unsafeCombinedBookVolumeKey(raw: String?): String? {
             "/"
         )
         .replace(
-            Regex(BOOK_VOLUME_RANGE_SEPARATOR_PATTERN),
+            // Round 52 Area C (F1) root fix:
+            // a word separator must not be
+            // followed by a letter — the
+            // bare replace let a prefix
+            // alternative claim part of a
+            // longer separator word ("ta"
+            // inside "tak" stranded the k).
+            // The body is combined-like, so
+            // a real separator is followed
+            // by a space or a digit part.
+            Regex(
+                BOOK_VOLUME_RANGE_SEPARATOR_PATTERN +
+                    "(?![a-zA-Z\\u0600-\\u06FF" +
+                    "\\u0900-\\u097F])"
+            ),
             "-"
         )
         .replace(Regex("\\s+"), "")
@@ -2746,8 +2810,30 @@ internal fun boundedBookVolumeNumber(raw: String?): Int? {
     val decimal = normalized.toDoubleOrNull()
         ?.takeIf { it.isFinite() && it == it.toLong().toDouble() }
         ?.toLong()
+    val prefixMatch = BOOK_VOLUME_PREFIX.find(normalized)
+    // Round 62-64 Area C (F5/F11) root fix:
+    // judge the exponent tail whole (see
+    // BOOK_VOLUME_EXPONENT_TAIL_GUARD) —
+    // "جلد 2ⓠ0" / "جلد 2ə0" is no volume,
+    // never the truncated prefix 2. The
+    // prefix pattern itself stays unguarded
+    // so normalizeBookVolume still reads
+    // the field as numeric-looking and
+    // drops it instead of keeping a label.
+    if (normalized.toLongOrNull() == null &&
+        decimal == null && prefixMatch != null
+    ) {
+        val captureEnd =
+            prefixMatch.groups[2]?.range?.last
+        if (captureEnd != null &&
+            Regex("^[\\p{L}\\p{M}\\p{S}][+-]?\\d")
+                .containsMatchIn(
+                    normalized.substring(captureEnd + 1)
+                )
+        ) return null
+    }
     val number = normalized.toLongOrNull() ?: decimal
-        ?: BOOK_VOLUME_PREFIX.find(normalized)?.groupValues?.getOrNull(2)
+        ?: prefixMatch?.groupValues?.getOrNull(2)
             ?.let { prefixed ->
                 // Round 28 Area C (P3): judge the prefixed
                 // decimal whole, like the bare form above —
