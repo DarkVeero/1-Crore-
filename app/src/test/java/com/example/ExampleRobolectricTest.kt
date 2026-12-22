@@ -104,6 +104,13 @@ class ExampleRobolectricTest {
         if (FirebaseApp.getApps(context).isEmpty()) {
             FirebaseApp.initializeApp(context)
         }
+        // Round-4 triage C: Robolectric has no signed-in cloud;
+        // Firestore ops otherwise hang to their 15s timeouts
+        // (create/join callbacks blew 2-3s test deadlines, one
+        // test burned 139s). Offline mode fails cloud reads /
+        // transactions fast and deterministically; local-first
+        // paths under test are unchanged.
+        runCatching { FirebaseFirestore.getInstance().disableNetwork() }
         AuthFlowStore.resetForTest(context)
         GlobalStatsCache.clearCache(context)
         SplashSessionGuard.resetForTest()
@@ -3242,8 +3249,16 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("announcement_dialog_card").assertIsDisplayed()
             // Banner uses the dialog's own safeAnnouncementImageLoader
             // (no-redirect singleton), bypassing the Coil test loader;
-            // the real example.com fetch fails and the banner is removed,
-            // so banner rendering is not assertable here.
+            // the real example.com fetch fails and the banner is removed.
+            // Round-4 triage C: while the 168dp banner placeholder
+            // stands, the body is squeezed out of the card on the
+            // 320x470 Robolectric window — wait for the error
+            // removal before asserting the body.
+            composeTestRule.onNodeWithTag("announcement_dialog_image").assertExists()
+            composeTestRule.waitUntil(timeoutMillis = 10_000L) {
+                composeTestRule.onAllNodesWithTag("announcement_dialog_image")
+                    .fetchSemanticsNodes().isEmpty()
+            }
             composeTestRule.onNodeWithTag("announcement_dialog_title", useUnmergedTree = true).assertTextEquals("السلام علیکم 🌙✨")
             composeTestRule.onNodeWithTag("announcement_dialog_body", useUnmergedTree = true).assertIsDisplayed()
             composeTestRule.onNodeWithTag("announcement_action_button")
@@ -3869,6 +3884,12 @@ class ExampleRobolectricTest {
             priority = 10
         )
 
+        // Round-4 triage A: owner show-once-per-version rule
+        // (16 Dec 2026) — the dispatched push stamps the
+        // version, so the SAME item can never also pop up.
+        // Push leg and popup leg use two scheduled items.
+        val scheduledPopupItem = scheduledItem.copy(id = "run6_sched_popup")
+
         // Incoming FCM payload arriving early before scheduledAt must NOT notify or pop up early
         val shownEarly = com.example.announcements.AnnouncementNotificationHelper.handleIncomingFcmAnnouncement(
             context = context,
@@ -3878,6 +3899,15 @@ class ExampleRobolectricTest {
             audienceContextOverride = com.example.announcements.AnnouncementAudienceContext()
         )
         assertFalse("Scheduled FCM arriving before scheduledAt must wait", shownEarly)
+        assertFalse(
+            com.example.announcements.AnnouncementNotificationHelper.handleIncomingFcmAnnouncement(
+                context = context,
+                item = scheduledPopupItem,
+                nowMillis = now,
+                userIdOverride = "u_run6_sched",
+                audienceContextOverride = com.example.announcements.AnnouncementAudienceContext()
+            )
+        )
         assertEquals(0, com.example.announcements.AnnouncementScheduledDispatcher.dispatchDueAnnouncements(context, nowMillis = now, db = db, userIdOverride = "u_run6_sched"))
 
         // Before scheduledAt, MainViewModel must NOT show the popup
@@ -3914,21 +3944,25 @@ class ExampleRobolectricTest {
             val dispatchedCount = com.example.announcements.AnnouncementScheduledDispatcher.dispatchDueAnnouncements(
                 context = context,
                 nowMillis = twoMinLater,
+                specificAnnouncementId = "run6_sched_2min",
                 db = db,
                 userIdOverride = "u_run6_sched"
             )
             assertEquals(1, dispatchedCount)
             assertTrue(com.example.announcements.AnnouncementScheduleStore.wasPushDispatched(context, "run6_sched_2min"))
 
-            viewModel.performAnnouncementRefresh(nowMillis = twoMinLater) {
+            // Popup judged 11 min after the push: the shared
+            // 10-min gap (Fix 322 Step 3) blocks a same-minute
+            // popup after any push.
+            viewModel.performAnnouncementRefresh(nowMillis = twoMinLater + 11L * 60_000L) {
                 DuroodRepository.AnnouncementFetchResult(items = emptyList(), hadTransientError = false)
             }
             val waitPop = System.currentTimeMillis() + 3_000L
-            while (latestState?.activeAnnouncement?.id != "run6_sched_2min" && System.currentTimeMillis() < waitPop) {
+            while (latestState?.activeAnnouncement?.id != "run6_sched_popup" && System.currentTimeMillis() < waitPop) {
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
                 Thread.sleep(20L)
             }
-            assertEquals("run6_sched_2min", latestState?.activeAnnouncement?.id)
+            assertEquals("run6_sched_popup", latestState?.activeAnnouncement?.id)
             assertFalse("Message-only announcement must have NO action button", latestState?.activeAnnouncement?.hasActionButton == true)
 
             // Caps still apply (dismissing enforces 10-minute cooldown before re-showing)
@@ -3936,7 +3970,7 @@ class ExampleRobolectricTest {
             org.robolectric.shadows.ShadowLooper.idleMainLooper()
             assertNull(latestState?.activeAnnouncement)
 
-            viewModel.performAnnouncementRefresh(nowMillis = twoMinLater + 60_000L) {
+            viewModel.performAnnouncementRefresh(nowMillis = twoMinLater + 12L * 60_000L) {
                 DuroodRepository.AnnouncementFetchResult(items = emptyList(), hadTransientError = false)
             }
             org.robolectric.shadows.ShadowLooper.idleMainLooper()
@@ -4485,6 +4519,7 @@ class ExampleRobolectricTest {
                     else -> {
                         com.example.ui.screens.MessagesHistoryScreen(
                             entries = if (renderEmptyHistory) emptyList() else historyNewestFirst,
+                            historyLoaded = true,
                             onBack = { showMessagesHistoryScreen = false },
                             onActionClick = { clickedJoinItem = it }
                         )
@@ -4770,7 +4805,12 @@ class ExampleRobolectricTest {
         )
         assertEquals(0, shadowNm.allNotifications.size)
 
-        // Urgent announcement MUST bypass 10-min, 3/day, AND 21/week caps for FCM push
+        // Round-4 triage A: Fix 322 Step 3 — urgent bypasses
+        // the 3/day + 21/week ceilings, NOT the 10-min gap;
+        // and show-once-per-version means the pushed item
+        // cannot also pop up. Gap leg at `now` (last show
+        // 1 min ago), ceiling legs at now+11min, separate
+        // popup item judged 11 min after the push stamp.
         val urgentPushItem = ownerUrgentItem!!.copy(
             id = "run8_urgent_push",
             title = "Urgent Alert",
@@ -4779,17 +4819,40 @@ class ExampleRobolectricTest {
             endAtMillis = now + oneDayMs,
             isUrgent = true
         )
+        assertFalse(
+            "Urgent must still respect the 10-min gap",
+            com.example.announcements.AnnouncementFrequencyStore.isEligibleToShow(
+                context = context,
+                userId = uid,
+                announcement = urgentPushItem,
+                nowMillis = now,
+                audienceContext = com.example.announcements.AnnouncementAudienceContext()
+            )
+        )
+        val afterGap = now + 11L * 60_000L
+        assertFalse(
+            "Non-urgent still blocked by exhausted ceilings after the gap",
+            com.example.announcements.AnnouncementFrequencyStore.isEligibleToShow(
+                context = context,
+                userId = uid,
+                announcement = blockedNormal,
+                nowMillis = afterGap,
+                audienceContext = com.example.announcements.AnnouncementAudienceContext()
+            )
+        )
         assertTrue(
             "Urgent FCM push MUST fire even when all caps are exhausted",
             com.example.announcements.AnnouncementNotificationHelper.handleIncomingFcmAnnouncement(
                 context = context,
                 item = urgentPushItem,
-                nowMillis = now,
+                nowMillis = afterGap,
                 userIdOverride = uid,
                 audienceContextOverride = com.example.announcements.AnnouncementAudienceContext()
             )
         )
         assertEquals(1, shadowNm.allNotifications.size)
+        val urgentPopupItem = urgentPushItem.copy(id = "run8_urgent_popup")
+        val popupAt = afterGap + 11L * 60_000L
 
         // Home pop-up via MainViewModel: Urgent announcement shows IMMEDIATELY over normal blocked items
         val auth = FirebaseAuth.getInstance()
@@ -4815,20 +4878,20 @@ class ExampleRobolectricTest {
                 Thread.sleep(20L)
             }
 
-            viewModel.performAnnouncementRefresh(nowMillis = now) {
+            viewModel.performAnnouncementRefresh(nowMillis = popupAt) {
                 DuroodRepository.AnnouncementFetchResult(
-                    items = listOf(blockedNormal, urgentPushItem),
+                    items = listOf(blockedNormal, urgentPopupItem),
                     hadTransientError = false
                 )
             }
             val waitPop = System.currentTimeMillis() + 3_000L
-            while (latestState?.activeAnnouncement?.id != "run8_urgent_push" && System.currentTimeMillis() < waitPop) {
+            while (latestState?.activeAnnouncement?.id != "run8_urgent_popup" && System.currentTimeMillis() < waitPop) {
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
                 Thread.sleep(20L)
             }
             val activeUrgent = latestState?.activeAnnouncement
             assertNotNull("Urgent pop-up must show immediately on Home open", activeUrgent)
-            assertEquals("run8_urgent_push", activeUrgent?.id)
+            assertEquals("run8_urgent_popup", activeUrgent?.id)
             assertTrue(activeUrgent?.isUrgent == true)
 
             // Mark shown, verify normal quota / lastShownAtMillis wasn't bumped to now, then dismiss with X
@@ -4844,9 +4907,9 @@ class ExampleRobolectricTest {
             assertNull(latestState?.activeAnnouncement)
 
             // After dismiss, same urgent item MUST stay dismissed on subsequent refresh
-            viewModel.performAnnouncementRefresh(nowMillis = now + 60_000L) {
+            viewModel.performAnnouncementRefresh(nowMillis = popupAt + 60_000L) {
                 DuroodRepository.AnnouncementFetchResult(
-                    items = listOf(blockedNormal, urgentPushItem),
+                    items = listOf(blockedNormal, urgentPopupItem),
                     hadTransientError = false
                 )
             }
@@ -5008,7 +5071,7 @@ class ExampleRobolectricTest {
                 type = com.example.groups.GroupType.MAIN_DUROOD,
                 weeklyTargetCount = 115000L
             ) { createdMainGroup = it }
-            val deadlineGroup = System.currentTimeMillis() + 2_000L
+            val deadlineGroup = System.currentTimeMillis() + 60_000L
             while (createdMainGroup == null && System.currentTimeMillis() < deadlineGroup) {
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
                 Thread.sleep(20L)
@@ -5115,7 +5178,7 @@ class ExampleRobolectricTest {
                 zikrName = "SubhanAllah",
                 targetCount = 25_000L
             ) { zikrGroup = it }
-            val deadlineZikr = System.currentTimeMillis() + 2_000L
+            val deadlineZikr = System.currentTimeMillis() + 60_000L
             while (zikrGroup == null && System.currentTimeMillis() < deadlineZikr) {
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
                 Thread.sleep(20L)
@@ -5314,7 +5377,7 @@ class ExampleRobolectricTest {
             // Cross 50,000 threshold -> badge #1 unlocks and requests one-time celebration popup
             viewModel.onTapPlusOne()
             val deadlineFirst = System.currentTimeMillis() + 3_000L
-            while (latestState?.pendingMilestoneBadge?.tier != 1 && System.currentTimeMillis() < deadlineFirst) {
+            while ((latestState?.pendingMilestoneBadge?.tier != 1 || latestState?.badgeProgress?.earnedCount != 1) && System.currentTimeMillis() < deadlineFirst) {
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
                 Thread.sleep(20L)
             }
@@ -5368,7 +5431,7 @@ class ExampleRobolectricTest {
                 viewModel.onAddCustomCounterAmount(cid, 200_000L)
             }
             val deadlineSecond = System.currentTimeMillis() + 3_000L
-            while (latestState?.pendingMilestoneBadge?.tier != 2 && System.currentTimeMillis() < deadlineSecond) {
+            while ((latestState?.pendingMilestoneBadge?.tier != 2 || latestState?.badgeProgress?.earnedCount != 2) && System.currentTimeMillis() < deadlineSecond) {
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
                 Thread.sleep(20L)
             }
@@ -6118,7 +6181,12 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithTag("floating_counter_logo").assertIsDisplayed()
             composeTestRule.onNodeWithTag("floating_counter_button").performClick()
-            composeTestRule.waitForIdle()
+            // Tap increment is IO-async; waitForIdle does not
+            // wait for it (round-4 triage C).
+            composeTestRule.waitUntil(timeoutMillis = 15_000L) {
+                composeTestRule.onAllNodesWithTag("floating_counter_flash_number")
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
             composeTestRule.onNodeWithTag("floating_counter_flash_number")
                 .assertIsDisplayed()
                 .assertTextEquals("1")
@@ -6497,7 +6565,7 @@ class ExampleRobolectricTest {
             composeTestRule.waitForIdle()
             composeTestRule.onNodeWithText("5 of 5 group slots used").assertIsDisplayed()
             composeTestRule.onNodeWithTag("groups_limit_notice").assertIsDisplayed()
-            composeTestRule.onNodeWithText("5 groups (max)", substring = true).assertIsDisplayed()
+            composeTestRule.onNodeWithText("You are in 5 groups (max 5)", substring = true).assertIsDisplayed()
 
             // 2. Non-creator MUST NOT see Edit Name icon or Delete Group button on GroupDetailScreen
             viewingUserId = memberId
@@ -6690,7 +6758,7 @@ class ExampleRobolectricTest {
                 composeTestRule.onNodeWithTag("groups_join_code_input").performTextReplacement(hostGroup.inviteCode)
                 composeTestRule.onNodeWithTag("groups_join_button").performClick()
 
-                val joinDeadline = System.currentTimeMillis() + 3_000L
+                val joinDeadline = System.currentTimeMillis() + 60_000L
                 while (joinedGroupId == null && System.currentTimeMillis() < joinDeadline) {
                     org.robolectric.shadows.ShadowLooper.idleMainLooper()
                     Thread.sleep(20L)
@@ -6779,7 +6847,7 @@ class ExampleRobolectricTest {
                     targetCount = 10_000_000L,
                     weeklyTargetCount = 115000L
                 ) { createdGroup = it }
-                val createDeadline = System.currentTimeMillis() + 2_000L
+                val createDeadline = System.currentTimeMillis() + 60_000L
                 while (createdGroup == null && System.currentTimeMillis() < createDeadline) {
                     org.robolectric.shadows.ShadowLooper.idleMainLooper()
                     Thread.sleep(20L)
@@ -7296,9 +7364,19 @@ class ExampleRobolectricTest {
         // side, equal halves — same top edge, toggle to the right of Custom.
         val customBounds = composeTestRule.onNodeWithTag("group_main_custom_button").fetchSemanticsNode().boundsInRoot
         val toggleBounds = composeTestRule.onNodeWithTag("group_floating_button_row").fetchSemanticsNode().boundsInRoot
+        // Round-4 triage A: Row is CenterVertically and the
+        // toggle surface is taller than the pill, so tops
+        // differ by half the height delta — centres align.
         assertTrue(
-            "Expected toggle row beside Custom, same top",
-            toggleBounds.top <= customBounds.top + 2f && toggleBounds.top >= customBounds.top - 2f
+            "Expected toggle row beside Custom, centres aligned",
+            kotlin.math.abs(
+                (toggleBounds.top + toggleBounds.bottom) / 2f -
+                    (customBounds.top + customBounds.bottom) / 2f
+            ) <= 2f
+        )
+        assertTrue(
+            "Expected equal halves",
+            kotlin.math.abs(toggleBounds.width - customBounds.width) <= 2f
         )
         assertTrue("Expected toggle row right of Custom", toggleBounds.left >= customBounds.right - 1f)
 
@@ -7320,7 +7398,7 @@ class ExampleRobolectricTest {
             composeTestRule.onNodeWithTag("floating_counter_button").performClick()
             composeTestRule.waitForIdle()
         }
-        composeTestRule.waitUntil(timeoutMillis = 3_000L) {
+        composeTestRule.waitUntil(timeoutMillis = 15_000L) {
             FloatingCounterManager.state.value.activeGroupTotal == 123L
         }
         composeTestRule.waitForIdle()
@@ -7634,8 +7712,9 @@ class ExampleRobolectricTest {
         // stays disabled until the amount is filled.
         composeTestRule.onNodeWithTag("create_group_weekly_target_input")
             .performScrollTo().performTextInput("115000")
-        composeTestRule.onNodeWithTag("create_group_submit_button").performScrollTo().performClick()
-        composeTestRule.waitUntil(timeoutMillis = 3_000L) {
+        // AlertDialog confirm slot: no scroll parent (round-4 C).
+        composeTestRule.onNodeWithTag("create_group_submit_button").assertIsDisplayed().performClick()
+        composeTestRule.waitUntil(timeoutMillis = 30_000L) {
             composeTestRule.onAllNodesWithTag("group_detail_zikr_label")
                 .fetchSemanticsNodes().isNotEmpty()
         }
@@ -7655,8 +7734,9 @@ class ExampleRobolectricTest {
         composeTestRule.onNodeWithTag("create_group_name_input").performTextInput("Tasbih Circle")
         composeTestRule.onNodeWithTag("create_group_target_input").performTextReplacement("250000")
         composeTestRule.onNodeWithTag("create_group_zikr_name_input").performScrollTo().performTextInput("سُبْحَانَ اللَّهِ")
-        composeTestRule.onNodeWithTag("create_group_submit_button").performScrollTo().performClick()
-        composeTestRule.waitUntil(timeoutMillis = 3_000L) {
+        // AlertDialog confirm slot: no scroll parent (round-4 C).
+        composeTestRule.onNodeWithTag("create_group_submit_button").assertIsDisplayed().performClick()
+        composeTestRule.waitUntil(timeoutMillis = 30_000L) {
             composeTestRule.onAllNodesWithTag("group_detail_zikr_label")
                 .fetchSemanticsNodes().isNotEmpty()
         }
@@ -10505,14 +10585,20 @@ class ExampleRobolectricTest {
         ).getOrThrow()
         // Group ledger: 120 today + 30 "yesterday" (before the group
         // was created — as a polluted ledger/doc would carry).
-        com.example.groups.GroupRepository.adjustMainGroupCount(
-            context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
-            delta = 120L, todayDateKey = today.toString(), pushToCloud = false
-        )
+        // Round-4 triage A: yesterday FIRST — adjusting yesterday
+        // after today rewrites the member row's todayCount/
+        // todayDateKey to 30/yesterday, and sanitizeGroupMemberDays
+        // then caps today's ledger day to the row's effective
+        // today (0), emptying the history. A polluted ledger
+        // carries the old day under a row whose today is today.
         com.example.groups.GroupRepository.adjustMainGroupCount(
             context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
             delta = 30L, todayDateKey = yesterday.toString(), pushToCloud = false
-        )
+        ).getOrThrow()
+        com.example.groups.GroupRepository.adjustMainGroupCount(
+            context = context, userId = userId, displayName = "Ahmad", groupId = group.id,
+            delta = 120L, todayDateKey = today.toString(), pushToCloud = false
+        ).getOrThrow()
         val auth = com.google.firebase.auth.FirebaseAuth.getInstance()
         auth.signOut()
         TestAuthSeed.signIn(userId)

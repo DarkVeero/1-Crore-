@@ -51,6 +51,10 @@ class AreaARound11Test {
         if (FirebaseApp.getApps(context).isEmpty()) {
             FirebaseApp.initializeApp(context)
         }
+        // Round-4 triage C: offline Firestore fails fast
+        // instead of landing a sync status up to 15s later
+        // (see ExampleRobolectricTest setUp).
+        runCatching { FirebaseFirestore.getInstance().disableNetwork() }
         FirebaseAuth.getInstance().signOut()
         setSignOutInFlightForTest(false)
         WidgetAndFloatingBridge.resetForTest(context)
@@ -172,10 +176,35 @@ class AreaARound11Test {
         store.put("r11a_vm", vm)
         // uiState is WhileSubscribed — bina collector ke
         // statusMessage kabhi emit nahi hota.
+        // Round-4 triage C (flaky, passed rounds 2-3): record
+        // every status emission. dropDelete sets the status
+        // synchronously, but a late VM-init sync status could
+        // overwrite it before the combine emitted, so polling
+        // uiState.value never saw the delete message.
+        val seenStatuses = java.util.Collections.synchronizedList(
+            mutableListOf<String?>()
+        )
         val uiCollector = launch(Dispatchers.Main) {
-            vm.uiState.collect { }
+            vm.uiState.collect { seenStatuses.add(it.statusMessage) }
         }
         try {
+            // Wait for VM init to settle (loading done + status
+            // stable for ~1s) so no init writer can land after
+            // the dropped delete and overwrite its message.
+            val settleDeadline = System.currentTimeMillis() + 15_000L
+            var lastStatus: String? = null
+            var stableSince = System.currentTimeMillis()
+            while (System.currentTimeMillis() < settleDeadline) {
+                ShadowLooper.idleMainLooper()
+                val state = vm.uiState.value
+                if (state.isLoading || state.statusMessage != lastStatus) {
+                    lastStatus = state.statusMessage
+                    stableSince = System.currentTimeMillis()
+                } else if (System.currentTimeMillis() - stableSince >= 1_000L) {
+                    break
+                }
+                Thread.sleep(25L)
+            }
             ShadowLooper.idleMainLooper()
             assertTrue(vm.backupTransferState.claimDeleteConfirm())
             assertFalse(
@@ -198,21 +227,18 @@ class AreaARound11Test {
             // status landing first raced the old
             // non-null poll.
             val deadline = System.currentTimeMillis() + 5_000L
-            while (vm.uiState.value.statusMessage
-                    ?.contains("did not start") != true &&
-                System.currentTimeMillis() < deadline
+            while (seenStatuses.none {
+                    it?.contains("did not start") == true
+                } && System.currentTimeMillis() < deadline
             ) {
                 ShadowLooper.idleMainLooper()
                 Thread.sleep(25L)
             }
-            assertTrue(
-                vm.uiState.value.statusMessage!!
-                    .contains("did not start")
-            )
-            assertTrue(
-                vm.uiState.value.statusMessage!!
-                    .contains("Nothing was deleted")
-            )
+            val droppedMessage = seenStatuses.lastOrNull {
+                it?.contains("did not start") == true
+            }
+            assertTrue(droppedMessage != null)
+            assertTrue(droppedMessage!!.contains("Nothing was deleted"))
             assertNull(vm.backupTransferState.notice.value)
             assertFalse(
                 WidgetAndFloatingBridge.isDeletionInProgress(context, userId)
