@@ -17,7 +17,6 @@ import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onNode
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -791,8 +790,10 @@ class AreaARound29Test {
             var vibrations = 0
             vm.onTapPlusOne { vibrations++ }
             awaitTrue("first tap of the new day counts") {
-                db.dailyCountDao()
-                    .getDay(userId, today.toString())?.count == 1L
+                runBlocking {
+                    db.dailyCountDao()
+                        .getDay(userId, today.toString())?.count == 1L
+                }
             }
             assertEquals(1, vibrations)
             assertTrue(

@@ -4187,7 +4187,7 @@ class ExampleRobolectricTest {
                 Thread.sleep(20L)
             }
 
-            var capturedLoaded: ((GlobalCounterStats) -> Unit)? = null
+            var capturedLoaded: ((GlobalCounterStats, Boolean) -> Unit)? = null
             assertTrue(
                 viewModel.attachGlobalStatsListenerIfNeeded { onLoaded, _, _ ->
                     capturedLoaded = onLoaded
@@ -4197,7 +4197,7 @@ class ExampleRobolectricTest {
 
             // 1. Below 1 Lakh (99,999): no milestone announcement pops up
             capturedLoaded?.invoke(
-                GlobalCounterStats(totalCount = 99_999L, userCount = 40L, fetchedAtMillis = t0)
+                GlobalCounterStats(totalCount = 99_999L, userCount = 40L, fetchedAtMillis = t0), true
             )
             viewModel.performAnnouncementRefresh(nowMillis = t0) {
                 DuroodRepository.AnnouncementFetchResult(items = emptyList(), hadTransientError = false)
@@ -4207,7 +4207,7 @@ class ExampleRobolectricTest {
 
             // 2. Crossing 1 Lakh (100,000): message-only milestone_100000 pops up automatically
             capturedLoaded?.invoke(
-                GlobalCounterStats(totalCount = 100_000L, userCount = 42L, fetchedAtMillis = t0)
+                GlobalCounterStats(totalCount = 100_000L, userCount = 42L, fetchedAtMillis = t0), true
             )
             viewModel.performAnnouncementRefresh(nowMillis = t0) {
                 DuroodRepository.AnnouncementFetchResult(items = emptyList(), hadTransientError = false)
@@ -4262,7 +4262,7 @@ class ExampleRobolectricTest {
 
             // 3. Crossing 10 Lakh (1,000,000) within 10-min gap of last show is blocked by frequency cap
             capturedLoaded?.invoke(
-                GlobalCounterStats(totalCount = 1_000_000L, userCount = 120L, fetchedAtMillis = t0 + 60_000L)
+                GlobalCounterStats(totalCount = 1_000_000L, userCount = 120L, fetchedAtMillis = t0 + 60_000L), true
             )
             viewModel.performAnnouncementRefresh(nowMillis = t0 + 60_000L) {
                 DuroodRepository.AnnouncementFetchResult(items = emptyList(), hadTransientError = false)
@@ -6055,7 +6055,7 @@ class ExampleRobolectricTest {
                         onClearStatusMessage = {},
                         onBack = {},
                         onOpenGroup = { screenMode = 1 },
-                        onCreateGroup = { _, _, _, _ -> },
+                        onCreateGroup = { _, _, _, _, _, _, _, _ -> },
                         onJoinByCode = {}
                     )
                     1 -> com.example.ui.screens.GroupDetailScreen(
@@ -6285,7 +6285,7 @@ class ExampleRobolectricTest {
                             onClearStatusMessage = {},
                             onBack = {},
                             onOpenGroup = { activeDetailGroupId = it },
-                            onCreateGroup = { _, _, _, _ -> },
+                            onCreateGroup = { _, _, _, _, _, _, _, _ -> },
                             onJoinByCode = {}
                         )
                     } else {
@@ -6491,9 +6491,9 @@ class ExampleRobolectricTest {
                             onClearStatusMessage = vm::clearStatusMessageIfCurrent,
                             onBack = {},
                             onOpenGroup = { joinedGroupId = it },
-                            onCreateGroup = { _, _, _, _ -> },
+                            onCreateGroup = { _, _, _, _, _, _, _, _ -> },
                             onJoinByCode = { code ->
-                                vm.onJoinGroupByCode(code) { joinedGroupId = it.id }
+                                vm.onJoinGroupByCode(code, onJoined = { joinedGroupId = it.id })
                             }
                         )
                     }
@@ -6891,7 +6891,7 @@ class ExampleRobolectricTest {
                         onClearStatusMessage = {},
                         onBack = {},
                         onOpenGroup = {},
-                        onCreateGroup = { _, _, _, _ -> },
+                        onCreateGroup = { _, _, _, _, _, _, _, _ -> },
                         onJoinByCode = {}
                     )
                     4 -> com.example.ui.components.ScheduleAnnouncementDialog(
@@ -7343,7 +7343,7 @@ class ExampleRobolectricTest {
                             onClearStatusMessage = {},
                             onBack = {},
                             onOpenGroup = { id -> selectedGroupId = id },
-                            onCreateGroup = { name, type, zikrName, targetCount ->
+                            onCreateGroup = { name, type, zikrName, targetCount, _, _, _, _ ->
                                 testScope.launch {
                                     val created = com.example.groups.GroupRepository.createGroup(
                                         context = context,

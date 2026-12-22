@@ -128,7 +128,7 @@ class AreaARound16Test {
                 )
             }
             fail("expected SyncLandingUnknownException")
-        } catch (e: DuroodRepository.SyncLandingUnknownException) {
+        } catch (e: DuroodRepository.Companion.SyncLandingUnknownException) {
             // expected
         }
         val barrier = DuroodRepository.currentSyncLandingBarrier()
@@ -151,7 +151,7 @@ class AreaARound16Test {
             fail("expected TimeoutException")
         } catch (e: TimeoutException) {
             assertFalse(
-                e is DuroodRepository.SyncLandingUnknownException
+                e is DuroodRepository.Companion.SyncLandingUnknownException
             )
         }
         readSource.setResult("done")
@@ -323,7 +323,7 @@ class AreaARound16Test {
     // newer operation's claim.
     @Test
     fun accountOperationClaimTokenRelease() {
-        val claim = MainViewModel.AccountOperationClaim()
+        val claim = MainViewModel.Companion.AccountOperationClaim()
         val first = claim.tryClaim()
         assertNotNull(first)
         assertNull(claim.tryClaim())

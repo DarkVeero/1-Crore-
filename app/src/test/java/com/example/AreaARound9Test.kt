@@ -53,7 +53,7 @@ class AreaARound9Test {
         FirebaseAuth.getInstance().signOut()
         WidgetAndFloatingBridge.resetForTest(context)
         GroupRepository.resetForTest(context)
-        ReminderScheduler.resetForTest(context)
+        runBlocking { ReminderScheduler.resetForTest(context) }
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()

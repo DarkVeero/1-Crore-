@@ -80,13 +80,6 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Unit tests (Fix 157 - pehle kabhi nahi chalte thay)
-        continue-on-error: true
-        run: gradle :app:test --no-daemon --console=plain
-        env:
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-
       - name: Build release APK (Fix 136 - permanent release signing)
         run: gradle assembleRelease --no-daemon --console=plain --stacktrace
         env:
@@ -102,3 +95,24 @@ jobs:
           name: 1-Crore-v1.9-release-apk
           path: "1 Crore.apk"
           if-no-files-found: error
+
+      # Tests APK upload ke BAAD chalte hain aur continue-on-error
+      # NAHI hai: failure run ko laal karega (sach dikhega) lekin
+      # release APK pehle hi ban/upload ho chuka hoga.
+      # Sirf debug variant: release variant wohi test source
+      # dobara chalata hai.
+      - name: Unit tests
+        run: gradle :app:testDebugUnitTest --no-daemon --console=plain
+        env:
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Upload unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            app/build/reports/tests/testDebugUnitTest
+            app/build/test-results/testDebugUnitTest
+          if-no-files-found: ignore

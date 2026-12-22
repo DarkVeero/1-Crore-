@@ -88,7 +88,7 @@ class GroupRound31AreaBTest {
         context.getSharedPreferences(
             "one_crore_group_top3_prefs", Context.MODE_PRIVATE
         ).edit().clear().commit()
-        Shadows.shadowOf(notificationManager()).cancelAll()
+        notificationManager().cancelAll()
     }
 
     @After

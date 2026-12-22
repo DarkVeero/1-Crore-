@@ -156,7 +156,7 @@ class AreaCRound2Test {
         )
         val json = """{"qa":[{"id":"q1","question":"Q","answer":"A"}],
             "books":[{"id":"b2","title":"New Book","type":"book"}]}"""
-        assertTrue(LocalDataSync.importStarterData(db, json, manifestFile(), allowZeroCounts = true)))
+        assertTrue(LocalDataSync.importStarterData(db, json, manifestFile(), allowZeroCounts = true))
         val ids = db.localBookDao().getByType("notes").map { it.id }
         assertEquals(listOf("n1"), ids)
         assertEquals(listOf("b2"), db.localBookDao().getNonNotes().map { it.id })
@@ -222,7 +222,7 @@ class AreaCRound2Test {
         val starterJson = """{"qa":[{"id":"dup","question":"Q","answer":"A"}],
             "notes":[{"id":"n1","title":"Notes","type":"notes"}],
             "books":[{"id":"b1","title":"Book","type":"book"}]}"""
-        assertFalse(LocalDataSync.importStarterData(db, starterJson, manifestFile(), allowZeroCounts = true)))
+        assertFalse(LocalDataSync.importStarterData(db, starterJson, manifestFile(), allowZeroCounts = true))
         assertEquals(
             LocalDataSync.DUROOD_CATEGORY,
             db.localQaDao().getById("dup")?.category
@@ -230,11 +230,11 @@ class AreaCRound2Test {
         // Durood claiming the starter QA id is rejected too.
         val duroodJson = """{"durood":[{"id":"qa1","nameUr":"Name",
             "arabicText":"text"}]}"""
-        assertFalse(LocalDataSync.importDuroodData(db, duroodJson, manifestFile(), allowZeroCounts = true)))
+        assertFalse(LocalDataSync.importDuroodData(db, duroodJson, manifestFile(), allowZeroCounts = true))
         assertEquals("General", db.localQaDao().getById("qa1")?.category)
         // A fresh durood id still imports (existing durood swapped).
         val okJson = """{"durood":[{"id":"d2","nameUr":"Name","arabicText":"text"}]}"""
-        assertTrue(LocalDataSync.importDuroodData(db, okJson, manifestFile(), allowZeroCounts = true)))
+        assertTrue(LocalDataSync.importDuroodData(db, okJson, manifestFile(), allowZeroCounts = true))
         assertNotNull(db.localQaDao().getById("d2"))
         assertNotNull(db.localQaDao().getById("qa1"))
     }

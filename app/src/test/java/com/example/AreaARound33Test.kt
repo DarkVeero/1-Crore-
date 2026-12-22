@@ -529,7 +529,7 @@ class AreaARound33Test {
                     onOpenCounter = {},
                     onCreateCounter = { _, _ -> false },
                     onUpdateCounter =
-                        { _, _, _, _ -> false },
+                        { _, _, _, _, _ -> false },
                     onDeleteCounter = { false }
                 )
             }

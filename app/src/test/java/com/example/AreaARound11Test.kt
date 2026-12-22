@@ -54,7 +54,7 @@ class AreaARound11Test {
         WidgetAndFloatingBridge.resetForTest(context)
         FloatingCounterManager.resetForTest(context)
         GroupRepository.resetForTest(context)
-        ReminderScheduler.resetForTest(context)
+        runBlocking { ReminderScheduler.resetForTest(context) }
         db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java)
             .allowMainThreadQueries()
             .build()
