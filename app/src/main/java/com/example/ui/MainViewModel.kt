@@ -8669,7 +8669,19 @@ class MainViewModel(
             }
             return
         }
-        val normalizedCode = GroupLogic.normalizeInviteCode(code)
+        // Fix 163 (owner phone verdict 23 Dec 2026): the
+        // manual join box passes the RAW input — a pasted
+        // invite LINK, not just a bare code. Normalizing
+        // the raw link stripped every non-alphanumeric
+        // into one long garbage string
+        // (HTTPSGENLANG...JOINSLGABG), so the repository's
+        // own extract saw no link and answered
+        // "Invalid code" — bare codes joined, links never
+        // did. Extract here, at the single entry point:
+        // link/share-message/bare code all resolve to the
+        // six-char code the queue, dedupe and
+        // PendingInviteStore keys expect.
+        val normalizedCode = GroupLogic.extractInviteCodeInput(code)
         var processorId: Long = -1L
         synchronized(pendingJoinLock) {
             val duplicate = (listOfNotNull(activeJoinRequest) +

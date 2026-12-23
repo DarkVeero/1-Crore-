@@ -539,7 +539,20 @@ fun GroupsHubScreen(
                             // whole — the old uppercase().take(48) cut the
                             // code off the end of the link before extract
                             // ever saw it. Cap only against absurd pastes.
-                            onValueChange = { joinCodeInput = it.take(512) },
+                            onValueChange = {
+                                joinCodeInput = it.take(512)
+                                // Fix 163: typing/pasting a new
+                                // code or link clears the stale
+                                // status banner — a previous
+                                // attempt's "Invalid code" used
+                                // to sit above a valid paste and
+                                // read as this attempt's result.
+                                if (!statusMessage.isNullOrBlank()) {
+                                    onClearStatusMessage(
+                                        statusMessageGeneration
+                                    )
+                                }
+                            },
                             placeholder = { Text("Enter invite code or paste invite link") },
                             singleLine = true,
                             keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
