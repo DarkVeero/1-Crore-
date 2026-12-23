@@ -566,15 +566,15 @@ class AreaCRound44Test {
         assertEquals(maxHawala, rows[0].reference)
     }
 
-    // Starter v12 still imports whole:
+    // Starter v14 still imports whole:
     // qa 2,220 / notes 1,553 / books 4,260.
     @Test
-    fun starterV12StillImports() {
+    fun starterV14StillImports() {
         val text = context.assets
-            .open("local-data/starter-v12.json")
+            .open("local-data/starter-v14.json")
             .bufferedReader().use { it.readText() }
         val root = JSONObject(text)
-        assertEquals(12, root.optInt("version"))
+        assertEquals(14, root.optInt("version"))
         assertEquals(
             2_220,
             LocalDataSync.parseQaArray(
@@ -588,7 +588,7 @@ class AreaCRound44Test {
             ).size
         )
         assertEquals(
-            4_260,
+            4_276,
             LocalDataSync.parseBookArray(
                 root.optJSONArray("books")
             ).size

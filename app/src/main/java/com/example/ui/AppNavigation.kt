@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.RadioButtonChecked
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -1358,6 +1360,10 @@ internal fun MainTabScaffold(
     }
 
     val palette = AppThemeColors.palette
+    // Fix 164 (owner order 23 Dec 2026): data update download
+    // progress bar at the very top — files + percent.
+    val downloadProgress by com.example.qa.LocalDataSync
+        .downloadProgress.collectAsStateWithLifecycle()
 
     BoxWithConstraints(
         modifier = Modifier
@@ -1370,6 +1376,33 @@ internal fun MainTabScaffold(
             containerColor = palette.canvasBackground,
             contentWindowInsets = WindowInsets.safeDrawing,
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            topBar = {
+                if (downloadProgress.active) {
+                    androidx.compose.foundation.layout.Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(palette.canvasBackground)
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = "Downloading ${downloadProgress.label}… " +
+                                "${downloadProgress.filesDone}/${downloadProgress.filesTotal} files • " +
+                                "${downloadProgress.percent}%",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.navSelectedText
+                        )
+                        LinearProgressIndicator(
+                            progress = {
+                                downloadProgress.percent / 100f
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp),
+                            color = palette.navSelectedText
+                        )
+                    }
+                }
+            },
             bottomBar = {
                 if (!useNavRail) {
                     androidx.compose.foundation.layout.Column {

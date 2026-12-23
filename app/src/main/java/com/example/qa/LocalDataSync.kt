@@ -489,6 +489,36 @@ object LocalDataSync {
     private val _status = MutableStateFlow(Status.NOT_STARTED)
     val status: StateFlow<Status> = _status.asStateFlow()
 
+    // Fix 164 (owner order 23 Dec 2026): future data updates
+    // download automatically on app open with a visible top
+    // progress bar — how many files, how much percent. Only
+    // files that actually need downloading count; a current
+    // phone shows no bar at all.
+    data class DownloadProgress(
+        val active: Boolean = false,
+        val label: String = "",
+        val filesDone: Int = 0,
+        val filesTotal: Int = 0,
+        val bytesDone: Long = 0L,
+        val bytesTotal: Long = 0L
+    ) {
+        val percent: Int
+            get() = if (bytesTotal <= 0L) 0
+            else ((bytesDone * 100L) / bytesTotal).toInt().coerceIn(0, 100)
+    }
+
+    private val _downloadProgress = MutableStateFlow(DownloadProgress())
+    val downloadProgress: StateFlow<DownloadProgress> =
+        _downloadProgress.asStateFlow()
+    private var progressBaseBytes = 0L
+
+    internal fun downloadLabel(key: String): String = when (key) {
+        KEY_STARTER -> "Books & answers"
+        KEY_DUROOD -> "Durood"
+        KEY_BOOKS -> "Books"
+        else -> "Data"
+    }
+
     // Bumped after every successful import. The repositories fold it
     // into their in-memory search-cache keys, so a fresh file never
     // serves a stale cached result.
@@ -669,6 +699,15 @@ object LocalDataSync {
                         Log.w(TAG, "Bundled starter import failed", e)
                     }
             }
+            // Fix 164: Durood is bundled in the APK too (owner
+            // order 23 Dec 2026 — no download wait on first open;
+            // Shahzaib's phone sat on "Durood are downloading"
+            // because the file only ever arrived by download).
+            runCatching { importBundledDurood(appContext, db) }
+                .onFailure { e ->
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "Bundled durood import failed", e)
+                }
             // Fix 319: backfill KEY_BOOKS for phones that imported a
             // starter before this fix (their KEY_BOOKS row is missing,
             // so Ask shows "Downloading" forever). Runs before the
@@ -698,6 +737,7 @@ object LocalDataSync {
                 // the update waited for the next open/30-min tick.
                 Log.w(TAG, "Manifest fetch failed", e)
                 finishStatus(db)
+                _downloadProgress.value = DownloadProgress()
                 if (!fromRetryWorker) {
                     runCatching { LocalDataSyncWorker.scheduleRetry(appContext) }
                         .onFailure { Log.w(TAG, "Retry schedule failed", it) }
@@ -708,6 +748,7 @@ object LocalDataSync {
                 // Round 4 Area C (P2): same as a failed fetch — an
                 // unreadable manifest proves nothing about updates.
                 finishStatus(db)
+                _downloadProgress.value = DownloadProgress()
                 if (!fromRetryWorker) {
                     runCatching { LocalDataSyncWorker.scheduleRetry(appContext) }
                         .onFailure { Log.w(TAG, "Retry schedule failed", it) }
@@ -751,6 +792,34 @@ object LocalDataSync {
             // update to have LANDED — readiness of the OLD version
             // used to claim complete when the new download failed,
             // so the worker succeeded and no retry was queued.
+            // Fix 164: progress bar counts only files that
+            // will really download this pass.
+            run {
+                val needed = listOfNotNull(
+                    manifest.starter?.let { KEY_STARTER to it },
+                    manifest.books?.let { KEY_BOOKS to it },
+                    manifest.durood?.let { KEY_DUROOD to it }
+                ).filter { (key, file) ->
+                    val local = db.localDataMetaDao().getMeta(key)
+                    !(local != null && local.version >= file.version &&
+                        isFileReady(db, key) &&
+                        storedSha256(appContext, key) ==
+                        file.sha256.lowercase(Locale.ROOT))
+                }
+                progressBaseBytes = 0L
+                _downloadProgress.value = if (needed.isEmpty()) {
+                    DownloadProgress()
+                } else {
+                    DownloadProgress(
+                        active = true,
+                        label = downloadLabel(needed.first().first),
+                        filesDone = 0,
+                        filesTotal = needed.size,
+                        bytesDone = 0L,
+                        bytesTotal = needed.sumOf { it.second.bytes.toLong() }
+                    )
+                }
+            }
             val starterLanded = manifest.starter?.let { file ->
                 syncFile(appContext, db, KEY_STARTER, file)
             } ?: false
@@ -798,6 +867,7 @@ object LocalDataSync {
                     )
                 }
             }
+            _downloadProgress.value = DownloadProgress()
             return complete
         } finally {
             syncInFlight.set(false)
@@ -1000,6 +1070,30 @@ object LocalDataSync {
         }
     }
 
+    // Fix 164: bundled Durood, same decide-before-read rule
+    // as the bundled starter — import when not ready or when
+    // the bundled version is newer than the local one.
+    private suspend fun importBundledDurood(context: Context, db: AppDatabase) {
+        val manifestText = context.assets.open(BUNDLED_MANIFEST_ASSET)
+            .bufferedReader(Charsets.UTF_8).readText()
+        val manifest = parseManifest(manifestText) ?: return
+        val file = manifest.durood ?: return
+        val localVersion = db.localDataMetaDao()
+            .getMeta(KEY_DUROOD)?.version
+        val ready = isDuroodReady(db)
+        if (ready && localVersion != null &&
+            file.version <= localVersion
+        ) return
+        val jsonText = context.assets
+            .open("local-data/durood-v${file.version}.json")
+            .bufferedReader(Charsets.UTF_8).readText()
+        if (importDuroodData(db, jsonText, file)) {
+            rememberSha256(context, KEY_DUROOD, file.sha256)
+            dataVersion.incrementAndGet()
+            Log.i(TAG, "Bundled durood v${file.version} imported")
+        }
+    }
+
     // Downloads + verifies + imports ONE file when its version is
     // newer than the one on the phone. Returns false on any failure
     // (the old data stays — nothing is written before verification).
@@ -1099,6 +1193,16 @@ object LocalDataSync {
                 KEY_BOOKS -> importBooksData(db, jsonText, file)
                 KEY_DUROOD -> importDuroodData(db, jsonText, file)
                 else -> false
+            }
+            val curProgress = _downloadProgress.value
+            if (curProgress.active) {
+                progressBaseBytes += file.bytes.toLong()
+                _downloadProgress.value = curProgress.copy(
+                    filesDone = (curProgress.filesDone + 1)
+                        .coerceAtMost(curProgress.filesTotal),
+                    bytesDone = progressBaseBytes
+                        .coerceAtMost(curProgress.bytesTotal)
+                )
             }
             if (imported) {
                 rememberSha256(context, key, file.sha256)
@@ -3538,6 +3642,13 @@ object LocalDataSync {
                                 }
                                 out.write(buffer, 0, read)
                                 total += read
+                                val cur = _downloadProgress.value
+                                if (cur.active) {
+                                    _downloadProgress.value = cur.copy(
+                                        label = downloadLabel(key),
+                                        bytesDone = progressBaseBytes + total
+                                    )
+                                }
                             }
                         }
                     }
