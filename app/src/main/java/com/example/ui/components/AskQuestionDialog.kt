@@ -1656,14 +1656,13 @@ fun AskQuestionDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("ask_mode_book_button")
-
+                    )
                     // Files system (owner order 25 Dec 2026):
                     // popup ki khaali jagah mein saari files ki
                     // list — title, andar kya hai, size, haalat.
                     // Download sirf user ke dabane par, progress
                     // wahiin; complete hotay hi sawalat Ask mein.
                     LibraryFilesSection(context = context)
-                    )
                 } else {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
