@@ -203,7 +203,7 @@ class LibraryFilesTest {
             LibraryFiles.sha256Hex("abc".toByteArray())
         )
         assertEquals("972 B", LibraryFiles.formatSize(972))
-        assertEquals("132 KB", LibraryFiles.formatSize(132251))
+        assertEquals("129 KB", LibraryFiles.formatSize(132251))
         assertEquals("3.3 MB", LibraryFiles.formatSize(3478688))
     }
 }
