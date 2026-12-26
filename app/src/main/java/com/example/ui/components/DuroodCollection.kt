@@ -88,6 +88,36 @@ internal fun duroodCollectionDalailSections(
     return DALAIL_SECTION_ORDER.mapNotNull { byId[it] }
 }
 
+// Owner order 26 Dec 2026: Qasida Burda ek hi lambi entry mein
+// na khule — Dalail ki tarah tap par faslein alag alag list mein
+// aayein (Fasl 1, 2, 3... 10), har fasl alag khule taake doosri
+// fasl jaldi mile. Data wohi ek entry hai; arabicText ke andar
+// "اَلْفَصْلُ ..." headings se faslein banti hain, ash'aar ek lafz
+// bhi nahi badalta.
+internal data class DuroodFaslSection(val title: String, val body: String)
+
+internal fun duroodCollectionFaslSections(text: String): List<DuroodFaslSection> {
+    val sections = mutableListOf<DuroodFaslSection>()
+    var title: String? = null
+    val body = StringBuilder()
+    fun flush() {
+        val t = title ?: return
+        sections += DuroodFaslSection(t, body.toString().trim())
+        body.clear()
+    }
+    for (line in text.lines()) {
+        val trimmed = line.trim()
+        if (trimmed.startsWith("اَلْفَصْلُ")) {
+            flush()
+            title = trimmed
+        } else if (title != null) {
+            body.appendLine(line)
+        }
+    }
+    flush()
+    return if (sections.size >= 2) sections else emptyList()
+}
+
 internal fun duroodCollectionTabEntries(
     entries: List<LocalQaEntity>,
     tab: DuroodCollectionTab,
@@ -589,7 +619,70 @@ private fun DuroodCollectionRow(
                     .padding(bottom = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (entry.duroodTextAr.isNotBlank()) {
+                val faslSections = remember(entry.id, entry.duroodTextAr) {
+                    duroodCollectionFaslSections(entry.duroodTextAr)
+                }
+                if (faslSections.isNotEmpty()) {
+                    var openFasl by remember(entry.id) {
+                        mutableStateOf<Int?>(null)
+                    }
+                    faslSections.forEachIndexed { index, section ->
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        openFasl =
+                                            if (openFasl == index) null else index
+                                    }
+                                    .padding(vertical = 10.dp)
+                                    .testTag("durood_fasl_${entry.id}_${index + 1}"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Fasl ${index + 1}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = palette.onCard,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = section.title,
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        textDirection = TextDirection.Rtl
+                                    ),
+                                    color = palette.onCardSubtext,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = if (openFasl == index)
+                                        Icons.Filled.KeyboardArrowUp
+                                    else Icons.Filled.KeyboardArrowDown,
+                                    contentDescription = null,
+                                    tint = palette.onCardSubtext,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            if (openFasl == index) {
+                                Text(
+                                    text = section.body,
+                                    style = MaterialTheme.typography.titleLarge.copy(
+                                        textDirection = TextDirection.Rtl,
+                                        lineHeight = 38.sp
+                                    ),
+                                    color = palette.onCard,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 10.dp)
+                                )
+                            }
+                            HorizontalDivider(
+                                color = palette.hairline, thickness = 1.dp
+                            )
+                        }
+                    }
+                } else if (entry.duroodTextAr.isNotBlank()) {
                     Text(
                         text = entry.duroodTextAr.trim(),
                         style = MaterialTheme.typography.titleLarge.copy(

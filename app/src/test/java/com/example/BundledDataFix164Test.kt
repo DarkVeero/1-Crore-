@@ -36,12 +36,12 @@ class BundledDataFix164Test {
     }
 
     @Test
-    fun bundledDuroodV7Whole() {
+    fun bundledDuroodV8Whole() {
         val text = context.assets
-            .open("local-data/durood-v7.json")
+            .open("local-data/durood-v8.json")
             .bufferedReader().use { it.readText() }
         val root = JSONObject(text)
-        assertEquals(7, root.optInt("version"))
+        assertEquals(8, root.optInt("version"))
         assertEquals(154, root.optJSONArray("durood")?.length())
     }
 
@@ -54,7 +54,7 @@ class BundledDataFix164Test {
         assertTrue(manifest?.starter != null)
         assertTrue(manifest?.durood != null)
         assertEquals(14, manifest?.starter?.version)
-        assertEquals(7, manifest?.durood?.version)
+        assertEquals(8, manifest?.durood?.version)
         assertEquals(154, manifest?.durood?.duroodCount)
     }
 

@@ -7,6 +7,7 @@ import com.example.ui.components.duroodCollectionCopyText
 import com.example.ui.components.duroodCollectionDisplayTitle
 import com.example.ui.components.duroodCollectionSearch
 import com.example.ui.components.duroodCollectionDalailSections
+import com.example.ui.components.duroodCollectionFaslSections
 import com.example.ui.components.duroodCollectionTabEntries
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -134,5 +135,18 @@ class DuroodCollectionTest {
         assertTrue(text.endsWith("حوالہ: درود شریف کی برکتیں، صفحہ 10"))
         // No blank hawala line invented for entries without one.
         assertTrue(!duroodCollectionCopyText(fazilatEntry).endsWith("\n"))
+    }
+
+    @Test
+    fun qasidaFaslSectionsSplitByHeading() {
+        val text = "اَلْفَصْلُ الْأَوَّلُ\n\n(١) pehla sher\n\n" +
+            "اَلْفَصْلُ الثَّانِي\n\n(١٣) doosra sher\n"
+        val sections = duroodCollectionFaslSections(text)
+        assertEquals(2, sections.size)
+        assertEquals("اَلْفَصْلُ الْأَوَّلُ", sections[0].title)
+        assertEquals("(١) pehla sher", sections[0].body)
+        assertEquals("(١٣) doosra sher", sections[1].body)
+        // Aam durood (heading nahi) par fasl list nahi banti.
+        assertTrue(duroodCollectionFaslSections("اَللّٰهُمَّ صَلِّ").isEmpty())
     }
 }
