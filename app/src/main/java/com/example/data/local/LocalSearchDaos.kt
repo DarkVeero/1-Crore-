@@ -668,6 +668,21 @@ interface LocalQaDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(entities: List<LocalQaEntity>)
 
+    // Files system (25 Dec 2026): library file rows carry id
+    // prefix "lib:<fileId>:" so one file can be swapped/updated
+    // without touching starter or durood rows.
+    @Query("SELECT id FROM local_qa WHERE substr(id, 1, length(:prefix)) = :prefix")
+    suspend fun getIdsByIdPrefix(prefix: String): List<String>
+
+    @Query("SELECT COUNT(*) FROM local_qa WHERE substr(id, 1, length(:prefix)) = :prefix")
+    suspend fun countByIdPrefix(prefix: String): Int
+
+    @Query("DELETE FROM local_qa WHERE substr(id, 1, length(:prefix)) = :prefix")
+    suspend fun deleteByIdPrefix(prefix: String)
+
+    @Query("DELETE FROM local_qa WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<String>)
+
     @Query("DELETE FROM local_qa")
     suspend fun deleteAll()
 

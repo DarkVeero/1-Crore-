@@ -525,6 +525,10 @@ object LocalDataSync {
     private val dataVersion = AtomicLong(0L)
     fun currentDataVersion(): Long = dataVersion.get()
 
+    // Files system (25 Dec 2026): library file import bumps the
+    // same counter so search caches refresh at once.
+    internal fun bumpDataVersion() { dataVersion.incrementAndGet() }
+
     // Round 3 Area C: the SHA-256 of the last imported file per
     // key. Meta carries only the version, so a same-version
     // re-export (fixed content, version not bumped) was skipped
@@ -795,9 +799,10 @@ object LocalDataSync {
             // Fix 164: progress bar counts only files that
             // will really download this pass.
             run {
+                // Files system (25 Dec 2026): sirf durood auto
+                // download hota hai; starter/books Files list se
+                // user ke dabane par aate hain.
                 val needed = listOfNotNull(
-                    manifest.starter?.let { KEY_STARTER to it },
-                    manifest.books?.let { KEY_BOOKS to it },
                     manifest.durood?.let { KEY_DUROOD to it }
                 ).filter { (key, file) ->
                     val local = db.localDataMetaDao().getMeta(key)
@@ -820,12 +825,13 @@ object LocalDataSync {
                     )
                 }
             }
-            val starterLanded = manifest.starter?.let { file ->
-                syncFile(appContext, db, KEY_STARTER, file)
-            } ?: false
-            val booksLanded = manifest.books?.let { file ->
-                syncFile(appContext, db, KEY_BOOKS, file)
-            } ?: true
+            // Files system (25 Dec 2026): starter update auto
+            // download nahi hota — Files list mein UPDATE dikhta
+            // hai, user dabaye to downloadStarterManually chalta
+            // hai. Bundled starter pehle hi import ho chuka hai,
+            // is liye readiness hi completeness hai.
+            val starterLanded = isStarterReady(db)
+            val booksLanded = true
             // Durood second file last (owner order 12 Dec 2026): Ask
             // already works on the starter alone, so this download
             // never blocks a search — the durood entries simply join
@@ -834,7 +840,7 @@ object LocalDataSync {
             val duroodLanded = manifest.durood?.let { file ->
                 syncFile(appContext, db, KEY_DUROOD, file)
             } ?: true
-            val booksRequired = manifest.books != null
+            val booksRequired = false
             finishStatus(db, booksRequired)
             // Round 3 Area C: a REJECTED books/durood entry (bad
             // URL/version/hash in the manifest) queues the retry
@@ -868,6 +874,8 @@ object LocalDataSync {
                 }
             }
             _downloadProgress.value = DownloadProgress()
+            // Files system: nayi file/update par notification.
+            runCatching { LibraryFiles.checkAndNotify(appContext) }
             return complete
         } finally {
             syncInFlight.set(false)
@@ -1228,6 +1236,40 @@ object LocalDataSync {
         }
     }
 
+    // Files system (25 Dec 2026): starter sirf user ke dabane
+    // par download hota hai (Files list). Progress callback UI ko
+    // % deta hai; verify + transaction syncFile ke andar hi hai,
+    // fail ho to purana data waisa hi chalta hai.
+    internal suspend fun downloadStarterManually(
+        context: Context,
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ): Boolean {
+        val appContext = context.applicationContext
+        val manifest = fetchManifest() ?: return false
+        val file = manifest.starter ?: return false
+        val db = AppDatabase.getInstance(appContext)
+        progressBaseBytes = 0L
+        _downloadProgress.value = DownloadProgress(
+            active = true,
+            label = downloadLabel(KEY_STARTER),
+            filesDone = 0,
+            filesTotal = 1,
+            bytesDone = 0L,
+            bytesTotal = file.bytes.toLong()
+        )
+        return try {
+            val ok = syncFile(appContext, db, KEY_STARTER, file)
+            val progress = _downloadProgress.value
+            onProgress(
+                if (ok) file.bytes.toLong() else progress.bytesDone,
+                file.bytes.toLong()
+            )
+            ok
+        } finally {
+            _downloadProgress.value = DownloadProgress()
+        }
+    }
+
     // The starter holds the Q&As + the notes + EVERY non-notes book
     // (Fix 307 / code 127, owner order 5 Dec 2026 22:09–22:11 PKT:
     // ALL student data in the single starter file — no separate
@@ -1372,6 +1414,12 @@ object LocalDataSync {
             // NEVER wipe them, so they are read back and re-inserted
             // with the fresh Q&As, exactly like the notes/books merge.
             val duroodRows = db.localQaDao().getByCategory(DUROOD_CATEGORY)
+            // Files system (25 Dec 2026): user ki download ki hui
+            // library files ke rows bhi preserve — starter update
+            // unhein kabhi na uraye.
+            val libraryRows = db.localQaDao()
+                .getIdsByIdPrefix(LibraryFiles.ID_PREFIX)
+                .mapNotNull { db.localQaDao().getById(it) }
             // Round 36 Area C (C1): preserved rows are
             // canonicalized before reinsert — the raw
             // entity bypassed fromQaEntry's trim, so a
@@ -1380,7 +1428,7 @@ object LocalDataSync {
             // space-only SQLite TRIM, could be missed
             // by this very read and wiped).
             db.localQaDao().replaceAll(
-                qa + canonicalPreservedQaRows(duroodRows)
+                qa + canonicalPreservedQaRows(duroodRows) + libraryRows
             )
             // Round 2 Area C: empty-notes guard, like books below —
             // mergeNotes with an empty list wiped every note on the

@@ -38,6 +38,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -81,6 +83,7 @@ import com.example.data.local.clampBookSizeBytes
 import com.example.data.local.clampBookSizeMB
 import com.example.data.local.normalizeBookVolume
 import com.example.qa.BookEntry
+import com.example.qa.LibraryFiles
 import com.example.qa.BookRepository
 import com.example.qa.QaConfig
 import com.example.qa.QaConfigStore
@@ -634,6 +637,9 @@ fun AskQuestionDialog(
     // already in flight, so this is safe on every open.
     LaunchedEffect(Unit) {
         com.example.qa.LocalDataSync.refresh(context)
+        // Files system (25 Dec 2026): popup khultay hi files list
+        // server se refresh — nayi file bina app update dikhegi.
+        LibraryFiles.refreshList(context)
     }
 
     var queryText by remember { mutableStateOf("") }
@@ -1651,6 +1657,12 @@ fun AskQuestionDialog(
                             .fillMaxWidth()
                             .testTag("ask_mode_book_button")
                     )
+                    // Files system (owner order 25 Dec 2026):
+                    // popup ki khaali jagah mein saari files ki
+                    // list — title, andar kya hai, size, haalat.
+                    // Download sirf user ke dabane par, progress
+                    // wahiin; complete hotay hi sawalat Ask mein.
+                    LibraryFilesSection(context = context)
                 } else {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -3027,6 +3039,159 @@ private fun BookCard(
                         ),
                         modifier = Modifier.testTag("ask_book_download_button")
                     )
+                }
+            }
+        }
+    }
+}
+
+
+// Files system (25 Dec 2026): Ask popup ke chooser ke neeche
+// files list. Strict black-and-white, pill buttons — baqi app
+// jaisa hi style.
+@Composable
+private fun LibraryFilesSection(context: Context) {
+    val palette = AppThemeColors.palette
+    val rows by LibraryFiles.rows.collectAsState()
+    val loading by LibraryFiles.loading.collectAsState()
+    val important by LibraryFiles.importantUpdate.collectAsState()
+    val starterProgress by com.example.qa.LocalDataSync.downloadProgress.collectAsState()
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "Files",
+            style = MaterialTheme.typography.labelLarge,
+            color = palette.onCard,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.testTag("library_files_heading")
+        )
+        important?.let { file ->
+            Text(
+                text = "Important update: ${file.title} — please update this file.",
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.onCard,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, palette.onCard, RoundedCornerShape(12.dp))
+                    .padding(12.dp)
+                    .testTag("library_important_update")
+            )
+        }
+        if (rows.isEmpty()) {
+            Text(
+                text = if (loading) "Loading files…" else "Files list load nahi ho saki. Net check karein.",
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.onCardSubtext,
+                modifier = Modifier.testTag("library_files_empty")
+            )
+        }
+        rows.forEach { row ->
+            val file = row.file
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, palette.hairline, RoundedCornerShape(12.dp))
+                    .padding(12.dp)
+                    .testTag("library_file_${file.id}"),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = file.title,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = palette.onCard,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    val badge = when {
+                        file.important &&
+                            row.state == LibraryFiles.FileState.UPDATE_AVAILABLE -> "IMPORTANT"
+                        row.state == LibraryFiles.FileState.UPDATE_AVAILABLE -> "UPDATE"
+                        row.isNew -> "NEW"
+                        else -> null
+                    }
+                    if (badge != null) {
+                        Text(
+                            text = badge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.cardSurface,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .background(palette.onCard, RoundedCornerShape(50))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                if (file.description.isNotBlank()) {
+                    Text(
+                        text = file.description,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCardSubtext
+                    )
+                }
+                Text(
+                    text = "${file.entries} entries • ${LibraryFiles.formatSize(file.bytes)} • v${file.version}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = palette.onCardSubtext
+                )
+                when (row.state) {
+                    LibraryFiles.FileState.DOWNLOADED -> Text(
+                        text = "Downloaded ✓",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCard,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.testTag("library_file_${file.id}_downloaded")
+                    )
+                    LibraryFiles.FileState.DOWNLOADING -> {
+                        val percent = if (file.id == LibraryFiles.STARTER_ID &&
+                            starterProgress.active
+                        ) starterProgress.percent else row.progressPercent
+                        LinearProgressIndicator(
+                            progress = { percent / 100f },
+                            color = palette.onCard,
+                            trackColor = palette.hairline,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("library_file_${file.id}_progress")
+                        )
+                        Text(
+                            text = "Downloading… $percent%",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.onCardSubtext
+                        )
+                    }
+                    else -> {
+                        if (row.state == LibraryFiles.FileState.ERROR &&
+                            row.errorMessage != null
+                        ) {
+                            Text(
+                                text = row.errorMessage,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = palette.onCard
+                            )
+                        }
+                        BlackPillButton(
+                            text = when (row.state) {
+                                LibraryFiles.FileState.UPDATE_AVAILABLE -> "Update"
+                                LibraryFiles.FileState.ERROR -> "Retry"
+                                else -> "Download"
+                            },
+                            onClick = { LibraryFiles.download(context, file) },
+                            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                horizontal = 20.dp,
+                                vertical = 10.dp
+                            ),
+                            modifier = Modifier.testTag("library_file_${file.id}_button")
+                        )
+                    }
                 }
             }
         }
