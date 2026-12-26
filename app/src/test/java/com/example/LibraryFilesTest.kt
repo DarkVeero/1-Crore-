@@ -197,6 +197,58 @@ class LibraryFilesTest {
     }
 
     @Test
+    fun `2 parallel download - teesri queue mein, chup chaap ignore nahi`() {
+        val gate = LibraryFiles.DownloadGate()
+        assertEquals(
+            LibraryFiles.DownloadGate.Admission.STARTED, gate.admit("file-a")
+        )
+        assertEquals(
+            LibraryFiles.DownloadGate.Admission.STARTED, gate.admit("file-b")
+        )
+        // 2 chal rahi hain: teesri/chothi queue mein, ignore nahi.
+        assertEquals(
+            LibraryFiles.DownloadGate.Admission.QUEUED, gate.admit("file-c")
+        )
+        assertEquals(
+            LibraryFiles.DownloadGate.Admission.QUEUED, gate.admit("file-d")
+        )
+        assertEquals(2, gate.activeCount())
+        assertEquals(listOf("file-c", "file-d"), gate.queuedIds())
+        // Wohi file dobara dabaye to duplicate nahi banti.
+        assertEquals(
+            LibraryFiles.DownloadGate.Admission.ALREADY, gate.admit("file-a")
+        )
+        assertEquals(
+            LibraryFiles.DownloadGate.Admission.ALREADY, gate.admit("file-c")
+        )
+    }
+
+    @Test
+    fun `queue auto-next - ek khatam ho to agli khud start, fail par bhi`() {
+        val gate = LibraryFiles.DownloadGate()
+        gate.admit("file-a")
+        gate.admit("file-b")
+        gate.admit("file-c")
+        gate.admit("file-d")
+        // a complete: c auto start (FIFO), active phir 2.
+        assertEquals("file-c", gate.finish("file-a"))
+        assertEquals(2, gate.activeCount())
+        assertEquals(listOf("file-d"), gate.queuedIds())
+        // b fail: d auto start, queue khaali.
+        assertEquals("file-d", gate.finish("file-b"))
+        assertEquals(2, gate.activeCount())
+        assertEquals(emptyList<String>(), gate.queuedIds())
+        // Queue khaali ho to kuch auto start nahi hota.
+        assertEquals(null, gate.finish("file-c"))
+        assertEquals(1, gate.activeCount())
+        // Jagah hai to nayi file foran start.
+        assertEquals(
+            LibraryFiles.DownloadGate.Admission.STARTED, gate.admit("file-e")
+        )
+        assertEquals(2, gate.activeCount())
+    }
+
+    @Test
     fun `sha aur size format`() {
         assertEquals(
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",

@@ -20,8 +20,8 @@ import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.ArrayDeque
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -68,6 +68,7 @@ object LibraryFiles {
     private const val MAX_DECOMPRESSED_BYTES = 96 * 1024 * 1024
     const val STARTER_ID = "starter"
     const val ID_PREFIX = "lib:"
+    const val MAX_PARALLEL_DOWNLOADS = 2
 
     data class LibraryFile(
         val id: String,
@@ -86,7 +87,51 @@ object LibraryFiles {
         val deltaSha256: String = ""
     )
 
-    enum class FileState { NOT_DOWNLOADED, DOWNLOADED, UPDATE_AVAILABLE, DOWNLOADING, ERROR }
+    enum class FileState {
+        NOT_DOWNLOADED, DOWNLOADED, UPDATE_AVAILABLE, DOWNLOADING, QUEUED, ERROR
+    }
+
+    // Owner order 26 Dec 2026: ek waqt mein 2 files parallel
+    // download hon; teesri/chothi queue mein lagein aur jaisay hi
+    // ek complete/fail ho, agli khud auto start ho jaye — user ko
+    // dobara dabana na paray, chup chaap ignore kabhi nahi.
+    internal class DownloadGate(private val maxParallel: Int = MAX_PARALLEL_DOWNLOADS) {
+        enum class Admission { STARTED, QUEUED, ALREADY }
+
+        private val active = mutableSetOf<String>()
+        private val queue = ArrayDeque<String>()
+
+        @Synchronized
+        fun admit(fileId: String): Admission = when {
+            fileId in active || fileId in queue -> Admission.ALREADY
+            active.size < maxParallel -> {
+                active += fileId
+                Admission.STARTED
+            }
+            else -> {
+                queue.addLast(fileId)
+                Admission.QUEUED
+            }
+        }
+
+        // Ek download khatam (complete ya fail): jagah khaali ho to
+        // queue ki pehli file ko active karke us ka id wapas karo —
+        // caller usay foran auto start karay. Warna null.
+        @Synchronized
+        fun finish(fileId: String): String? {
+            active.remove(fileId)
+            if (active.size >= maxParallel) return null
+            val next = queue.pollFirst() ?: return null
+            active += next
+            return next
+        }
+
+        @Synchronized
+        fun activeCount(): Int = active.size
+
+        @Synchronized
+        fun queuedIds(): List<String> = queue.toList()
+    }
 
     data class FileRow(
         val file: LibraryFile,
@@ -111,7 +156,10 @@ object LibraryFiles {
     val importantUpdate: StateFlow<LibraryFile?> = _importantUpdate.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val downloading = AtomicBoolean(false)
+    private val gate = DownloadGate()
+    // Queue mein lagi files ke pending kaam: jagah khaali hotay hi
+    // yahin se auto start hotay hain.
+    private val pendingDownloads = mutableMapOf<String, Pair<Context, LibraryFile>>()
     @Volatile private var lastFiles: List<LibraryFile> = emptyList()
 
     private fun prefs(context: Context) =
@@ -277,7 +325,9 @@ object LibraryFiles {
             val installed = if (file.id == STARTER_ID) starterLocal
                 else installedVersion(context, file.id)
             val prev = current[file.id]
-            if (prev != null && prev.state == FileState.DOWNLOADING) {
+            if (prev != null && (prev.state == FileState.DOWNLOADING ||
+                    prev.state == FileState.QUEUED || prev.state == FileState.ERROR)
+            ) {
                 prev.copy(file = file, installedVersion = installed)
             } else {
                 FileRow(
@@ -349,7 +399,24 @@ object LibraryFiles {
 
     fun download(context: Context, file: LibraryFile) {
         val appContext = context.applicationContext
-        if (!downloading.compareAndSet(false, true)) return
+        when (gate.admit(file.id)) {
+            DownloadGate.Admission.ALREADY -> return
+            DownloadGate.Admission.QUEUED -> {
+                synchronized(pendingDownloads) {
+                    pendingDownloads[file.id] = appContext to file
+                }
+                updateRow(file.id) {
+                    it.copy(
+                        state = FileState.QUEUED, progressPercent = 0,
+                        progressBytesDone = 0L, errorMessage = null
+                    )
+                }
+            }
+            DownloadGate.Admission.STARTED -> startDownload(appContext, file)
+        }
+    }
+
+    private fun startDownload(appContext: Context, file: LibraryFile) {
         scope.launch {
             try {
                 updateRow(file.id) {
@@ -372,8 +439,14 @@ object LibraryFiles {
                     LocalDataSync.bumpDataVersion()
                 }
                 if (lastFiles.isNotEmpty()) publishRows(appContext, lastFiles)
-                if (!ok) {
-                    updateRow(file.id) {
+                updateRow(file.id) {
+                    if (ok) {
+                        it.copy(
+                            state = FileState.DOWNLOADED,
+                            installedVersion = file.version,
+                            progressPercent = 100, errorMessage = null
+                        )
+                    } else {
                         it.copy(
                             state = FileState.ERROR,
                             errorMessage = "Download nahi ho saka. Net check karke dobara try karein."
@@ -391,7 +464,16 @@ object LibraryFiles {
                     )
                 }
             } finally {
-                downloading.set(false)
+                // Complete ho ya fail: jagah khaali, queue ki agli
+                // file khud auto start — fail wali Retry par rukti
+                // hai, queue aage barhti rehti hai.
+                val nextId = gate.finish(file.id)
+                if (nextId != null) {
+                    val next = synchronized(pendingDownloads) {
+                        pendingDownloads.remove(nextId)
+                    }
+                    if (next != null) startDownload(next.first, next.second)
+                }
             }
         }
     }

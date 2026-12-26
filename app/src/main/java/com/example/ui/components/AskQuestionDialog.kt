@@ -3150,6 +3150,12 @@ private fun LibraryFilesSection(context: Context) {
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.testTag("library_file_${file.id}_downloaded")
                     )
+                    LibraryFiles.FileState.QUEUED -> Text(
+                        text = "Queued — pehli file khatam hotay hi khud start ho jayegi",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = palette.onCardSubtext,
+                        modifier = Modifier.testTag("library_file_${file.id}_queued")
+                    )
                     LibraryFiles.FileState.DOWNLOADING -> {
                         val percent = if (file.id == LibraryFiles.STARTER_ID &&
                             starterProgress.active
