@@ -920,7 +920,12 @@ data class GroupPeriodHistoriesUiState(
     // Round 39 Area B N3: members deferred past the
     // bounded fetch cap — honest partial state, not
     // an error and not a guessed zero.
-    val deferredMemberCount: Int = 0
+    val deferredMemberCount: Int = 0,
+    // 27 Dec 2026 (owner bug: history spinner ghoomta raha):
+    // when this state last finished loading, so re-entering
+    // detail/history reuses a fresh load instead of
+    // cancelling it and re-fetching every member.
+    val loadedAtMillis: Long = 0L
 )
 
 /**
@@ -7714,8 +7719,35 @@ class MainViewModel(
     // keeps the others — the screen shows Retry instead of an empty
     // list. The last-loaded totals stay on screen while reloading, so
     // the card never blanks to a full-card spinner.
-    fun loadGroupPeriodHistories(groupId: String) {
+    fun loadGroupPeriodHistories(groupId: String, force: Boolean = false) {
         if (groupId.isBlank()) return
+        // 27 Dec 2026 (owner bug: Group history spinner
+        // ghoomta raha, history nahi aayi): detail open
+        // starts this load and the history route started
+        // it AGAIN, cancelling the in-flight fetch and
+        // re-fetching up to 512 member docs from zero —
+        // in a big active group the screen spun for
+        // minutes. Same group already loading = let it
+        // finish; same group loaded moments ago = reuse.
+        // Retry (force) always reloads.
+        if (!force) {
+            val current = groupPeriodHistoriesFlow.value
+            if (current.groupId == groupId) {
+                if (current.isLoading &&
+                    openGroupPeriodHistoriesJob?.isActive == true
+                ) {
+                    return
+                }
+                if (!current.isLoading &&
+                    current.errorMessage == null &&
+                    current.histories.isNotEmpty() &&
+                    System.currentTimeMillis() - current.loadedAtMillis <
+                    GROUP_PERIOD_HISTORIES_REUSE_MS
+                ) {
+                    return
+                }
+            }
+        }
         // Round 24 Area B P3: bind the actor at entry and
         // fence every stage on it (see groupActorStillCurrent)
         // — this load had NO actor fence, so an auth switch
@@ -7934,6 +7966,20 @@ class MainViewModel(
                         updatedAtMillis = member.updatedAtMillis
                     )
                 }
+                // 27 Dec 2026 (owner bug): publish self +
+                // proven-zero histories NOW, while the
+                // other members fetch — the screen renders
+                // real days + members[] floors with a small
+                // spinner instead of a blank full-screen
+                // spinner for the whole fetch.
+                if (stillCurrent() && actorFencePassed()) {
+                    groupPeriodHistoriesFlow.value =
+                        GroupPeriodHistoriesUiState(
+                            groupId = groupId,
+                            histories = LinkedHashMap(histories),
+                            isLoading = true
+                        )
+                }
                 val deferredIds = fetchPlan.deferredMembers
                     .mapTo(mutableSetOf()) { it.userId }
                 val fetchGate = Semaphore(8)
@@ -8004,12 +8050,19 @@ class MainViewModel(
                     if (stillCurrent()) clearHistories()
                     return@launch
                 }
+                // 27 Dec 2026 (owner bug): the signature
+                // used to include today/weekly/lifetime
+                // counts — in an ACTIVE group someone
+                // counts during the long fetch, so the
+                // signature always differed and the whole
+                // fetch repeated up to 3 times behind the
+                // spinner. Only MEMBERSHIP changes (who is
+                // in, when they joined) invalidate fetched
+                // histories; count changes are already
+                // floored from members[] at render.
                 fun memberSignature(g: com.example.groups.GroupItem) =
                     g.members.associate { m ->
-                        m.userId to listOf(
-                            m.joinedAtMillis, m.lifetimeTotalCount,
-                            m.todayCount, m.weeklyCount
-                        )
+                        m.userId to listOf(m.joinedAtMillis)
                     } to listOf(
                         g.createdAtMillis,
                         g.targetPeriodKind.ordinal,
@@ -8068,7 +8121,8 @@ class MainViewModel(
                     histories = histories,
                     isLoading = false,
                     errorMessage = if (failures > 0) "Could not load some members' history. Check your connection and try again." else null,
-                    deferredMemberCount = freshDeferredIds.size
+                    deferredMemberCount = freshDeferredIds.size,
+                    loadedAtMillis = System.currentTimeMillis()
                 )
                 // P2-15: MONTH/CUSTOM target completion is judged HERE,
                 // from the authoritative period histories on detail
@@ -8133,7 +8187,8 @@ class MainViewModel(
         }
     }
 
-    fun retryGroupPeriodHistories(groupId: String) = loadGroupPeriodHistories(groupId)
+    fun retryGroupPeriodHistories(groupId: String) =
+        loadGroupPeriodHistories(groupId, force = true)
 
     /**
      * Triggered when opening manual header Refresh or resuming while Group Detail is open.
@@ -10124,6 +10179,10 @@ class MainViewModel(
             !knownFailureRestored
         const val AUTO_SYNC_INTERVAL_MILLIS = 5L * 60L * 1000L
         const val GROUP_FLUSH_DEBOUNCE_MILLIS = 1_500L
+        // 27 Dec 2026: reuse window for a just-loaded
+        // group period-histories state (see
+        // loadGroupPeriodHistories).
+        const val GROUP_PERIOD_HISTORIES_REUSE_MS = 120_000L
         // Round 6 Area A P2: delete bounds (well under the
         // persisted guard's 10-minute expiry).
         const val DELETE_MUTATION_WAIT_TIMEOUT_MS = 10_000L
