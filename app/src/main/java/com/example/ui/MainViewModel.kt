@@ -3689,7 +3689,13 @@ class MainViewModel(
                 // the same 10s timeout internally — the outer wrapper
                 // always fired first, so the inner timeout path (and its
                 // error) never ran from here. Let the repo own the timeout.
-                val result = repository.syncWithCloud()
+                // Quota fix (28 Dec 2026): a manual Sync Now
+                // (silent = false) forces the whole-history
+                // reconcile; automatic syncs read only the
+                // recent window.
+                val result = repository.syncWithCloud(
+                    forceFullHistory = !silent
+                )
 
                 if (result.isSuccess) {
                     // R3-P2-33: reset the batch counters only on a successful

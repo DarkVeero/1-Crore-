@@ -42,6 +42,8 @@ import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.CollectionReference
+import com.google.firebase.firestore.DocumentSnapshot
+import com.google.firebase.firestore.FieldPath
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
@@ -602,6 +604,31 @@ class DuroodRepository(
     private fun requireUserId(): String {
         return auth.currentUser?.uid
             ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
+    }
+
+    // Quota fix (28 Dec 2026): last-full-history-fetch
+    // stamp per user and last announcement full-sweep
+    // stamp (global — announcements are not per-user).
+    // No appContext (tests) reads as "never", which
+    // fails safe toward the old full behaviour.
+    private fun quotaSyncPrefs() = appContext?.getSharedPreferences(
+        QUOTA_SYNC_PREFS_NAME, Context.MODE_PRIVATE
+    )
+
+    private fun lastFullHistoryFetchMillis(uid: String): Long =
+        quotaSyncPrefs()?.safeGetLong("full_history|$uid", 0L) ?: 0L
+
+    private fun stampFullHistoryFetch(uid: String, nowMillis: Long) {
+        quotaSyncPrefs()?.edit()
+            ?.putLong("full_history|$uid", nowMillis)?.apply()
+    }
+
+    private fun lastAnnouncementFullSweepMillis(): Long =
+        quotaSyncPrefs()?.safeGetLong("announcement_sweep", 0L) ?: 0L
+
+    private fun stampAnnouncementFullSweep(nowMillis: Long) {
+        quotaSyncPrefs()?.edit()
+            ?.putLong("announcement_sweep", nowMillis)?.apply()
     }
 
     // Round 9 Area A P1: cross-device delete vs sync. The
@@ -2166,7 +2193,12 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // synced the NEW account on the old account's
         // checks (and its deletion guard). Null = legacy
         // foreground callers sync whoever is signed in.
-        expectedUserId: String? = null
+        expectedUserId: String? = null,
+        // Quota fix (28 Dec 2026): manual Sync Now passes
+        // true so the user can always force a whole-
+        // history reconcile; automatic syncs read only
+        // the recent window (see syncDailyCountsWithCloud).
+        forceFullHistory: Boolean = false
     ): Result<Unit> = withContext(Dispatchers.IO) {
         // S-P2-2 (SM-A2): the mutex used to be held for the whole network sync,
         // so a second caller queued behind it for up to 10s and then timed out
@@ -2206,7 +2238,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             kotlinx.coroutines.SupervisorJob() + Dispatchers.IO
         )
         val syncJob = syncScope.async {
-            performSyncWithCloud(expectedUserId)
+            performSyncWithCloud(expectedUserId, forceFullHistory)
         }
         var unlockHandedOff = false
         fun handOffUnlock() {
@@ -2262,7 +2294,8 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     }
 
     private suspend fun performSyncWithCloud(
-        expectedUserId: String? = null
+        expectedUserId: String? = null,
+        forceFullHistory: Boolean = false
     ): Result<Unit> {
         // Round 2 Area A P1-2: anything created at/after this instant
         // was not in the cloud snapshots this sync fetches, so its
@@ -2328,7 +2361,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
             val cloudDocHasSetup = profileOutcome.cloudDocHasSetup
 
             val cloudByDate = syncDailyCountsWithCloud(
-                uid, countsCollection, syncWarnings
+                uid, countsCollection, syncWarnings, forceFullHistory
             )
 
             val cloudCustomById = syncCustomCountersWithCloud(
@@ -3231,18 +3264,88 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     private suspend fun syncDailyCountsWithCloud(
         uid: String,
         countsCollection: CollectionReference,
-        syncWarnings: MutableList<String>
+        syncWarnings: MutableList<String>,
+        forceFullHistory: Boolean = false
     ): MutableMap<String, FirestoreDailyCount> {
-        // 2. Fetch cloud daily counts
-        val cloudCountsSnap = try {
-            countsCollection.get(Source.SERVER)
-                .awaitSyncRead("daily counts fetch")
+        // 2. Fetch cloud daily counts.
+        // Quota fix (owner order 28 Dec 2026): this used
+        // to read the WHOLE daily_counts collection on
+        // every sync (Source.SERVER, no limit) — history
+        // length times ~15 syncs/day, the single biggest
+        // quota cost, breaking the 50k/day free limit at
+        // ~75-80 active users. Why the whole history was
+        // read: merge other-device counts, adopt manual
+        // corrections to old days, heal malformed docs,
+        // and restore a fresh phone. None of that needs
+        // every day on every sync:
+        // - Local Room already holds the full history;
+        //   the lifetime total is a local SUM, never
+        //   recomputed from this fetch.
+        // - Pushes are delta-based on lastSyncedCount and
+        //   every push transaction re-reads its own doc
+        //   fresh, so a day outside the window still
+        //   pushes exactly, never double-counts.
+        // - A normal sync therefore reads only the last
+        //   8 days (today - 7 .. today; the documentId
+        //   lower bound also keeps future-dated docs),
+        //   plus any older day that is locally pending
+        //   (so its malformed-doc check below still runs
+        //   before its push, exactly as before).
+        // - The whole history is read when this phone has
+        //   no local days (restore), at most once a week
+        //   (reconcile: old-day manual corrections from
+        //   another phone and malformed-doc healing land
+        //   then), or on a manual Sync Now.
+        // Residual, accepted: an old-day correction made
+        // on another phone can take up to a week to show
+        // here unless the user taps Sync Now. The count
+        // on this phone is never wrong or doubled by
+        // this — it is this phone's own recorded history
+        // until the reconcile adopts the correction.
+        val nowMillis = System.currentTimeMillis()
+        val cutoffKey = historyFetchCutoffKey(LocalDate.now())
+        val fullFetch = shouldFetchFullHistory(
+            hasLocalDays = dailyDao.hasAnyDay(uid),
+            lastFullFetchMillis = lastFullHistoryFetchMillis(uid),
+            nowMillis = nowMillis,
+            forceFull = forceFullHistory
+        )
+        val cloudDayDocs: List<DocumentSnapshot> = try {
+            if (fullFetch) {
+                countsCollection.get(Source.SERVER)
+                    .awaitSyncRead("daily counts fetch").documents
+            } else {
+                val windowDocs = countsCollection
+                    .whereGreaterThanOrEqualTo(
+                        FieldPath.documentId(), cutoffKey
+                    )
+                    .get(Source.SERVER)
+                    .awaitSyncRead("daily counts fetch").documents
+                val windowIds = windowDocs.map { it.id }.toSet()
+                val olderPendingKeys = dailyDao.getPendingDays(uid)
+                    .map { it.dateKey }
+                    .filter {
+                        it < cutoffKey && it !in windowIds &&
+                            BackupCodec.isValidDateKey(it)
+                    }
+                    .distinct()
+                val olderPendingDocs = olderPendingKeys.mapNotNull { key ->
+                    countsCollection.document(key)
+                        .get(Source.SERVER)
+                        .awaitSyncRead("daily counts fetch")
+                        .takeIf { it.exists() }
+                }
+                windowDocs + olderPendingDocs
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.LIST, countsCollection.path, auth)
             throw e
         }
+        // Stamp only after the full fetch actually
+        // landed; a failed fetch retries full next sync.
+        if (fullFetch) stampFullHistoryFetch(uid, nowMillis)
 
         // Round 3 Area A P2-5: bound every cloud day field before
         // it can enter Room or be used as a doc id. The doc id is
@@ -3259,7 +3362,7 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         var invalidDayDocCount = 0
         val salvagedDayModels =
             mutableMapOf<String, FirestoreDailyCount>()
-        val cloudByDate = cloudCountsSnap.documents.mapNotNull { doc ->
+        val cloudByDate = cloudDayDocs.mapNotNull { doc ->
             if (!isValidCloudDateKey(doc.id)) {
                 invalidDayDocCount++
                 return@mapNotNull null
@@ -7242,7 +7345,15 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
     internal val ANNOUNCEMENT_SCOPE_QUERY_LIMIT = 200L
 
     internal fun announcementScopeQueries(
-        nowMillis: Long
+        nowMillis: Long,
+        // Quota fix (28 Dec 2026): false = the normal
+        // poll, only the two scopes every app-written
+        // doc matches (live/future endAtMillis, deleted
+        // tombstone). True = the full sweep below, run
+        // at most once a day, which also catches the
+        // console-written/malformed shapes. Default true
+        // keeps the scope tests judging the full set.
+        fullSweep: Boolean = true
     ): List<AnnouncementScopeQuery> {
         val nowTimestamp = Timestamp(java.util.Date(nowMillis))
         val nowSeconds = nowMillis / 1000L
@@ -7312,15 +7423,28 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 "deleted", lowerBound = true, lowerExclusive = true,
                 limit = ANNOUNCEMENT_SCOPE_QUERY_LIMIT
             )
-        )
+        ).let { all ->
+            if (fullSweep) all else listOf(
+                // Live + future app-written docs, and the
+                // tombstone purge. Every other scope only
+                // matches console/malformed shapes, which
+                // the daily full sweep still catches; each
+                // skipped query saves its minimum one
+                // billed read on every poll.
+                all.first { it.field == "endAtMillis" },
+                all.first { it.field == "deleted" && it.equalTo == true }
+            )
+        }
     }
 
     private suspend fun fetchScopedAnnouncementBatch(
         collectionRef: CollectionReference,
         nowMillis: Long,
+        fullSweep: Boolean,
         fetch: suspend (Query) -> QuerySnapshot
     ): AnnouncementSnapshotBatch = coroutineScope {
-        val queries = announcementScopeQueries(nowMillis).map { spec ->
+        val queries = announcementScopeQueries(nowMillis, fullSweep)
+            .map { spec ->
             var query: Query = collectionRef
             if (spec.equalTo != null) {
                 query = query.whereEqualTo(spec.field, spec.equalTo)
@@ -7365,16 +7489,28 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         nowMillis: Long
     ): AnnouncementFetchResult {
         val collectionRef = db.collection("announcements")
-        return fetchAnnouncementListWithTimeoutRetry(
+        // Quota fix (28 Dec 2026): one sweep decision for
+        // the whole poll (server attempt + fallback use
+        // the same scopes); stamp only on a successful
+        // full sweep so a failed one retries next poll.
+        val fullSweep = shouldRunAnnouncementFullSweep(
+            lastFullSweepMillis = lastAnnouncementFullSweepMillis(),
+            nowMillis = nowMillis
+        )
+        val result = fetchAnnouncementListWithTimeoutRetry(
             dbLabel = dbLabel,
             nowMillis = nowMillis,
             fetchServer = {
-                fetchScopedAnnouncementBatch(collectionRef, nowMillis) { query ->
+                fetchScopedAnnouncementBatch(
+                    collectionRef, nowMillis, fullSweep
+                ) { query ->
                     query.get(Source.SERVER).await()
                 }
             },
             fetchDefault = {
-                fetchScopedAnnouncementBatch(collectionRef, nowMillis) { query ->
+                fetchScopedAnnouncementBatch(
+                    collectionRef, nowMillis, fullSweep
+                ) { query ->
                     query.get().await()
                 }
             },
@@ -7382,6 +7518,10 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
                 handleFirestoreError(err, OperationType.LIST, collectionRef.path, auth)
             }
         )
+        if (fullSweep && !result.hadTransientError) {
+            stampAnnouncementFullSweep(nowMillis)
+        }
+        return result
     }
 
     internal data class AnnouncementSnapshotBatch(
@@ -9082,6 +9222,55 @@ fun observeRecentDays(userId: String, limit: Int): Flow<List<DailyCountEntity>> 
         // this device's stamp key (see PendingDeltaPush).
         private const val PENDING_DELTA_PREFS_NAME =
             "one_crore_pending_delta_pushes"
+        // Quota fix (owner order 28 Dec 2026): stamps for
+        // the windowed history sync + announcement sweep
+        // below. Values are millis only, never counts.
+        private const val QUOTA_SYNC_PREFS_NAME =
+            "one_crore_quota_sync_stamps"
+        // A normal sync reads only the last 8 days of
+        // daily_counts (today - 7 .. today, future-dated
+        // docs included). The whole history is read at
+        // most once per FULL_HISTORY_RECONCILE_INTERVAL_MS,
+        // on a phone with no local days (restore), or on a
+        // manual Sync Now. Before this, EVERY sync read
+        // EVERY day doc: a 30-day user paid ~33 reads per
+        // sync, ~15 syncs/day, and the 50k/day free quota
+        // broke at ~75-80 active users.
+        internal const val HISTORY_SYNC_WINDOW_DAYS = 7L
+        internal const val FULL_HISTORY_RECONCILE_INTERVAL_MS =
+            7L * 24L * 60L * 60L * 1000L
+        // Announcements: a normal poll runs only the two
+        // app-written scopes (endAtMillis >= now and
+        // deleted == true); the full 13-scope sweep that
+        // also catches console/malformed doc shapes runs
+        // at most once per this interval. Every query
+        // bills a minimum of one read even when empty, so
+        // 13 scopes cost >=13 reads per poll.
+        internal const val ANNOUNCEMENT_FULL_SWEEP_INTERVAL_MS =
+            24L * 60L * 60L * 1000L
+
+        internal fun historyFetchCutoffKey(today: LocalDate): String =
+            today.minusDays(HISTORY_SYNC_WINDOW_DAYS).toString()
+
+        internal fun shouldFetchFullHistory(
+            hasLocalDays: Boolean,
+            lastFullFetchMillis: Long,
+            nowMillis: Long,
+            forceFull: Boolean
+        ): Boolean =
+            forceFull ||
+                !hasLocalDays ||
+                lastFullFetchMillis <= 0L ||
+                nowMillis - lastFullFetchMillis >=
+                FULL_HISTORY_RECONCILE_INTERVAL_MS
+
+        internal fun shouldRunAnnouncementFullSweep(
+            lastFullSweepMillis: Long,
+            nowMillis: Long
+        ): Boolean =
+            lastFullSweepMillis <= 0L ||
+                nowMillis - lastFullSweepMillis >=
+                ANNOUNCEMENT_FULL_SWEEP_INTERVAL_MS
         private const val KEY_DELTA_DEVICE = "_device"
         // P3-2: attempt stamp forcing real writes on
         // pending-clear retries (see pendingClearRetries).
