@@ -6,6 +6,10 @@ import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.AppDatabase
 import com.example.qa.LibraryFiles
 import com.example.qa.LocalDataSync
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.zip.GZIPOutputStream
+import kotlin.concurrent.thread
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -246,6 +250,263 @@ class LibraryFilesTest {
             LibraryFiles.DownloadGate.Admission.STARTED, gate.admit("file-e")
         )
         assertEquals(2, gate.activeCount())
+    }
+
+    // ---- AK fix 1: offline fresh install par list khaali nahi ----
+
+    @Test
+    fun `offline fallback - server na mile to bundled starter row`() {
+        val bundled = """
+            {"version":14,"files":{"starter":{
+              "url":"https://example.com/starter-v14.json.gz",
+              "sha256":"${"b".repeat(64)}","bytes":3478688,
+              "entries":{"qa":2220,"notes":1553,"books":4276}}}}
+        """.trimIndent()
+        // Net nahi, cache nahi: bundled manifest se starter row.
+        val offline = LibraryFiles.filesFromManifestTexts(null, null, bundled)
+        assertEquals(listOf("starter"), offline.map { it.id })
+        assertTrue(offline[0].bundled)
+        // Kharab server jawab bhi cache/bundled par girta hai.
+        val corrupt = LibraryFiles.filesFromManifestTexts("{kharab", null, bundled)
+        assertEquals(listOf("starter"), corrupt.map { it.id })
+        // Cache bundled se pehle, server cache se pehle.
+        val cached = """
+            {"version":14,"files":{},"library":[
+              {"id":"cached-file","title":"Cache File","version":1,
+               "url":"https://example.com/c.gz",
+               "sha256":"${"a".repeat(64)}","bytes":10,"entries":1}]}
+        """.trimIndent()
+        assertEquals(
+            listOf("cached-file"),
+            LibraryFiles.filesFromManifestTexts(null, cached, bundled).map { it.id }
+        )
+        assertEquals(
+            listOf("starter"),
+            LibraryFiles.filesFromManifestTexts(bundled, cached, null).map { it.id }
+        )
+        // Kuch bhi na mile to khaali (bundled asset hamesha hai,
+        // ye sirf aakhri hifazat hai).
+        assertTrue(LibraryFiles.filesFromManifestTexts(null, "", "{").isEmpty())
+    }
+
+    @Test
+    fun `bundled starter installed mana jata hai - Downloaded ya Update`() {
+        // Fresh install, import meta abhi 0, server par wohi v14:
+        // Downloaded dikhe, Download button nahi.
+        val fresh = LibraryFiles.effectiveStarterInstalled(
+            metaVersion = 0, bundledVersion = 14, manifestVersion = 14
+        )
+        assertEquals(14, fresh)
+        assertEquals(
+            LibraryFiles.FileState.DOWNLOADED,
+            LibraryFiles.rowState(file(version = 14, entries = 1), fresh)
+        )
+        // Server par naya v15: bundled v14 se Update dikhe.
+        val update = LibraryFiles.effectiveStarterInstalled(
+            metaVersion = 0, bundledVersion = 14, manifestVersion = 15
+        )
+        assertEquals(14, update)
+        assertEquals(
+            LibraryFiles.FileState.UPDATE_AVAILABLE,
+            LibraryFiles.rowState(file(version = 15, entries = 1), update)
+        )
+        // Download karke v15 lag chuka: wohi rehta hai.
+        assertEquals(
+            15,
+            LibraryFiles.effectiveStarterInstalled(
+                metaVersion = 15, bundledVersion = 14, manifestVersion = 15
+            )
+        )
+        // Bundled hi na ho to purana rawaiya (Download button).
+        assertEquals(
+            0,
+            LibraryFiles.effectiveStarterInstalled(
+                metaVersion = 0, bundledVersion = 0, manifestVersion = 14
+            )
+        )
+    }
+
+    // ---- AK fix 2: delta fail to whole-file fallback ----
+
+    private fun gzip(text: String): ByteArray {
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { it.write(text.toByteArray(Charsets.UTF_8)) }
+        return out.toByteArray()
+    }
+
+    private fun fileWithDelta(
+        fullGz: ByteArray,
+        deltaGz: ByteArray
+    ) = LibraryFiles.LibraryFile(
+        id = "namaz-qa",
+        title = "Namaz Sawalat",
+        description = "Namaz ke sawalat/jawabat",
+        version = 2,
+        bytes = fullGz.size,
+        sha256 = LibraryFiles.sha256Hex(fullGz),
+        url = "https://example.com/namaz-v2.json.gz",
+        entries = 3,
+        deltaFromVersion = 1,
+        deltaUrl = "https://example.com/namaz-delta.json.gz",
+        deltaBytes = deltaGz.size,
+        deltaSha256 = LibraryFiles.sha256Hex(deltaGz)
+    )
+
+    @Test
+    fun `delta SHA kharab - wohi koshish mein poori file fallback`() = runBlocking {
+        assertTrue(
+            LibraryFiles.importFullFile(
+                db, file(version = 1, entries = 2), qaJson(listOf("a", "b"))
+            )
+        )
+        val fullGz = gzip(qaJson(listOf("a", "b", "c")))
+        val goodDeltaGz = gzip(
+            """{"kind":"delta","fileId":"namaz-qa","fromVersion":1,"toVersion":2,""" +
+                """"upserts":[],"deletes":[]}"""
+        )
+        val v2 = fileWithDelta(fullGz, goodDeltaGz)
+        val fetched = mutableListOf<String>()
+        val ok = LibraryFiles.downloadLibraryFile(
+            db = db,
+            installed = 1,
+            file = v2,
+            fetch = { url, _, _ ->
+                fetched += url
+                // Delta ke bytes kharab (SHA mismatch), poori file sahi.
+                if (url == v2.deltaUrl) byteArrayOf(1, 2, 3) else fullGz
+            }
+        )
+        assertTrue(ok)
+        // Pehle delta manga, fail par poori file — Retry ka intezaar nahi.
+        assertEquals(listOf(v2.deltaUrl, v2.url), fetched)
+        assertEquals(3, db.localQaDao().countByIdPrefix("lib:namaz-qa:"))
+        assertNotNull(db.localQaDao().getById("lib:namaz-qa:c"))
+    }
+
+    @Test
+    fun `delta import reject - poori file fallback, purana data mehfooz`() = runBlocking {
+        assertTrue(
+            LibraryFiles.importFullFile(
+                db, file(version = 1, entries = 2), qaJson(listOf("a", "b"))
+            )
+        )
+        val fullGz = gzip(qaJson(listOf("a", "b", "c")))
+        // Delta SHA sahi lekin natija entries se match nahi karta
+        // (koi upsert/delete nahi, kul 2 rehte hain, chahiye 3).
+        val badDeltaGz = gzip(
+            """{"kind":"delta","fileId":"namaz-qa","fromVersion":1,"toVersion":2,""" +
+                """"upserts":[],"deletes":[]}"""
+        )
+        val v2 = fileWithDelta(fullGz, badDeltaGz)
+        val fetched = mutableListOf<String>()
+        val ok = LibraryFiles.downloadLibraryFile(
+            db = db,
+            installed = 1,
+            file = v2,
+            fetch = { url, _, _ ->
+                fetched += url
+                if (url == v2.deltaUrl) badDeltaGz else fullGz
+            }
+        )
+        assertTrue(ok)
+        assertEquals(listOf(v2.deltaUrl, v2.url), fetched)
+        assertEquals(3, db.localQaDao().countByIdPrefix("lib:namaz-qa:"))
+    }
+
+    @Test
+    fun `delta sahi ho to poori file download nahi hoti`() = runBlocking {
+        assertTrue(
+            LibraryFiles.importFullFile(
+                db, file(version = 1, entries = 2), qaJson(listOf("a", "b"))
+            )
+        )
+        val fullGz = gzip(qaJson(listOf("a", "b", "c")))
+        val deltaJson = """
+            {"kind":"delta","fileId":"namaz-qa","fromVersion":1,"toVersion":2,
+             "upserts":[
+               {"id":"c","question":"Sawal c?","answer":"Jawab c",
+                "reference":"Test Kitab, safha 1","category":"Namaz","keywords":["namaz"]}],
+             "deletes":[]}
+        """.trimIndent()
+        val deltaGz = gzip(deltaJson)
+        val v2 = fileWithDelta(fullGz, deltaGz)
+        val fetched = mutableListOf<String>()
+        val ok = LibraryFiles.downloadLibraryFile(
+            db = db,
+            installed = 1,
+            file = v2,
+            fetch = { url, _, _ ->
+                fetched += url
+                if (url == v2.deltaUrl) deltaGz else fullGz
+            }
+        )
+        assertTrue(ok)
+        assertEquals(listOf(v2.deltaUrl), fetched)
+        assertEquals(3, db.localQaDao().countByIdPrefix("lib:namaz-qa:"))
+    }
+
+    // ---- AK fix 3: download queue race ----
+
+    @Test
+    fun `coordinator - queued file payload samait promote hoti hai`() {
+        val coordinator = LibraryFiles.DownloadCoordinator<String>()
+        assertEquals(
+            LibraryFiles.DownloadGate.Admission.STARTED,
+            coordinator.submit("file-a", "a")
+        )
+        assertEquals(
+            LibraryFiles.DownloadGate.Admission.STARTED,
+            coordinator.submit("file-b", "b")
+        )
+        assertEquals(
+            LibraryFiles.DownloadGate.Admission.QUEUED,
+            coordinator.submit("file-c", "c-payload")
+        )
+        // a khatam: c payload samait wapas, ghayab nahi.
+        assertEquals("file-c" to "c-payload", coordinator.finish("file-a"))
+        assertEquals(2, coordinator.activeCount())
+        assertEquals(emptyList<String>(), coordinator.queuedIds())
+        assertEquals(null, coordinator.finish("file-b"))
+        assertEquals(null, coordinator.finish("file-c"))
+        assertEquals(0, coordinator.activeCount())
+    }
+
+    @Test
+    fun `coordinator race - submit aur finish ek saath, file kabhi ghayab nahi`() {
+        // Purana bug: admit aur pending-register ke beech finish
+        // aa jaye to queued file kabhi start nahi hoti thi aur
+        // slot leak ho jata tha. Har dafa ya to file foran
+        // STARTED ho, ya finish usay payload samait wapas karay —
+        // dono mein se ek lazmi, aur aakhir mein woh active ho.
+        repeat(200) {
+            val coordinator = LibraryFiles.DownloadCoordinator<String>()
+            coordinator.submit("file-a", "a")
+            coordinator.submit("file-b", "b")
+            val start = CountDownLatch(1)
+            var admission: LibraryFiles.DownloadGate.Admission? = null
+            var promoted: Pair<String, String>? = null
+            val submitter = thread {
+                start.await()
+                admission = coordinator.submit("file-c", "c-payload")
+            }
+            val finisher = thread {
+                start.await()
+                promoted = coordinator.finish("file-a")
+            }
+            start.countDown()
+            submitter.join()
+            finisher.join()
+            val startedAtOnce =
+                admission == LibraryFiles.DownloadGate.Admission.STARTED
+            val promotedWithPayload = promoted == ("file-c" to "c-payload")
+            assertTrue(
+                "file-c ghayab ho gayi: admission=$admission promoted=$promoted",
+                startedAtOnce xor promotedWithPayload
+            )
+            // file-b aur file-c active, queue khaali, slot leak nahi.
+            assertEquals(2, coordinator.activeCount())
+            assertEquals(emptyList<String>(), coordinator.queuedIds())
+        }
     }
 
     @Test

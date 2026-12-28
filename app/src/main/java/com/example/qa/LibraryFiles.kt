@@ -17,6 +17,7 @@ import com.example.data.local.LocalQaEntity
 import com.example.safeGetInt
 import com.example.safeGetString
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -133,6 +134,66 @@ object LibraryFiles {
         fun queuedIds(): List<String> = queue.toList()
     }
 
+    // AK fix 3 (28 Dec 2026): queue race ka root. Pehle gate.admit()
+    // aur pendingDownloads mein daalna do alag steps thay — beech
+    // mein koi active download khatam ho jaye to finish() queued id
+    // nikaal leta, lekin pending map mein us ka kaam abhi daala hi
+    // nahi gaya hota tha: file kabhi start nahi hoti thi, gate mein
+    // active slot bhi leak ho jata tha, aur row restart tak
+    // "Queued" par atki rehti thi. Ab admit + pending register ek
+    // hi lock ke andar hota hai, aur finish + pending nikaalna bhi
+    // usi lock mein — queued file ya to foran STARTED hoti hai ya
+    // finish() usay payload samait wapas karta hai, teesri surat
+    // mumkin hi nahi. Agar kisi wajah se payload na mile to slot
+    // leak karne ke bajaye agli queued file promote ho jati hai.
+    internal class DownloadCoordinator<T>(
+        maxParallel: Int = MAX_PARALLEL_DOWNLOADS
+    ) {
+        private val gate = DownloadGate(maxParallel)
+        private val pending = mutableMapOf<String, T>()
+        private val lock = Any()
+
+        fun submit(fileId: String, payload: T): DownloadGate.Admission =
+            synchronized(lock) {
+                val admission = gate.admit(fileId)
+                if (admission == DownloadGate.Admission.QUEUED) {
+                    pending[fileId] = payload
+                }
+                admission
+            }
+
+        // Ek download khatam: agli queued file payload samait
+        // wapas (caller foran start karay), warna null.
+        fun finish(fileId: String): Pair<String, T>? = synchronized(lock) {
+            var current = fileId
+            var promoted: Pair<String, T>? = null
+            var searching = true
+            while (searching) {
+                val nextId = gate.finish(current)
+                if (nextId == null) {
+                    searching = false
+                } else {
+                    val payload = pending.remove(nextId)
+                    if (payload != null) {
+                        promoted = nextId to payload
+                        searching = false
+                    } else {
+                        // Payload ghayab (hona nahi chahiye): is
+                        // phantom slot ko bhi khatam karke agli
+                        // file promote karo, queue kabhi atki na
+                        // rahe aur slot leak na ho.
+                        current = nextId
+                    }
+                }
+            }
+            promoted
+        }
+
+        fun activeCount(): Int = gate.activeCount()
+
+        fun queuedIds(): List<String> = gate.queuedIds()
+    }
+
     data class FileRow(
         val file: LibraryFile,
         val installedVersion: Int,
@@ -156,11 +217,16 @@ object LibraryFiles {
     val importantUpdate: StateFlow<LibraryFile?> = _importantUpdate.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val gate = DownloadGate()
-    // Queue mein lagi files ke pending kaam: jagah khaali hotay hi
-    // yahin se auto start hotay hain.
-    private val pendingDownloads = mutableMapOf<String, Pair<Context, LibraryFile>>()
+    // AK fix 3: gate + pending kaam ek coordinator mein, ek lock
+    // ke saath — queue race ki jad yahi thi (upar tafseel).
+    private val downloads =
+        DownloadCoordinator<Pair<Context, LibraryFile>>()
+    // Rows ki read-modify-write (progress callbacks, publish) ek
+    // lock mein: parallel downloads ek doosray ki row update
+    // overwrite na karein.
+    private val rowsLock = Any()
     @Volatile private var lastFiles: List<LibraryFile> = emptyList()
+    @Volatile private var bundledFilesCache: List<LibraryFile>? = null
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -177,6 +243,87 @@ object LibraryFiles {
         installed >= file.version -> FileState.DOWNLOADED
         else -> FileState.UPDATE_AVAILABLE
     }
+
+    // AK fix 1 (28 Dec 2026): offline fresh install par Files list
+    // khaali aati thi — list sirf server manifest se banti thi aur
+    // net na ho to koi row publish hi nahi hoti thi, halanke
+    // bundled starter app ke andar maujood hai. Ab tartib ye hai:
+    // server manifest, warna aakhri kamyab manifest ka cache,
+    // warna APK ke andar wala bundled manifest. Is liye list kabhi
+    // khaali nahi: kam az kam bundled starter ki row hamesha
+    // dikhti hai.
+    internal fun filesFromManifestTexts(
+        vararg texts: String?
+    ): List<LibraryFile> {
+        for (text in texts) {
+            if (text.isNullOrBlank()) continue
+            val files = parseLibrary(text)
+            if (files.isNotEmpty()) return files
+        }
+        return emptyList()
+    }
+
+    // Bundled starter phone par pehle se hai (APK ke andar), chahe
+    // import abhi chal raha ho aur meta version 0 ho. Is liye
+    // starter ka installed version kam az kam bundled version
+    // mana jata hai: server par wohi version ho to "Downloaded",
+    // naya version aa gaya ho to "Update", aur download karke
+    // naya version lag chuka ho to wohi rehta hai.
+    internal fun effectiveStarterInstalled(
+        metaVersion: Int,
+        bundledVersion: Int,
+        manifestVersion: Int
+    ): Int = maxOf(
+        metaVersion.coerceAtLeast(0),
+        minOf(bundledVersion.coerceAtLeast(0), manifestVersion.coerceAtLeast(0))
+    )
+
+    private fun bundledManifestText(context: Context): String? =
+        runCatching {
+            context.assets.open(LocalDataSync.BUNDLED_MANIFEST_ASSET)
+                .bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }.onFailure { Log.w(TAG, "Bundled manifest read failed", it) }
+            .getOrNull()
+
+    private fun bundledFiles(context: Context): List<LibraryFile> {
+        bundledFilesCache?.let { return it }
+        val files = filesFromManifestTexts(bundledManifestText(context))
+        if (files.isNotEmpty()) bundledFilesCache = files
+        return files
+    }
+
+    private fun bundledStarterVersion(context: Context): Int =
+        bundledFiles(context).firstOrNull { it.id == STARTER_ID }?.version ?: 0
+
+    // Aakhri kamyab server manifest ka cache: net band ho to bhi
+    // poori list (download ki hui files samait) waisi hi dikhti
+    // hai jaisi aakhri dafa thi. Notification is cache se kabhi
+    // nahi jata — woh sirf taza server manifest par hai.
+    private const val MANIFEST_CACHE_FILE = "library-manifest-cache.json"
+
+    private fun cachedManifestText(context: Context): String? =
+        runCatching {
+            val file = File(context.filesDir, MANIFEST_CACHE_FILE)
+            if (!file.isFile || file.length() > MAX_MANIFEST_BYTES) {
+                null
+            } else {
+                file.readText(Charsets.UTF_8)
+            }
+        }.getOrNull()
+
+    private fun rememberManifest(context: Context, text: String) {
+        runCatching {
+            File(context.filesDir, MANIFEST_CACHE_FILE)
+                .writeText(text, Charsets.UTF_8)
+        }.onFailure { Log.w(TAG, "Manifest cache write failed", it) }
+    }
+
+    // Net ke baghair jo list dikhani hai: cache, warna bundled.
+    private fun offlineFiles(context: Context): List<LibraryFile> =
+        filesFromManifestTexts(
+            cachedManifestText(context),
+            bundledManifestText(context)
+        )
 
     // ---- Manifest parsing -------------------------------------------
 
@@ -275,16 +422,29 @@ object LibraryFiles {
         scope.launch {
             _loading.value = true
             try {
+                // AK fix 1: net ka intezaar kiye baghair pehle
+                // offline list (cache/bundled) dikha do taake
+                // fresh install par bhi bundled starter ki
+                // Downloaded row foran nazar aaye; server jawab
+                // aate hi list taza ho jati hai.
+                if (_rows.value.isEmpty()) {
+                    val offline = offlineFiles(appContext)
+                    if (offline.isNotEmpty()) publishRows(appContext, offline)
+                }
                 val text = httpGetText(LocalDataSync.MANIFEST_URL)
-                if (text != null) {
-                    val files = parseLibrary(text)
-                    if (files.isNotEmpty()) {
-                        lastFiles = files
-                        publishRows(appContext, files)
-                        notifyNewOrUpdated(appContext, files)
-                    }
+                val files = filesFromManifestTexts(text)
+                if (files.isNotEmpty()) {
+                    if (text != null) rememberManifest(appContext, text)
+                    lastFiles = files
+                    publishRows(appContext, files)
+                    notifyNewOrUpdated(appContext, files)
                 } else if (lastFiles.isNotEmpty()) {
                     publishRows(appContext, lastFiles)
+                } else {
+                    // Net nahi / manifest kharab: offline list hi
+                    // rehti hai, khaali kabhi nahi.
+                    val offline = offlineFiles(appContext)
+                    if (offline.isNotEmpty()) publishRows(appContext, offline)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -303,9 +463,21 @@ object LibraryFiles {
         val appContext = context.applicationContext
         scope.launch {
             try {
-                val text = httpGetText(LocalDataSync.MANIFEST_URL) ?: return@launch
-                val files = parseLibrary(text)
-                if (files.isEmpty()) return@launch
+                val text = httpGetText(LocalDataSync.MANIFEST_URL)
+                val files = filesFromManifestTexts(text)
+                if (files.isEmpty()) {
+                    // AK fix 1: offline ho to bhi list khaali na
+                    // rahe (cache/bundled), lekin notification
+                    // sirf taza server manifest par jata hai.
+                    if (_rows.value.isEmpty()) {
+                        val offline = offlineFiles(appContext)
+                        if (offline.isNotEmpty()) {
+                            publishRows(appContext, offline)
+                        }
+                    }
+                    return@launch
+                }
+                if (text != null) rememberManifest(appContext, text)
                 lastFiles = files
                 publishRows(appContext, files)
                 notifyNewOrUpdated(appContext, files)
@@ -320,24 +492,35 @@ object LibraryFiles {
     private suspend fun publishRows(context: Context, files: List<LibraryFile>) {
         val db = AppDatabase.getInstance(context)
         val starterLocal = db.localDataMetaDao().getMeta(LocalDataSync.KEY_STARTER)?.version ?: 0
-        val current = _rows.value.associateBy { it.file.id }
-        _rows.value = files.map { file ->
-            val installed = if (file.id == STARTER_ID) starterLocal
-                else installedVersion(context, file.id)
-            val prev = current[file.id]
-            if (prev != null && (prev.state == FileState.DOWNLOADING ||
-                    prev.state == FileState.QUEUED || prev.state == FileState.ERROR)
-            ) {
-                prev.copy(file = file, installedVersion = installed)
-            } else {
-                FileRow(
-                    file = file,
-                    installedVersion = installed,
-                    state = rowState(file, installed),
-                    isNew = installed <= 0 && file.id != STARTER_ID &&
-                        prefs(context).safeGetInt("notified_${file.id}", 0) >= file.version &&
-                        prefs(context).getBoolean("seen_once", false)
-                )
+        // AK fix 1: bundled starter app ke andar hai, is liye
+        // import meta abhi 0 ho tab bhi row Downloaded/Update
+        // dikhti hai, Download button nahi.
+        val bundledVersion = bundledStarterVersion(context)
+        // AK fix 3: rows ki tabdeeli ek lock mein taake parallel
+        // progress update is publish se overwrite na ho.
+        synchronized(rowsLock) {
+            val current = _rows.value.associateBy { it.file.id }
+            _rows.value = files.map { file ->
+                val installed = if (file.id == STARTER_ID) {
+                    effectiveStarterInstalled(starterLocal, bundledVersion, file.version)
+                } else {
+                    installedVersion(context, file.id)
+                }
+                val prev = current[file.id]
+                if (prev != null && (prev.state == FileState.DOWNLOADING ||
+                        prev.state == FileState.QUEUED || prev.state == FileState.ERROR)
+                ) {
+                    prev.copy(file = file, installedVersion = installed)
+                } else {
+                    FileRow(
+                        file = file,
+                        installedVersion = installed,
+                        state = rowState(file, installed),
+                        isNew = installed <= 0 && file.id != STARTER_ID &&
+                            prefs(context).safeGetInt("notified_${file.id}", 0) >= file.version &&
+                            prefs(context).getBoolean("seen_once", false)
+                    )
+                }
             }
         }
         _importantUpdate.value = files.firstOrNull { file ->
@@ -399,12 +582,12 @@ object LibraryFiles {
 
     fun download(context: Context, file: LibraryFile) {
         val appContext = context.applicationContext
-        when (gate.admit(file.id)) {
+        // AK fix 3: admit + pending register ek hi atomic step
+        // hai (coordinator ke lock mein) — beech mein koi download
+        // khatam ho jaye to bhi queued file ghayab nahi hoti.
+        when (downloads.submit(file.id, appContext to file)) {
             DownloadGate.Admission.ALREADY -> return
             DownloadGate.Admission.QUEUED -> {
-                synchronized(pendingDownloads) {
-                    pendingDownloads[file.id] = appContext to file
-                }
                 updateRow(file.id) {
                     it.copy(
                         state = FileState.QUEUED, progressPercent = 0,
@@ -466,20 +649,26 @@ object LibraryFiles {
             } finally {
                 // Complete ho ya fail: jagah khaali, queue ki agli
                 // file khud auto start — fail wali Retry par rukti
-                // hai, queue aage barhti rehti hai.
-                val nextId = gate.finish(file.id)
-                if (nextId != null) {
-                    val next = synchronized(pendingDownloads) {
-                        pendingDownloads.remove(nextId)
-                    }
-                    if (next != null) startDownload(next.first, next.second)
+                // hai, queue aage barhti rehti hai. AK fix 3:
+                // finish + pending nikaalna bhi ek atomic step
+                // hai, is liye promoted file hamesha payload
+                // samait milti hai aur slot leak nahi hota.
+                val next = downloads.finish(file.id)
+                if (next != null) {
+                    startDownload(next.second.first, next.second.second)
                 }
             }
         }
     }
 
     private fun updateRow(fileId: String, transform: (FileRow) -> FileRow) {
-        _rows.value = _rows.value.map { if (it.file.id == fileId) transform(it) else it }
+        // AK fix 3: parallel downloads ke progress callbacks ek
+        // doosray ki row tabdeeli overwrite na karein.
+        synchronized(rowsLock) {
+            _rows.value = _rows.value.map {
+                if (it.file.id == fileId) transform(it) else it
+            }
+        }
     }
 
     private fun updateProgress(fileId: String, done: Long, total: Long) {
@@ -492,28 +681,61 @@ object LibraryFiles {
         }
     }
 
-    // Delta mumkin ho to sirf delta, warna poori file. Dono surat
-    // mein verify pehle, transaction baad mein — purana data mehfooz.
+    // Delta mumkin ho to pehle sirf delta, warna poori file. Dono
+    // surat mein verify pehle, transaction baad mein — purana
+    // data mehfooz.
+    //
+    // AK fix 2 (28 Dec 2026): delta kisi bhi wajah se fail ho
+    // (download adhoora, SHA mismatch, kharab gzip, ya delta
+    // import reject) to wohi koshish mein poori file download
+    // karke laga di jati hai. Pehle delta fail = seedha ERROR,
+    // aur Retry phir wohi kharab delta mangta tha — file kabhi
+    // update hi nahi hoti thi.
     internal suspend fun downloadLibraryFile(
         context: Context,
         file: LibraryFile,
         onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ): Boolean = downloadLibraryFile(
+        db = AppDatabase.getInstance(context),
+        installed = installedVersion(context, file.id),
+        file = file,
+        fetch = { url, bytes, progress -> downloadBytes(url, bytes, progress) },
+        onProgress = onProgress
+    )
+
+    // Testable core: fetch bahar se aata hai taake delta-fail
+    // fallback bina net ke test ho sakay.
+    internal suspend fun downloadLibraryFile(
+        db: AppDatabase,
+        installed: Int,
+        file: LibraryFile,
+        fetch: (String, Int, (Long, Long) -> Unit) -> ByteArray?,
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
     ): Boolean {
-        val db = AppDatabase.getInstance(context)
-        val installed = installedVersion(context, file.id)
         val useDelta = installed > 0 && file.deltaFromVersion == installed &&
             file.deltaUrl.isNotEmpty()
-        return if (useDelta) {
-            val gz = downloadBytes(file.deltaUrl, file.deltaBytes, onProgress) ?: return false
-            if (sha256Hex(gz) != file.deltaSha256) return false
-            val json = gunzipToString(gz) ?: return false
-            importDelta(db, file, json)
-        } else {
-            val gz = downloadBytes(file.url, file.bytes, onProgress) ?: return false
-            if (sha256Hex(gz) != file.sha256) return false
-            val json = gunzipToString(gz) ?: return false
-            importFullFile(db, file, json)
+        if (useDelta && tryDelta(db, file, fetch, onProgress)) return true
+        if (useDelta) {
+            Log.w(TAG, "Delta fail for ${file.id} v${file.version}; poori file fallback")
+            // Progress bar poori file ke size se dobara shuru.
+            onProgress(0L, file.bytes.toLong())
         }
+        val gz = fetch(file.url, file.bytes, onProgress) ?: return false
+        if (sha256Hex(gz) != file.sha256) return false
+        val json = gunzipToString(gz) ?: return false
+        return importFullFile(db, file, json)
+    }
+
+    private suspend fun tryDelta(
+        db: AppDatabase,
+        file: LibraryFile,
+        fetch: (String, Int, (Long, Long) -> Unit) -> ByteArray?,
+        onProgress: (Long, Long) -> Unit
+    ): Boolean {
+        val gz = fetch(file.deltaUrl, file.deltaBytes, onProgress) ?: return false
+        if (sha256Hex(gz) != file.deltaSha256) return false
+        val json = gunzipToString(gz) ?: return false
+        return importDelta(db, file, json)
     }
 
     internal fun prefixedId(fileId: String, entryId: String): String =

@@ -482,7 +482,9 @@ object LocalDataSync {
     // Fix 306: the asset name is NOT hardcoded — the export writes
     // starter-v2.json for version 2, so importBundledStarter
     // derives it from the bundled manifest's version (read first).
-    private const val BUNDLED_MANIFEST_ASSET = "local-data/manifest.json"
+    // AK fix 1 (28 Dec 2026): LibraryFiles bhi offline fallback
+    // ke liye yehi bundled manifest parhta hai, is liye internal.
+    internal const val BUNDLED_MANIFEST_ASSET = "local-data/manifest.json"
 
     enum class Status { NOT_STARTED, DOWNLOADING, READY, ERROR }
 
