@@ -1663,7 +1663,13 @@ class MainViewModel(
         }
     private var openGroupListenerRemover: (() -> Unit)? = null
     private var openGroupListenerGroupId: String? = null
-    private var openGroupFlushJob: Job? = null
+    // Live counter (owner order 28 Dec 2026): hub/home par bhi har
+    // group ka live listener, sirf detail par nahi. Max 5 groups,
+    // screen band = listener band (quota hifazat).
+    private val liveGroupListenerRemovers = mutableMapOf<String, () -> Unit>()
+    // Per-group debounce jobs (28 Dec live counter): ek hi job tha,
+    // doosray group ka tap pehle group ka flush cancel kar deta tha.
+    private val groupFlushJobs = mutableMapOf<String, Job>()
     // Fix 322 Step 6: groups with a flush already in flight — open /
     // close / manual-refresh / debounced flushes for the same group used
     // to run the same whole-doc rewrite up to 3 times. Thread-safe set
@@ -1736,6 +1742,7 @@ class MainViewModel(
 
     fun isGroupDetailOpen(): Boolean = openGroupIdFlow.value != null
     fun getOpenGroupListenerCountForTest(): Int = if (openGroupListenerRemover != null) 1 else 0
+    fun getLiveGroupListenerCountForTest(): Int = liveGroupListenerRemovers.size
 
     private val dateChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -2714,7 +2721,9 @@ class MainViewModel(
         globalStatsRetryJob?.cancel()
         announcementRetryJob?.cancel()
         announcementRefreshJob?.cancel()
-        openGroupFlushJob?.cancel()
+        groupFlushJobs.values.forEach { it.cancel() }
+        groupFlushJobs.clear()
+        stopLiveGroupCounters()
         openGroupRefreshJob?.cancel()
         globalStatsListenerRemover?.invoke()
         globalStatsListenerRemover = null
@@ -8196,8 +8205,7 @@ class MainViewModel(
     fun refreshOpenGroupDetailNow(groupId: String? = openGroupIdFlow.value) {
         if (deleteInFlight) return
         val targetId = groupId?.takeIf { it.isNotBlank() } ?: return
-        openGroupFlushJob?.cancel()
-        openGroupFlushJob = null
+        groupFlushJobs.remove(targetId)?.cancel()
         openGroupRefreshJob?.cancel()
         openGroupRefreshJob = viewModelScope.launch {
             try {
@@ -8211,7 +8219,68 @@ class MainViewModel(
     }
 
     /**
-     * One-shot fetch when opening the My Groups Hub (no persistent off-screen listener attached).
+     * Live counter (owner order 28 Dec 2026): hub/home screen khuli ho
+     * to har group (max 5) ka live listener — doosray member ka count
+     * foran nazar aaye, refresh na dabana pare. Screen band honay par
+     * [stopLiveGroupCounters] saaray listener band kar deta hai, is
+     * liye quota sirf screen khuli honay tak lagta hai: attach par
+     * 1 read/group, phir har asal tabdeeli par 1 read/group/device.
+     * Detail screen wala group yahan skip hai (uska apna listener hai,
+     * dohra read nahi).
+     */
+    fun startLiveGroupCounters(groupIds: List<String>) {
+        if (deleteInFlight) return
+        val wanted = groupIds.filter { it.isNotBlank() && it != openGroupIdFlow.value }
+            .distinct().take(5).toSet()
+        // Jo group ab list mein nahi, uska listener band.
+        liveGroupListenerRemovers.keys.filter { it !in wanted }.forEach { id ->
+            liveGroupListenerRemovers.remove(id)?.invoke()
+        }
+        wanted.forEach { groupId ->
+            if (groupId in liveGroupListenerRemovers) return@forEach
+            val customHook = groupListenerAttachHook
+            val remover = if (customHook != null) {
+                customHook(groupId) hook@{ remoteGroup ->
+                    if (deleteInFlight) return@hook
+                    val preserveLocalMember = if (groupId in dirtyGroupSyncIds ||
+                        groupId in GroupRepository.getDirtyGroupSyncIds(appContext, currentUserId)
+                    ) currentUserId else null
+                    GroupRepository.upsertRemoteGroupLocally(
+                        appContext,
+                        remoteGroup,
+                        preserveLocalMemberUserId = preserveLocalMember
+                    )
+                    reloadUserGroupsAndCelebrations()
+                }
+            } else {
+                GroupRepository.attachSingleGroupListener(
+                    context = appContext,
+                    groupId = groupId,
+                    onUpdated = {
+                        if (!deleteInFlight) reloadUserGroupsAndCelebrations()
+                    },
+                    onDeleted = {
+                        if (!deleteInFlight) reloadUserGroupsAndCelebrations()
+                    },
+                    // Hub/home par banner spam nahi: wajah
+                    // lastGroupReadError mein rehti hai, hub refresh
+                    // usay banner mein dikha deta hai (Fix 190).
+                    onError = null
+                )
+            }
+            if (remover != null) liveGroupListenerRemovers[groupId] = remover
+        }
+    }
+
+    fun stopLiveGroupCounters() {
+        liveGroupListenerRemovers.values.forEach { runCatching { it.invoke() } }
+        liveGroupListenerRemovers.clear()
+    }
+
+    /**
+     * One-shot fetch when opening the My Groups Hub. Live listeners
+     * [startLiveGroupCounters] se alag lagtay hain; ye refresh pending
+     * join/create retry ke liye rehta hai.
      */
     fun refreshGroupsHubOnce() {
         launchTracked {
@@ -8315,8 +8384,8 @@ class MainViewModel(
 
     private fun scheduleDebouncedOpenGroupFlush(groupId: String) {
         if (deleteInFlight) return
-        openGroupFlushJob?.cancel()
-        openGroupFlushJob = viewModelScope.launch {
+        groupFlushJobs.remove(groupId)?.cancel()
+        groupFlushJobs[groupId] = viewModelScope.launch {
             delay(groupFlushDebounceMillis)
             if (deleteInFlight) return@launch
             // Fix 139 (Round 9 L1-P1-3): no open-screen guard — a flush
@@ -9247,18 +9316,17 @@ class MainViewModel(
             if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             result.onSuccess {
                 dirtyGroupSyncIds.add(groupId)
-                if (openGroupIdFlow.value == groupId) {
-                    scheduleDebouncedOpenGroupFlush(groupId)
-                }
+                // Live counter (28 Dec): detail band ho tab bhi tap
+                // 1.5s debounce se cloud jaye — baqiyon ko foran
+                // nazar aaye, 15-min worker ka intezaar na ho.
+                scheduleDebouncedOpenGroupFlush(groupId)
             }.onFailure { err ->
                 // Round 12 Area B P3-5: a partial add DID land
                 // (persisted + dirty) — flush it like a success
                 // and report the shortfall, never swallow it.
                 if (err is GroupRepository.PartialGroupCountException) {
                     dirtyGroupSyncIds.add(groupId)
-                    if (openGroupIdFlow.value == groupId) {
-                        scheduleDebouncedOpenGroupFlush(groupId)
-                    }
+                    scheduleDebouncedOpenGroupFlush(groupId)
                 }
                 statusMessageFlow.value = err.localizedMessage ?: "Failed to update group count."
             }
@@ -9292,15 +9360,14 @@ class MainViewModel(
             if (!groupActorStillCurrent(actorUserId)) return@launchSafe
             result.onSuccess {
                 dirtyGroupSyncIds.add(groupId)
-                if (openGroupIdFlow.value == groupId) {
-                    scheduleDebouncedOpenGroupFlush(groupId)
-                }
+                // Live counter (28 Dec): detail band ho tab bhi tap
+                // 1.5s debounce se cloud jaye — baqiyon ko foran
+                // nazar aaye, 15-min worker ka intezaar na ho.
+                scheduleDebouncedOpenGroupFlush(groupId)
             }.onFailure { err ->
                 if (err is GroupRepository.PartialGroupCountException) {
                     dirtyGroupSyncIds.add(groupId)
-                    if (openGroupIdFlow.value == groupId) {
-                        scheduleDebouncedOpenGroupFlush(groupId)
-                    }
+                    scheduleDebouncedOpenGroupFlush(groupId)
                 }
                 statusMessageFlow.value = err.localizedMessage ?: "Failed to add zikr count."
             }
@@ -9476,11 +9543,11 @@ class MainViewModel(
         val globalStatsListenerWasAttached =
             globalStatsListenerRemover != null
         val openGroupFlushWasActive =
-            openGroupFlushJob?.isActive == true
+            groupFlushJobs.values.any { it.isActive }
         val jobsToCancel = buildList {
             syncJob?.let { add(it) }
             addAll(mutationJobs)
-            openGroupFlushJob?.let { add(it) }
+            addAll(groupFlushJobs.values)
             openGroupRefreshJob?.let { add(it) }
             initialLoadJob?.let { add(it) }
             // Round 7 Area A P1 (untracked jobs): named
@@ -9499,6 +9566,8 @@ class MainViewModel(
         runCatching { openGroupListenerRemover?.invoke() }
         openGroupListenerRemover = null
         openGroupListenerGroupId = null
+        // Live hub/home listeners bhi delete ke doran band (28 Dec).
+        runCatching { stopLiveGroupCounters() }
         // Same for the global-stats listener: it writes the
         // stats cache and can trigger an announcement refresh
         // mid-delete. Detached here, re-attached on failure

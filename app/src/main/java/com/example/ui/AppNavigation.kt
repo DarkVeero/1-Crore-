@@ -1496,6 +1496,13 @@ internal fun MainTabScaffold(
                         .tabSwipeToNavigate(currentRoute, ::navigateToTab)
                 ) {
                     composable(AppTab.HOME.route) {
+                        // Live counter (28 Dec): home par group totals
+                        // live, screen band = listener band.
+                        val homeGroupIds = uiState.userGroups.map { it.id }
+                        DisposableEffect(homeGroupIds) {
+                            viewModel.startLiveGroupCounters(homeGroupIds)
+                            onDispose { viewModel.stopLiveGroupCounters() }
+                        }
                         HomeScreen(
                             uiState = uiState,
                             canPresentPopups = canPresentPopups,
@@ -1666,6 +1673,13 @@ internal fun MainTabScaffold(
                     composable(ROUTE_GROUPS) {
                         androidx.compose.runtime.LaunchedEffect(Unit) {
                             viewModel.refreshGroupsHubOnce()
+                        }
+                        // Live counter (28 Dec): hub par har group live,
+                        // screen band = listener band.
+                        val hubGroupIds = uiState.userGroups.map { it.id }
+                        DisposableEffect(hubGroupIds) {
+                            viewModel.startLiveGroupCounters(hubGroupIds)
+                            onDispose { viewModel.stopLiveGroupCounters() }
                         }
                         GroupsHubScreen(
                             groups = uiState.userGroups,
