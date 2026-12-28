@@ -11,7 +11,9 @@ plugins {
 
 android {
   namespace = "com.example"
-  compileSdk { version = release(36) { minorApiLevel = 1 } }
+  # compileSdk 37: lifecycle 2.11.1 / okhttp 5.5.1 AAR metadata requires it
+  # (checkDebugAarMetadata). targetSdk stays 36, minSdk stays 23.
+  compileSdk { version = release(37) }
 
   defaultConfig {
     applicationId = "com.aistudio.onecrore.xkmqzp"
