@@ -23,7 +23,7 @@ jobs:
           if [ -d "$SDK/cmdline-tools/latest" ]; then CT="$SDK/cmdline-tools/latest"; else CT=$(ls -d $SDK/cmdline-tools/*/ | sort -V | tail -n1); fi
           echo "Using cmdline-tools: $CT"
           yes | "$CT/bin/sdkmanager" --licenses || true
-          "$CT/bin/sdkmanager" "platform-tools" "platforms;android-37" "build-tools;36.0.0"
+          "$CT/bin/sdkmanager" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Restore google-services.json from secret
         run: |
@@ -125,7 +125,7 @@ jobs:
           echo "ANDROID_SDK_ROOT=$SDK" >> $GITHUB_ENV
           if [ -d "$SDK/cmdline-tools/latest" ]; then CT="$SDK/cmdline-tools/latest"; else CT=$(ls -d $SDK/cmdline-tools/*/ | sort -V | tail -n1); fi
           yes | "$CT/bin/sdkmanager" --licenses || true
-          "$CT/bin/sdkmanager" "platform-tools" "platforms;android-37" "build-tools;36.0.0"
+          "$CT/bin/sdkmanager" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Restore google-services.json from secret
         run: |
