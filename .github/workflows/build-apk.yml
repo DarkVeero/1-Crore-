@@ -75,10 +75,10 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
-      - name: Set up Gradle 9.3.1
+      - name: Set up Gradle 9.6.0
         uses: gradle/actions/setup-gradle@v3
         with:
-          gradle-version: "9.3.1"
+          gradle-version: "9.6.0"
 
       - name: Build release APK (Fix 136 - permanent release signing)
         run: gradle assembleRelease --no-daemon --console=plain --stacktrace
@@ -156,10 +156,10 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
-      - name: Set up Gradle 9.3.1
+      - name: Set up Gradle 9.6.0
         uses: gradle/actions/setup-gradle@v3
         with:
-          gradle-version: "9.3.1"
+          gradle-version: "9.6.0"
 
       - name: Unit tests shard ${{ matrix.shard }}
         run: |
