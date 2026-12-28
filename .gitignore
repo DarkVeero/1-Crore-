@@ -21,3 +21,12 @@ debug.keystore
 .firebase/
 *.jks
 *.keystore
+
+# Build outputs / release APKs (cleaned 2026-12-28)
+*.apk
+*.aab
+/build-out-*/
+/release-*/
+/artifact-*/
+/current-v*/
+app/build/
