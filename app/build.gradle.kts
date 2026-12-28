@@ -11,13 +11,15 @@ plugins {
 
 android {
   namespace = "com.example"
-  compileSdk { version = release(36) { minorApiLevel = 1 } }
+  // compileSdk 37: lifecycle 2.11.1 / okhttp 5.5.1 AAR metadata requires it
+  // (checkDebugAarMetadata). targetSdk stays 36, minSdk stays 23.
+  compileSdk { version = release(37) }
 
   defaultConfig {
     applicationId = "com.aistudio.onecrore.xkmqzp"
     // Fix: minSdk 24 -> 23 (Android 6.0+) so the app installs on every
     // Android phone in use. 21 was tried first, but firebase-auth 24.2.0
-    // (Firebase BOM 34.17.0) declares minSdk 23, so 23 is the floor.
+    // (Firebase BOM) declares minSdk 23, so 23 is the floor.
     // java.time (used in 21 files — count verified 29 Nov 2026) needs core
     // library desugaring below API 26 — enabled in compileOptions below.
     minSdk = 23
@@ -63,8 +65,8 @@ android {
     }
   }
   compileOptions {
-    sourceCompatibility = JavaVersion.VERSION_11
-    targetCompatibility = JavaVersion.VERSION_11
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
     isCoreLibraryDesugaringEnabled = true
   }
   buildFeatures {

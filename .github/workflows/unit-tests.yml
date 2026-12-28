@@ -1,0 +1,79 @@
+name: Unit tests
+
+# Tests-only run (8 shards, same split as build-apk.yml) without the
+# release build, so a branch can be verified on a fork that has no
+# signing secrets. google-services.json is tracked in the repo;
+# debug.keystore is generated throwaway in CI, never committed.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 21 for unit tests
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK (preinstalled on runner)
+        run: |
+          SDK=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$SDK" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$SDK" >> $GITHUB_ENV
+          if [ -d "$SDK/cmdline-tools/latest" ]; then CT="$SDK/cmdline-tools/latest"; else CT=$(ls -d $SDK/cmdline-tools/*/ | sort -V | tail -n1); fi
+          yes | "$CT/bin/sdkmanager" --licenses || true
+          "$CT/bin/sdkmanager" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
+
+      - name: Generate throwaway debug keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore debug.keystore \
+            -storepass android -keypass android \
+            -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Set up Gradle (wrapper)
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Unit tests shard ${{ matrix.shard }}
+        run: |
+          cat > /tmp/ci-test-init.gradle <<'INIT'
+          allprojects {
+              afterEvaluate {
+                  tasks.withType(Test).configureEach {
+                      failFast = false
+                      timeout = java.time.Duration.ofMinutes(100)
+                      testLogging {
+                          events "failed", "skipped"
+                          exceptionFormat = "full"
+                          showCauses = true
+                          showStackTraces = true
+                      }
+                  }
+              }
+          }
+          INIT
+          FILTERS=$(ls app/src/test/java/com/example/*Test.kt | xargs -n1 basename | sed 's/\.kt$//' | sort | awk -v s=${{ matrix.shard }} 'NR % 8 == s {printf "--tests com.example.%s ", $0}')
+          echo "Shard ${{ matrix.shard }} filters: $FILTERS"
+          ./gradlew :app:testDebugUnitTest --no-daemon --console=plain -I /tmp/ci-test-init.gradle $FILTERS
+
+      - name: Upload unit test reports shard ${{ matrix.shard }}
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports-shard-${{ matrix.shard }}
+          path: |
+            app/build/reports/tests/testDebugUnitTest
+            app/build/test-results/testDebugUnitTest
+          if-no-files-found: ignore

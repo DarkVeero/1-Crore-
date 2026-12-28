@@ -23,7 +23,7 @@ jobs:
           if [ -d "$SDK/cmdline-tools/latest" ]; then CT="$SDK/cmdline-tools/latest"; else CT=$(ls -d $SDK/cmdline-tools/*/ | sort -V | tail -n1); fi
           echo "Using cmdline-tools: $CT"
           yes | "$CT/bin/sdkmanager" --licenses || true
-          "$CT/bin/sdkmanager" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          "$CT/bin/sdkmanager" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Restore google-services.json from secret
         run: |
@@ -75,10 +75,10 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
-      - name: Set up Gradle 9.3.1
+      - name: Set up Gradle 9.6.0
         uses: gradle/actions/setup-gradle@v3
         with:
-          gradle-version: "9.3.1"
+          gradle-version: "9.6.0"
 
       - name: Build release APK (Fix 136 - permanent release signing)
         run: gradle assembleRelease --no-daemon --console=plain --stacktrace
@@ -125,7 +125,7 @@ jobs:
           echo "ANDROID_SDK_ROOT=$SDK" >> $GITHUB_ENV
           if [ -d "$SDK/cmdline-tools/latest" ]; then CT="$SDK/cmdline-tools/latest"; else CT=$(ls -d $SDK/cmdline-tools/*/ | sort -V | tail -n1); fi
           yes | "$CT/bin/sdkmanager" --licenses || true
-          "$CT/bin/sdkmanager" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+          "$CT/bin/sdkmanager" "platform-tools" "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Restore google-services.json from secret
         run: |
@@ -156,10 +156,10 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
 
-      - name: Set up Gradle 9.3.1
+      - name: Set up Gradle 9.6.0
         uses: gradle/actions/setup-gradle@v3
         with:
-          gradle-version: "9.3.1"
+          gradle-version: "9.6.0"
 
       - name: Unit tests shard ${{ matrix.shard }}
         run: |
